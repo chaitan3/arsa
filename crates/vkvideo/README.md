@@ -14,7 +14,9 @@ are wired up:
   and write Annex-B / AV1 OBU packets using Vulkan Video. Parameter sets are
   exposed separately through `parameter_sets()`.
 * `H264Decoder`/`H265Decoder`/`Av1Decoder` accept those packets (the parameter
-  sets are bound to the decode session) and return NV12 frames.
+  sets are bound to the decode session) and either return NV12 frames through
+  host readback (`decode`) or keep the decoded NV12 image on the GPU for
+  sampling (`decode_surface`).
 
 No FFmpeg or GStreamer is used by the runtime code. The integration tests may
 invoke the `ffmpeg` command-line tool, when installed, only to validate that the

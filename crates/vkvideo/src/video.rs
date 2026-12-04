@@ -328,6 +328,31 @@ pub(crate) unsafe fn image_barrier(
     device.cmd_pipeline_barrier2(cb, &dep);
 }
 
+/// Source stage/access for a decode barrier leaving `old_layout`.
+///
+/// The decoder reuses two output images, so the previous operation can have
+/// been a transfer (`decode`), fragment/compute sampling (`decode_surface`), or
+/// nothing (`UNDEFINED`). Unknown layouts use conservative all-commands source
+/// synchronization rather than silently dropping a dependency.
+pub(crate) fn decode_image_source(
+    old_layout: vk::ImageLayout,
+) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
+    match old_layout {
+        vk::ImageLayout::UNDEFINED => (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL => (
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_READ,
+        ),
+        // SHADER_READ_ONLY_OPTIMAL (sampling can have happened in any shader
+        // stage, including a presenter's vertex stage) and any future layout:
+        // use a conservative all-commands source rather than guessing.
+        _ => (
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_READ,
+        ),
+    }
+}
+
 pub(crate) unsafe fn copy_buffer_to_nv12(
     device: &ash::Device,
     cb: vk::CommandBuffer,

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use anyhow::{bail, ensure, Context, Result};
 use rdma_display_codec::{Codec, Geometry};
 use rdma_display_rdma::ClientSlotMemory;
-use rdma_display_vkvideo::{Av1Config, Av1Decoder, H264Config, H264Decoder, H265Config, H265Decoder, Nv12Frame, VideoContext};
+use rdma_display_vkvideo::{Av1Config, Av1Decoder, DecodedSurface, H264Config, H264Decoder, H265Config, H265Decoder, VideoContext};
 use rdma_display_vkcore::ash::khr::{surface, swapchain};
 use rdma_display_vkcore::ash::vk;
 use rdma_display_vkcore::{HostBuffer, Image, ImportedHostBuffer, VkCore};
@@ -23,6 +23,7 @@ use crate::vklossless::VulkanLossless;
 const VIDEO_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/video.spv"));
 const VIDEO_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/video_frag.spv"));
 const YUV_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/yuv_frag.spv"));
+const NV12_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nv12_frag.spv"));
 const OVERLAY_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlay_frag.spv"));
 
 struct RawTarget {
@@ -49,19 +50,18 @@ enum VideoDecoder {
 }
 
 struct VideoTarget {
-    core: Arc<VkCore>,
+    /// Keep the last decoded surface (and its plane views) alive until the
+    /// renderer has finished sampling it.
+    surface: Option<DecodedSurface>,
     decoder: VideoDecoder,
-    images: [Image; 3],
-    views: [vk::ImageView; 3],
-    hosts: [HostBuffer; 3],
-    layouts: [vk::ImageLayout; 3],
+    views: [vk::ImageView; 2],
     width: u32,
     height: u32,
 }
 
 impl VideoTarget {
     fn new(core: Arc<VkCore>, codec: Codec, w: u32, h: u32) -> Result<Self> {
-        let ctx = VideoContext::from_core(core.clone())
+        let ctx = VideoContext::from_core(core)
             .context("Vulkan Video shared decode device")?;
         let fps = 60;
         let max_packet = (w as u64) * (h as u64) * 4;
@@ -80,171 +80,38 @@ impl VideoTarget {
             )?),
             _ => bail!("not a Vulkan Video codec"),
         };
-        let dims = [(w, h), (w / 2, h / 2), (w / 2, h / 2)];
-        let mut images = Vec::with_capacity(3);
-        let mut views = [vk::ImageView::null(); 3];
-        let mut hosts = Vec::with_capacity(3);
-        let layouts = [vk::ImageLayout::UNDEFINED; 3];
-        for (i, &(pw, ph)) in dims.iter().enumerate() {
-            let image = core.create_image(
-                vk::Format::R8_UNORM,
-                pw,
-                ph,
-                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-                vk::ImageTiling::OPTIMAL,
-            )?;
-            views[i] = core.make_view(
-                image.image,
-                vk::Format::R8_UNORM,
-                vk::ImageAspectFlags::COLOR,
-                vk::ComponentSwizzle::IDENTITY,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            )?;
-            hosts.push(core.host_buffer((pw as u64) * (ph as u64))?);
-            images.push(image);
-        }
         Ok(Self {
-            core,
+            surface: None,
             decoder,
-            images: [images.remove(0), images.remove(0), images.remove(0)],
-            views,
-            hosts: [
-                hosts.remove(0),
-                hosts.remove(0),
-                hosts.remove(0),
-            ],
-            layouts,
+            views: [vk::ImageView::null(); 2],
             width: w,
             height: h,
         })
     }
 
-    fn views(&self) -> [vk::ImageView; 3] {
+    fn views(&self) -> [vk::ImageView; 2] {
         self.views
     }
 
-    fn decode_and_upload(&mut self, coded: &[u8]) -> Result<()> {
-        let frame = match self.decoder {
-            VideoDecoder::H264(ref mut d) => d.decode(coded)?,
-            VideoDecoder::H265(ref mut d) => d.decode(coded)?,
-            VideoDecoder::Av1(ref mut d) => d.decode(coded)?,
+    /// Decode straight into a GPU NV12 surface; the returned plane views stay
+    /// valid until the next decode on this target.
+    fn decode_frame(&mut self, coded: &[u8]) -> Result<()> {
+        let surface = match self.decoder {
+            VideoDecoder::H264(ref mut d) => d.decode_surface(coded)?,
+            VideoDecoder::H265(ref mut d) => d.decode_surface(coded)?,
+            VideoDecoder::Av1(ref mut d) => d.decode_surface(coded)?,
         };
-        self.upload(&frame)
-    }
-
-    fn upload(&mut self, frame: &Nv12Frame) -> Result<()> {
         ensure!(
-            frame.width() == self.width && frame.height() == self.height,
+            surface.width() == self.width && surface.height() == self.height,
             "decoded NV12 {}x{} != target {}x{}",
-            frame.width(),
-            frame.height(),
+            surface.width(),
+            surface.height(),
             self.width,
             self.height
         );
-        let uv = frame.uv_plane();
-        let cw = (self.width / 2) as usize;
-        let ch = (self.height / 2) as usize;
-        let (yh, rest) = self.hosts.split_at_mut(1);
-        let (uh, vh) = rest.split_at_mut(1);
-        yh[0].as_mut_slice()[..frame.y_len()].copy_from_slice(frame.y_plane());
-        let u = &mut uh[0].as_mut_slice()[..cw * ch];
-        let v = &mut vh[0].as_mut_slice()[..cw * ch];
-        for i in 0..cw * ch {
-            u[i] = uv[i * 2];
-            v[i] = uv[i * 2 + 1];
-        }
-        let core = self.core.clone();
-        let images = [self.images[0].image, self.images[1].image, self.images[2].image];
-        let buffers = [self.hosts[0].buffer, self.hosts[1].buffer, self.hosts[2].buffer];
-        let old = self.layouts;
-        let dims = [(self.width, self.height), (self.width / 2, self.height / 2), (self.width / 2, self.height / 2)];
-        core.one_shot(|cb| unsafe {
-            for i in 0..3 {
-                let range = vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                };
-                let to_dst = vk::ImageMemoryBarrier {
-                    old_layout: old[i],
-                    new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                    dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                    image: images[i],
-                    subresource_range: range,
-                    dst_access_mask: vk::AccessFlags::TRANSFER_WRITE,
-                    ..Default::default()
-                };
-                core.device.cmd_pipeline_barrier(
-                    cb,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[], &[], &[to_dst],
-                );
-                let copy = vk::BufferImageCopy {
-                    image_subresource: vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    },
-                    image_extent: vk::Extent3D { width: dims[i].0, height: dims[i].1, depth: 1 },
-                    ..Default::default()
-                };
-                core.device.cmd_copy_buffer_to_image(
-                    cb, buffers[i], images[i], vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[copy],
-                );
-                let to_read = vk::ImageMemoryBarrier {
-                    old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                    dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                    image: images[i],
-                    subresource_range: range,
-                    src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
-                    dst_access_mask: vk::AccessFlags::SHADER_READ,
-                    ..Default::default()
-                };
-                core.device.cmd_pipeline_barrier(
-                    cb,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &[], &[], &[to_read],
-                );
-            }
-        })?;
-        self.layouts = [vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL; 3];
+        self.views = [surface.y_view(), surface.uv_view()];
+        self.surface = Some(surface);
         Ok(())
-    }
-}
-
-impl Drop for VideoTarget {
-    fn drop(&mut self) {
-        unsafe {
-            for v in self.views {
-                if v != vk::ImageView::null() {
-                    self.core.device.destroy_image_view(v, None);
-                }
-            }
-            for im in &self.images {
-                self.core.destroy_image(Image {
-                    image: im.image,
-                    memory: im.memory,
-                    format: im.format,
-                    width: im.width,
-                    height: im.height,
-                });
-            }
-            for h in &self.hosts {
-                self.core.device.unmap_memory(h.memory);
-                self.core.device.destroy_buffer(h.buffer, None);
-                self.core.device.free_memory(h.memory, None);
-            }
-        }
     }
 }
 
@@ -272,22 +139,27 @@ pub struct Renderer {
 
     video_pipeline: vk::Pipeline,
     yuv_pipeline: vk::Pipeline,
+    nv12_pipeline: vk::Pipeline,
     overlay_pipeline: vk::Pipeline,
     video_layout: vk::PipelineLayout,
     yuv_layout: vk::PipelineLayout,
+    nv12_layout: vk::PipelineLayout,
     overlay_layout: vk::PipelineLayout,
     video_set_layout: vk::DescriptorSetLayout,
     yuv_set_layout: vk::DescriptorSetLayout,
+    nv12_set_layout: vk::DescriptorSetLayout,
     overlay_set_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
     video_set: vk::DescriptorSet,
     yuv_set: vk::DescriptorSet,
+    nv12_set: vk::DescriptorSet,
     overlay_set: vk::DescriptorSet,
     sampler_nearest: vk::Sampler,
     sampler_linear: vk::Sampler,
 
     video_view: vk::ImageView,
     yuv_views: [vk::ImageView; 3],
+    nv12_views: [vk::ImageView; 2],
     last_filter: u32,
     raw: Option<RawTarget>,
     lossless: Option<VulkanLossless>,
@@ -341,15 +213,18 @@ impl Renderer {
 
         let video_set_layout = set_layout(&core, 1)?;
         let yuv_set_layout = set_layout(&core, 3)?;
+        let nv12_set_layout = set_layout(&core, 2)?;
         let overlay_set_layout = set_layout(&core, 1)?;
         let video_layout = pipeline_layout(&core, video_set_layout, 20)?;
         let yuv_layout = pipeline_layout(&core, yuv_set_layout, 20)?;
+        let nv12_layout = pipeline_layout(&core, nv12_set_layout, 20)?;
         let overlay_layout = pipeline_layout(&core, overlay_set_layout, 24)?;
-        let (video_pipeline, yuv_pipeline, overlay_pipeline, format) = create_pipelines(
+        let (video_pipeline, yuv_pipeline, nv12_pipeline, overlay_pipeline, format) = create_pipelines(
             &core,
             format,
             video_layout,
             yuv_layout,
+            nv12_layout,
             overlay_layout,
         )?;
 
@@ -359,11 +234,13 @@ impl Renderer {
             &core,
             video_set_layout,
             yuv_set_layout,
+            nv12_set_layout,
             overlay_set_layout,
         )?;
         let video_set = sets[0];
         let yuv_set = sets[1];
-        let overlay_set = sets[2];
+        let nv12_set = sets[2];
+        let overlay_set = sets[3];
 
         let command = unsafe {
             core.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo {
@@ -411,21 +288,26 @@ impl Renderer {
             filter_mode,
             video_pipeline,
             yuv_pipeline,
+            nv12_pipeline,
             overlay_pipeline,
             video_layout,
             yuv_layout,
+            nv12_layout,
             overlay_layout,
             video_set_layout,
             yuv_set_layout,
+            nv12_set_layout,
             overlay_set_layout,
             descriptor_pool,
             video_set,
             yuv_set,
+            nv12_set,
             overlay_set,
             sampler_nearest,
             sampler_linear,
             video_view: vk::ImageView::null(),
             yuv_views: [vk::ImageView::null(); 3],
+            nv12_views: [vk::ImageView::null(); 2],
             last_filter: u32::MAX,
             raw: None,
             lossless: None,
@@ -490,7 +372,7 @@ impl Renderer {
                     self.frame_w,
                     self.frame_h,
                 )?;
-                self.yuv_views = target.views();
+                self.nv12_views = target.views();
                 self.video = Some(target);
             }
         }
@@ -608,10 +490,20 @@ impl Renderer {
     }
 
     pub fn decode_video(&mut self, coded: &[u8]) -> Result<()> {
-        self.video
+        // The previous present may still be sampling the surface we are about
+        // to replace; retire it before dropping old plane views.
+        self.wait_frame()?;
+        let target = self
+            .video
             .as_mut()
-            .context("Vulkan Video decoder not active")?
-            .decode_and_upload(coded)
+            .context("Vulkan Video decoder not active")?;
+        target.decode_frame(coded)?;
+        let views = target.views();
+        if views != self.nv12_views {
+            self.nv12_views = views;
+            self.update_nv12_set(self.effective_filter());
+        }
+        Ok(())
     }
 
     pub fn decode_lossy(&mut self, coded: &[u8]) -> Result<()> {
@@ -763,20 +655,23 @@ impl Renderer {
         self.views = views;
         if format != self.format {
             self.format = format;
-            let (vp, yp, op, _) = create_pipelines(
+            let (vp, yp, np, op, _) = create_pipelines(
                 &self.core,
                 format,
                 self.video_layout,
                 self.yuv_layout,
+                self.nv12_layout,
                 self.overlay_layout,
             )?;
             unsafe {
                 self.core.device.destroy_pipeline(self.video_pipeline, None);
                 self.core.device.destroy_pipeline(self.yuv_pipeline, None);
+                self.core.device.destroy_pipeline(self.nv12_pipeline, None);
                 self.core.device.destroy_pipeline(self.overlay_pipeline, None);
             }
             self.video_pipeline = vp;
             self.yuv_pipeline = yp;
+            self.nv12_pipeline = np;
             self.overlay_pipeline = op;
         }
         log::info!("[vk] swapchain recreated {}x{}", self.extent.width, self.extent.height);
@@ -855,6 +750,34 @@ impl Renderer {
         unsafe { self.core.device.update_descriptor_sets(&writes, &[]) };
     }
 
+    fn update_nv12_set(&mut self, filter: u32) {
+        if self.nv12_views[0] == vk::ImageView::null() {
+            return;
+        }
+        let infos: Vec<vk::DescriptorImageInfo> = self
+            .nv12_views
+            .iter()
+            .map(|v| vk::DescriptorImageInfo {
+                sampler: self.sampler_for(filter),
+                image_view: *v,
+                image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            })
+            .collect();
+        let writes: Vec<vk::WriteDescriptorSet> = infos
+            .iter()
+            .enumerate()
+            .map(|(i, info)| vk::WriteDescriptorSet {
+                dst_set: self.nv12_set,
+                dst_binding: i as u32,
+                descriptor_count: 1,
+                descriptor_type: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                p_image_info: info,
+                ..Default::default()
+            })
+            .collect();
+        unsafe { self.core.device.update_descriptor_sets(&writes, &[]) };
+    }
+
     fn upload_overlay(&mut self, bytes: &[u8], w: u32, h: u32) -> Result<()> {
         let ov = self.overlay.as_mut().context("overlay not active")?;
         if w != ov.w || h != ov.h {
@@ -910,6 +833,7 @@ impl Renderer {
         if filter != self.last_filter {
             self.update_video_set(filter);
             self.update_yuv_set(filter);
+            self.update_nv12_set(filter);
             self.last_filter = filter;
         }
 
@@ -1032,10 +956,16 @@ impl Renderer {
                     self.core.device.cmd_push_constants(self.command, self.video_layout, vk::ShaderStageFlags::FRAGMENT, 0, &pc);
                     self.core.device.cmd_draw(self.command, 3, 1, 0, 0);
                 }
-                Codec::Lossy | Codec::H264 | Codec::H265 | Codec::Av1 => {
+                Codec::Lossy => {
                     self.core.device.cmd_bind_pipeline(self.command, vk::PipelineBindPoint::GRAPHICS, self.yuv_pipeline);
                     self.core.device.cmd_bind_descriptor_sets(self.command, vk::PipelineBindPoint::GRAPHICS, self.yuv_layout, 0, &[self.yuv_set], &[]);
                     self.core.device.cmd_push_constants(self.command, self.yuv_layout, vk::ShaderStageFlags::FRAGMENT, 0, &pc);
+                    self.core.device.cmd_draw(self.command, 3, 1, 0, 0);
+                }
+                Codec::H264 | Codec::H265 | Codec::Av1 => {
+                    self.core.device.cmd_bind_pipeline(self.command, vk::PipelineBindPoint::GRAPHICS, self.nv12_pipeline);
+                    self.core.device.cmd_bind_descriptor_sets(self.command, vk::PipelineBindPoint::GRAPHICS, self.nv12_layout, 0, &[self.nv12_set], &[]);
+                    self.core.device.cmd_push_constants(self.command, self.nv12_layout, vk::ShaderStageFlags::FRAGMENT, 0, &pc);
                     self.core.device.cmd_draw(self.command, 3, 1, 0, 0);
                 }
             }
@@ -1171,13 +1101,16 @@ impl Drop for Renderer {
             }
             self.core.device.destroy_pipeline(self.video_pipeline, None);
             self.core.device.destroy_pipeline(self.yuv_pipeline, None);
+            self.core.device.destroy_pipeline(self.nv12_pipeline, None);
             self.core.device.destroy_pipeline(self.overlay_pipeline, None);
             self.core.device.destroy_pipeline_layout(self.video_layout, None);
             self.core.device.destroy_pipeline_layout(self.yuv_layout, None);
+            self.core.device.destroy_pipeline_layout(self.nv12_layout, None);
             self.core.device.destroy_pipeline_layout(self.overlay_layout, None);
             self.core.device.destroy_descriptor_pool(self.descriptor_pool, None);
             self.core.device.destroy_descriptor_set_layout(self.video_set_layout, None);
             self.core.device.destroy_descriptor_set_layout(self.yuv_set_layout, None);
+            self.core.device.destroy_descriptor_set_layout(self.nv12_set_layout, None);
             self.core.device.destroy_descriptor_set_layout(self.overlay_set_layout, None);
             self.core.device.destroy_sampler(self.sampler_nearest, None);
             self.core.device.destroy_sampler(self.sampler_linear, None);
@@ -1389,32 +1322,33 @@ fn descriptor_sets(
     core: &VkCore,
     video: vk::DescriptorSetLayout,
     yuv: vk::DescriptorSetLayout,
+    nv12: vk::DescriptorSetLayout,
     overlay: vk::DescriptorSetLayout,
-) -> Result<(vk::DescriptorPool, [vk::DescriptorSet; 3])> {
+) -> Result<(vk::DescriptorPool, [vk::DescriptorSet; 4])> {
     let sizes = [vk::DescriptorPoolSize {
         ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-        descriptor_count: 5,
+        descriptor_count: 7,
     }];
     unsafe {
         let pool = core.device.create_descriptor_pool(
             &vk::DescriptorPoolCreateInfo {
-                max_sets: 3,
+                max_sets: 4,
                 pool_size_count: 1,
                 p_pool_sizes: sizes.as_ptr(),
                 ..Default::default()
             },
             None,
         )?;
-        let layouts = [video, yuv, overlay];
+        let layouts = [video, yuv, nv12, overlay];
         let sets = core.device.allocate_descriptor_sets(
             &vk::DescriptorSetAllocateInfo {
                 descriptor_pool: pool,
-                descriptor_set_count: 3,
+                descriptor_set_count: 4,
                 p_set_layouts: layouts.as_ptr(),
                 ..Default::default()
             },
         )?;
-        Ok((pool, [sets[0], sets[1], sets[2]]))
+        Ok((pool, [sets[0], sets[1], sets[2], sets[3]]))
     }
 }
 
@@ -1423,22 +1357,26 @@ fn create_pipelines(
     format: vk::Format,
     video_layout: vk::PipelineLayout,
     yuv_layout: vk::PipelineLayout,
+    nv12_layout: vk::PipelineLayout,
     overlay_layout: vk::PipelineLayout,
-) -> Result<(vk::Pipeline, vk::Pipeline, vk::Pipeline, vk::Format)> {
+) -> Result<(vk::Pipeline, vk::Pipeline, vk::Pipeline, vk::Pipeline, vk::Format)> {
     let vs = shader_module(core, VIDEO_SPV)?;
     let video_fs = shader_module(core, VIDEO_FRAG_SPV)?;
     let yuv_fs = shader_module(core, YUV_FRAG_SPV)?;
+    let nv12_fs = shader_module(core, NV12_FRAG_SPV)?;
     let overlay_fs = shader_module(core, OVERLAY_FRAG_SPV)?;
     let video = make_pipeline(core, format, video_layout, vs, video_fs, false)?;
     let yuv = make_pipeline(core, format, yuv_layout, vs, yuv_fs, false)?;
+    let nv12 = make_pipeline(core, format, nv12_layout, vs, nv12_fs, false)?;
     let overlay = make_pipeline(core, format, overlay_layout, vs, overlay_fs, true)?;
     unsafe {
         core.device.destroy_shader_module(vs, None);
         core.device.destroy_shader_module(video_fs, None);
         core.device.destroy_shader_module(yuv_fs, None);
+        core.device.destroy_shader_module(nv12_fs, None);
         core.device.destroy_shader_module(overlay_fs, None);
     }
-    Ok((video, yuv, overlay, format))
+    Ok((video, yuv, nv12, overlay, format))
 }
 
 fn make_pipeline(
@@ -1564,6 +1502,46 @@ mod tests {
 
     #[test]
     #[ignore = "requires Vulkan Video hardware"]
+    fn nv12_presenter_pipeline_builds() {
+        let core = match VkCore::new_with_video() {
+            Ok(c) => Arc::new(c),
+            Err(e) => {
+                eprintln!("SKIP: Vulkan Video device unavailable: {e:#}");
+                return;
+            }
+        };
+        let video_sl = set_layout(&core, 1).expect("video set layout");
+        let yuv_sl = set_layout(&core, 3).expect("yuv set layout");
+        let nv12_sl = set_layout(&core, 2).expect("nv12 set layout");
+        let overlay_sl = set_layout(&core, 1).expect("overlay set layout");
+        let video_pl = pipeline_layout(&core, video_sl, 20).expect("video layout");
+        let yuv_pl = pipeline_layout(&core, yuv_sl, 20).expect("yuv layout");
+        let nv12_pl = pipeline_layout(&core, nv12_sl, 20).expect("nv12 layout");
+        let overlay_pl = pipeline_layout(&core, overlay_sl, 24).expect("overlay layout");
+        let (video, yuv, nv12, overlay, _) = create_pipelines(
+            &core,
+            vk::Format::B8G8R8A8_UNORM,
+            video_pl,
+            yuv_pl,
+            nv12_pl,
+            overlay_pl,
+        )
+        .expect("create presenter pipelines");
+        unsafe {
+            for p in [video, yuv, nv12, overlay] {
+                core.device.destroy_pipeline(p, None);
+            }
+            for l in [video_pl, yuv_pl, nv12_pl, overlay_pl] {
+                core.device.destroy_pipeline_layout(l, None);
+            }
+            for l in [video_sl, yuv_sl, nv12_sl, overlay_sl] {
+                core.device.destroy_descriptor_set_layout(l, None);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan Video hardware"]
     fn h264_video_target_decodes_and_uploads() {
         let ctx = match VideoContext::new() {
             Ok(c) if c.support().h264_roundtrip() => c,
@@ -1583,7 +1561,7 @@ mod tests {
         let packet = enc.encode(&frame).expect("encode");
         let core = Arc::new(VkCore::new_with_video().expect("video vkcore"));
         let mut target = VideoTarget::new(core, Codec::H264, w, h).expect("video target");
-        target.decode_and_upload(&packet.data).expect("decode/upload");
+        target.decode_frame(&packet.data).expect("decode");
     }
 
     #[test]
@@ -1607,7 +1585,7 @@ mod tests {
         let packet = enc.encode(&frame).expect("encode");
         let core = Arc::new(VkCore::new_with_video().expect("video vkcore"));
         let mut target = VideoTarget::new(core, Codec::H265, w, h).expect("video target");
-        target.decode_and_upload(&packet.data).expect("decode/upload");
+        target.decode_frame(&packet.data).expect("decode");
     }
 
 }

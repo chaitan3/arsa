@@ -64,6 +64,11 @@ pub struct VideoContext {
     pub(crate) device: ash::Device,
     pub(crate) decode: Option<VideoQueue>,
     pub(crate) encode: Option<VideoQueue>,
+    /// Graphics/compute queue family of the shared `VkCore` device, when this
+    /// context was created with [`VideoContext::from_core`]. Images the
+    /// presenter samples must be visible to this family as well as the video
+    /// queue family.
+    pub(crate) shared_graphics_family: Option<u32>,
     pub(crate) video_queue_instance: ash::khr::video_queue::Instance,
     pub(crate) video_queue_device: ash::khr::video_queue::Device,
     pub(crate) video_decode_queue_device: Option<ash::khr::video_decode_queue::Device>,
@@ -306,6 +311,7 @@ impl VideoContext {
                 device,
                 decode,
                 encode,
+                shared_graphics_family: None,
                 video_queue_instance,
                 video_queue_device,
                 video_decode_queue_device,
@@ -432,6 +438,7 @@ impl VideoContext {
                 device: core.device.clone(),
                 decode,
                 encode,
+                shared_graphics_family: Some(core.queue_family),
                 video_queue_instance,
                 video_queue_device,
                 video_decode_queue_device,
@@ -456,6 +463,22 @@ impl VideoContext {
         self.encode
             .as_ref()
             .context("device has no video encode queue")
+    }
+
+    /// Queue families an NV12 image must be shared with.
+    ///
+    /// The image is always used by the video queue, and on a shared `VkCore`
+    /// device it must also be sampleable by the presenter's graphics queue.
+    /// Duplicate entries collapse to a single family so the image can use
+    /// exclusive sharing when both operations run on the same queue.
+    pub(crate) fn nv12_queue_families(&self, video_family: u32) -> Vec<u32> {
+        let mut families = vec![video_family];
+        if let Some(graphics_family) = self.shared_graphics_family {
+            if graphics_family != video_family {
+                families.push(graphics_family);
+            }
+        }
+        families
     }
 
     pub(crate) fn find_memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Result<u32> {

@@ -39,6 +39,7 @@ fn main() {
         ("video", "vert"),
         ("video_frag", "frag"),
         ("yuv_frag", "frag"),
+        ("nv12_frag", "frag"),
         ("overlay_frag", "frag"),
         ("raw_direct", "comp"),
         ("raw_copy", "comp"),

@@ -11,9 +11,10 @@ use crate::device::{align_up, Buffer, ImageResource, VideoContext, VideoQueue};
 use crate::frame::EncodedFrame;
 use crate::nal::{nal_units, vcl_slice_offsets};
 use crate::nv12::Nv12Frame;
+use crate::surface::DecodedSurface;
 use crate::video::{
-    copy_buffer_to_nv12, copy_nv12_to_buffer, create_encode_query_pool, frame_bytes, image_barrier,
-    reset_decode_session, EncodeResult, QueryPoolRes, Session,
+    copy_buffer_to_nv12, copy_nv12_to_buffer, create_encode_query_pool, decode_image_source,
+    frame_bytes, image_barrier, reset_decode_session, EncodeResult, QueryPoolRes, Session,
 };
 
 const PROFILE_MAIN: StdVideoH264ProfileIdc = StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_MAIN;
@@ -753,7 +754,7 @@ pub struct H264Decoder {
     config: H264Config,
     queue: VideoQueue,
     session: Session,
-    output: [ImageResource; 2],
+    output: [Arc<ImageResource>; 2],
     output_layout: [vk::ImageLayout; 2],
     src: Buffer,
     readback: Buffer,
@@ -804,13 +805,15 @@ impl H264Decoder {
 
         let dst_usage = vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
             | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
-            | vk::ImageUsageFlags::TRANSFER_SRC;
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::SAMPLED;
         ensure!(
             context.nv12_supported(profile.profile(), dst_usage)?,
-            "decoder profile does not support coincident NV12 output/DPB images"
+            "decoder profile does not support sampleable coincident NV12 output/DPB images (usage {dst_usage:?})"
         );
 
         let queue = *context.decode_queue()?;
+        let image_families = context.nv12_queue_families(queue.family);
         let extent = vk::Extent2D {
             width: config.width,
             height: config.height,
@@ -828,20 +831,20 @@ impl H264Decoder {
         let params = H264Params::new(config.width, config.height, config.fps)?;
         session.create_decode_params(&params)?;
 
-        let output0 = context.create_nv12_image(
+        let output0 = Arc::new(context.create_nv12_image(
             config.width,
             config.height,
             dst_usage,
-            &[queue.family],
+            &image_families,
             profile.profile(),
-        )?;
-        let output1 = context.create_nv12_image(
+        )?);
+        let output1 = Arc::new(context.create_nv12_image(
             config.width,
             config.height,
             dst_usage,
-            &[queue.family],
+            &image_families,
             profile.profile(),
-        )?;
+        )?);
 
         let packet_capacity = align_up(config.max_packet_size, caps.min_size_align);
         let src = context.create_buffer(
@@ -879,12 +882,7 @@ impl H264Decoder {
         self.config
     }
 
-    /// Decode one Annex-B H.264 packet containing VCL slice NAL unit(s).
-    ///
-    /// Parameter sets are expected to match the encoder's
-    /// [`H264Encoder::parameter_sets`] and are supplied to the decoder session
-    /// at creation time.
-    pub fn decode(&mut self, packet: &[u8]) -> Result<Nv12Frame> {
+    fn submit_decode(&mut self, packet: &[u8], to_surface: bool) -> Result<usize> {
         ensure!(!packet.is_empty(), "empty H.264 packet");
         ensure!(
             packet.len() as u64 <= self.src.size,
@@ -1005,14 +1003,7 @@ impl H264Decoder {
         let context = self.context.clone();
         context.one_shot(&queue, |cb| unsafe {
             let dev = &context.device;
-            let (src_stage, src_access) = if old_layout == vk::ImageLayout::UNDEFINED {
-                (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE)
-            } else {
-                (
-                    vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::TRANSFER_READ,
-                )
-            };
+            let (src_stage, src_access) = decode_image_source(old_layout);
             image_barrier(
                 dev,
                 cb,
@@ -1033,26 +1024,77 @@ impl H264Decoder {
             (vq.cmd_begin_video_coding_khr)(cb, &begin);
             (dq.cmd_decode_video_khr)(cb, &decode_info);
             (vq.cmd_end_video_coding_khr)(cb, &vk::VideoEndCodingInfoKHR::default());
-            image_barrier(
-                dev,
-                cb,
-                output_image,
-                vk::ImageLayout::VIDEO_DECODE_DPB_KHR,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_READ,
-            );
-            copy_nv12_to_buffer(dev, cb, output_image, readback, width, height);
+            if to_surface {
+                image_barrier(
+                    dev,
+                    cb,
+                    output_image,
+                    vk::ImageLayout::VIDEO_DECODE_DPB_KHR,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_READ,
+                );
+            } else {
+                image_barrier(
+                    dev,
+                    cb,
+                    output_image,
+                    vk::ImageLayout::VIDEO_DECODE_DPB_KHR,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_READ,
+                );
+                copy_nv12_to_buffer(dev, cb, output_image, readback, width, height);
+            }
             Ok(())
         })?;
 
-        self.output_layout[slot] = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+        self.output_layout[slot] = if to_surface {
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        } else {
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+        };
+        Ok(slot)
+    }
+
+    /// Decode one Annex-B H.264 packet containing VCL slice NAL unit(s).
+    ///
+    /// Parameter sets are expected to match the encoder's
+    /// [`H264Encoder::parameter_sets`] and are supplied to the decoder session
+    /// at creation time.
+    pub fn decode(&mut self, packet: &[u8]) -> Result<Nv12Frame> {
+        self.submit_decode(packet, false)?;
         self.readback.finish_read();
-        let frame = Nv12Frame::from_slice(width, height, self.readback.as_slice())?;
+        let frame =
+            Nv12Frame::from_slice(self.config.width, self.config.height, self.readback.as_slice())?;
         self.frame_index += 1;
         Ok(frame)
+    }
+
+    /// Decode one Annex-B H.264 packet and keep the NV12 output on the GPU.
+    ///
+    /// This performs the same all-intra decode submission as [`decode`] but
+    /// leaves the image in `SHADER_READ_ONLY_OPTIMAL` and returns plane views
+    /// instead of copying bytes to host memory.
+    ///
+    /// [`decode`]: H264Decoder::decode
+    pub fn decode_surface(&mut self, packet: &[u8]) -> Result<DecodedSurface> {
+        let slot = self.submit_decode(packet, true)?;
+        let width = self.config.width;
+        let height = self.config.height;
+        let surface = DecodedSurface::new(
+            &self.context.device,
+            Arc::clone(&self.output[slot]),
+            width,
+            height,
+        )?;
+        self.frame_index += 1;
+        Ok(surface)
     }
 }
 

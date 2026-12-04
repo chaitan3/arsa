@@ -12,7 +12,9 @@
 //! buffers at the API boundary: the encoder
 //! accepts an [`Nv12Frame`] and returns Annex-B VCL packets plus the parameter
 //! sets; the decoder accepts an Annex-B packet (the same VCL bytes, without
-//! requiring the parameter sets to be repeated) and returns an [`Nv12Frame`].
+//! requiring the parameter sets to be repeated) and either returns an
+//! [`Nv12Frame`] through host readback or keeps the NV12 image on the GPU as a
+//! [`DecodedSurface`] for sampling.
 //! The AV1 front end returns low-overhead OBU packets: `parameter_sets()` is a
 //! temporal delimiter plus sequence header, and each encoded packet is a
 //! temporal delimiter plus the driver-written frame OBU.
@@ -41,6 +43,7 @@ mod h264;
 mod h265;
 mod nal;
 mod nv12;
+mod surface;
 mod video;
 
 pub use av1::{Av1Config, Av1Decoder, Av1Encoder};
@@ -50,6 +53,7 @@ pub use h264::{H264Config, H264Decoder, H264Encoder};
 pub use h265::{H265Config, H265Decoder, H265Encoder};
 pub use nal::{h265_nal_units, h265_vcl_slice_offsets, nal_units, vcl_slice_offsets, NalUnit};
 pub use nv12::Nv12Frame;
+pub use surface::DecodedSurface;
 
 /// Errors are ordinary [`anyhow::Error`]s; this alias keeps signatures short.
 pub type Result<T> = anyhow::Result<T>;

@@ -410,15 +410,18 @@ tests live in `crates/codec`; performance notes are in
 These are standard hardware lossy codecs, not replacements for the lossless
 path. The server converts its scanout to NV12, encodes with
 `VK_KHR_video_encode_*`, and sends the access unit through the normal slot
-path. The client decodes with `VK_KHR_video_decode_*`, uploads the decoded
-NV12 planes to three R8 images, and uses the existing YUV presenter shader.
-The current implementation is all-intra, 8-bit 4:2:0, and capability-gated.
-AV1 encode uses a small local FFI for structures newer than Ash 0.38.
+path. The client decodes with `VK_KHR_video_decode_*` directly into a
+sampleable NV12 DPB/output image; the presenter samples its R8 luma and R8G8
+chroma plane views with the NV12 shader. There is no decoded-frame CPU
+readback, split, or upload. The current implementation is all-intra, 8-bit
+4:2:0, and capability-gated. AV1 encode uses a small local FFI for structures
+newer than Ash 0.38.
 
-The video queues/sessions now use the shared `VkCore` device. The codec
-boundary still uses CPU-visible NV12 staging in this pass; the next optimization
-is to feed scanout/decode images directly to eliminate the CPU NV12
-split/upload copies.
+The video queues/sessions use the shared `VkCore` device. Decoder output
+images are created for both the video and graphics/compute queue families so
+the presenter can sample them. The server-side scanout→NV12 conversion is
+still a CPU pass before the hardware encoder; the next optimization is a GPU
+scanout conversion feeding the encoder input image directly.
 
 ### Lossy (PyroWave)
 
@@ -521,7 +524,7 @@ lossless paths address slot regions with a byte offset into that buffer.
 | lossless | TCP | same receive-pool `VkBuffer` + **1** RGBA8 image + **S** swapchain images | compute reads the slot region directly and writes the reference image | sample image→swapchain | **0** (network copy only) |
 | lossy | RDMA | **3** R8 decode planes + **S** swapchain images (+ PyroWave internals) | **P** packet pushes into PyroWave; GPU decode writes planes | YUV→RGB in fragment shader→swapchain | **0** full-frame copies |
 | lossy | TCP | same **3** R8 planes + **S** swapchain images | **P** packet pushes; GPU decode writes planes | YUV→RGB in fragment shader→swapchain | **0** full-frame copies |
-| h264/h265/av1 | RDMA/TCP | 3 R8 YUV planes + **S** swapchain images | CPU NV12 split/upload + GPU buffer→image copy; decoder currently runs on a separate headless Vulkan Video device | YUV→RGB in fragment shader→swapchain | 1 CPU split + 3 GPU copies (current integration) |
+| h264/h265/av1 | RDMA/TCP | **1** decoded NV12 DPB/output image (R8 + R8G8 plane views) + **S** swapchain images | Vulkan Video decode writes the image directly; no readback/split/upload | NV12→RGB in fragment shader→swapchain | **0** full-frame copies |
 
 Notes:
 
