@@ -14,6 +14,7 @@ use ash::vk;
 pub use ash;
 
 pub mod pyrowave;
+pub mod video;
 
 /// Leaked, process-lifetime `CString` (Vulkan wants `*const c_char` that
 /// outlives every use, including PyroWave's later reference to the create
