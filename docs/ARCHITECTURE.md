@@ -415,10 +415,10 @@ NV12 planes to three R8 images, and uses the existing YUV presenter shader.
 The current implementation is all-intra, 8-bit 4:2:0, and capability-gated.
 AV1 encode uses a small local FFI for structures newer than Ash 0.38.
 
-The current integration uses a separate headless `VideoContext`/Vulkan Video
-device and CPU-visible NV12 staging at the codec boundary. A later optimization
-pass can attach the video queues/sessions to the shared `VkCore` and feed
-scanout/decode images directly to eliminate the CPU NV12 split/upload copies.
+The video queues/sessions now use the shared `VkCore` device. The codec
+boundary still uses CPU-visible NV12 staging in this pass; the next optimization
+is to feed scanout/decode images directly to eliminate the CPU NV12
+split/upload copies.
 
 ### Lossy (PyroWave)
 

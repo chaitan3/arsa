@@ -2448,8 +2448,8 @@ impl FrameCodec {
             | rdma_display_codec::Codec::Av1 => {
                 let geom = rdma_display_codec::Geometry::new(width, height, stride);
                 self.geom = Some(geom);
-                let ctx = rdma_display_vkvideo::VideoContext::new()
-                    .context("Vulkan Video device")?;
+                let ctx = rdma_display_vkvideo::VideoContext::from_core(gpu.core.clone())
+                    .context("Vulkan Video shared device")?;
                 let fps = 60;
                 let max_packet = frame_bytes as u64;
                 self.video = Some(match codec {

@@ -39,7 +39,7 @@ boxes on a fast link, not a browser-streaming service.
 - **Vulkan Wayland client presenter** with fullscreen, letterbox scaling,
   compositor-direct-scanout hints, and a live latency overlay (`--metrics`).
   Raw, lossless and PyroWave paths share one Vulkan device; Vulkan Video uses
-  its own hardware video device/queues. No EGL/GL.
+  additional video queues on that same device. No EGL/GL.
 - **Input forwarding**: keyboard, absolute + relative pointer, and gamepads
   (rumble back-channel). A `Ctrl+Alt+G` grab (or `-g`) hands the desktop's own
   shortcuts to the remote side.

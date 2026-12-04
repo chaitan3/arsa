@@ -94,3 +94,9 @@ pass with roughly 40–41 dB PSNR per frame. The GPU does not expose AV1 encode 
 decode, so the AV1 hardware test skips. The AV1 parser and sequence-header
 writer are covered by unit tests, including a libaom-generated key frame when
 `ffmpeg` is available.
+
+## Shared device
+
+`VideoContext::from_core(Arc<VkCore>)` attaches to a `VkCore` created with
+`VkCore::new_with_video()` or `new_client_with_video()`, so the server/client
+can share one Vulkan device with the rest of the pipeline.

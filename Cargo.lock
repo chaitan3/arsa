@@ -2614,6 +2614,7 @@ dependencies = [
  "ash",
  "env_logger",
  "log 0.4.34",
+ "rdma-display-vkcore",
 ]
 
 [[package]]

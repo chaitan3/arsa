@@ -32,6 +32,13 @@ pub struct VkCore {
     pub queue_family: u32,
     pub command_pool: vk::CommandPool,
     pub api_version: u32,
+    /// Whether `synchronization2` is actually supported by the physical
+    /// device. Vulkan Video barriers depend on it.
+    pub synchronization2: bool,
+    /// Video queue families/codec support enabled on this device, or `None`
+    /// when it was created without the video path (the default
+    /// [`VkCore::new`]/[`VkCore::new_client`] behavior).
+    pub video_info: Option<video::VideoDeviceInfo>,
     /// Kept alive for `pyrowave_create_device`.
     pub instance_ci: &'static vk::InstanceCreateInfo<'static>,
     pub device_ci: &'static vk::DeviceCreateInfo<'static>,
@@ -277,6 +284,302 @@ impl VkCore {
                     queue_family,
                     command_pool,
                     api_version,
+                    synchronization2: probe13.synchronization2 == vk::TRUE,
+                    video_info: None,
+                    instance_ci,
+                    device_ci,
+                },
+                surface,
+            ))
+        }
+    }
+
+    /// Client-side variant of [`VkCore::new_with_video`]: a Wayland surface
+    /// device that also has Vulkan Video queues, so the presenter, PyroWave,
+    /// lossless path and hardware decoder can share one `VkDevice`.
+    ///
+    /// The returned surface is owned by the caller, as with
+    /// [`VkCore::new_client`].
+    pub fn new_client_with_video(
+        wl_display: *mut c_void,
+        wl_surface: *mut c_void,
+    ) -> Result<(Self, vk::SurfaceKHR)> {
+        unsafe {
+            let entry = ash::Entry::load().context("load libvulkan (libvulkan.so.1)")?;
+
+            let app_name = leak_cstr("arsa");
+            let app_info: &'static vk::ApplicationInfo = Box::leak(Box::new(vk::ApplicationInfo {
+                p_application_name: app_name.as_ptr(),
+                application_version: 1,
+                api_version: vk::make_api_version(0, 1, 3, 0),
+                ..Default::default()
+            }));
+            let instance_ext_names = [
+                leak_cstr("VK_KHR_surface"),
+                leak_cstr("VK_KHR_wayland_surface"),
+            ];
+            let instance_ext_ptrs: &'static [*const c_char] = Box::leak(
+                instance_ext_names
+                    .iter()
+                    .map(|c| c.as_ptr())
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            );
+            let instance_ci: &'static vk::InstanceCreateInfo =
+                Box::leak(Box::new(vk::InstanceCreateInfo {
+                    p_application_info: app_info,
+                    enabled_extension_count: instance_ext_ptrs.len() as u32,
+                    pp_enabled_extension_names: instance_ext_ptrs.as_ptr(),
+                    ..Default::default()
+                }));
+            let instance = entry
+                .create_instance(instance_ci, None)
+                .context("vkCreateInstance")?;
+            let wayland_loader = ash::khr::wayland_surface::Instance::new(&entry, &instance);
+            let surface = wayland_loader.create_wayland_surface(
+                &vk::WaylandSurfaceCreateInfoKHR {
+                    display: wl_display,
+                    surface: wl_surface,
+                    ..Default::default()
+                },
+                None,
+            )?;
+            let surface_loader = ash::khr::surface::Instance::new(&entry, &instance);
+
+            let pds = instance.enumerate_physical_devices()?;
+            if pds.is_empty() {
+                bail!("no Vulkan physical devices");
+            }
+            let required = [
+                "VK_KHR_external_memory_fd",
+                "VK_KHR_external_semaphore_fd",
+                "VK_EXT_external_memory_dma_buf",
+                "VK_EXT_image_drm_format_modifier",
+                "VK_KHR_dedicated_allocation",
+                "VK_KHR_get_memory_requirements2",
+                "VK_KHR_bind_memory2",
+                "VK_KHR_swapchain",
+            ];
+            let mut chosen: Option<(vk::PhysicalDevice, u32, video::VideoDeviceInfo)> = None;
+            for pd in &pds {
+                let exts = instance.enumerate_device_extension_properties(*pd)?;
+                let missing: Vec<&str> = required
+                    .iter()
+                    .copied()
+                    .filter(|n| !has_ext(&exts, n))
+                    .collect();
+                if !missing.is_empty() {
+                    let props = instance.get_physical_device_properties(*pd);
+                    let name = std::ffi::CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy();
+                    log::info!("[vkcore] skip {name}: missing {missing:?}");
+                    continue;
+                }
+                let video_info = match video::select_device(&instance, *pd)? {
+                    Some(info) => info,
+                    None => {
+                        let props = instance.get_physical_device_properties(*pd);
+                        let name =
+                            std::ffi::CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy();
+                        log::info!("[vkcore] skip {name}: no usable Vulkan Video queue");
+                        continue;
+                    }
+                };
+                let qfams = instance.get_physical_device_queue_family_properties(*pd);
+                let qfam = qfams.iter().position(|q| {
+                    q.queue_flags
+                        .contains(vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS)
+                });
+                let qfam = match qfam {
+                    Some(q) => q,
+                    None => continue,
+                };
+                let present = surface_loader.get_physical_device_surface_support(
+                    *pd,
+                    qfam as u32,
+                    surface,
+                )?;
+                if !present {
+                    continue;
+                }
+                chosen = Some((*pd, qfam as u32, video_info));
+                break;
+            }
+            let (physical_device, queue_family, video_info) = chosen.context(
+                "no device with interop + swapchain + a present queue + Vulkan Video",
+            )?;
+
+            let props = instance.get_physical_device_properties(physical_device);
+            let api_version = props.api_version;
+            let dev_name = std::ffi::CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy();
+            log::info!(
+                "[vkcore] client video device: {dev_name} (api {}.{}.{}), decode family {:?}, encode family {:?}",
+                vk::api_version_major(api_version),
+                vk::api_version_minor(api_version),
+                vk::api_version_patch(api_version),
+                video_info.decode_family,
+                video_info.encode_family,
+            );
+
+            let av1_features: &'static mut video::PhysicalDeviceVideoEncodeAV1FeaturesKHR =
+                Box::leak(Box::new(video::PhysicalDeviceVideoEncodeAV1FeaturesKHR::default()));
+            let feat11: &'static mut vk::PhysicalDeviceVulkan11Features =
+                Box::leak(Box::new(vk::PhysicalDeviceVulkan11Features::default()));
+            let feat12: &'static mut vk::PhysicalDeviceVulkan12Features =
+                Box::leak(Box::new(vk::PhysicalDeviceVulkan12Features {
+                    storage_buffer8_bit_access: vk::TRUE,
+                    shader_float16: vk::TRUE,
+                    timeline_semaphore: vk::TRUE,
+                    scalar_block_layout: vk::TRUE,
+                    uniform_buffer_standard_layout: vk::TRUE,
+                    ..Default::default()
+                }));
+            let feat13: &'static mut vk::PhysicalDeviceVulkan13Features =
+                Box::leak(Box::new(vk::PhysicalDeviceVulkan13Features {
+                    subgroup_size_control: vk::TRUE,
+                    compute_full_subgroups: vk::TRUE,
+                    synchronization2: vk::TRUE,
+                    dynamic_rendering: vk::TRUE,
+                    ..Default::default()
+                }));
+            let feat2: &'static mut vk::PhysicalDeviceFeatures2 =
+                Box::leak(Box::new(vk::PhysicalDeviceFeatures2 {
+                    features: vk::PhysicalDeviceFeatures {
+                        shader_int16: vk::TRUE,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }));
+
+            let mut probe = vk::PhysicalDeviceFeatures2::default();
+            let mut probe13 = vk::PhysicalDeviceVulkan13Features::default();
+            let mut probe_av1 = video::PhysicalDeviceVideoEncodeAV1FeaturesKHR::default();
+            probe.p_next = &mut probe13 as *mut _ as *mut c_void;
+            probe13.p_next = &mut probe_av1 as *mut _ as *mut c_void;
+            instance.get_physical_device_features2(physical_device, &mut probe);
+            log::info!(
+                "[vkcore] client video features: shaderInt16={} subgroupSizeControl={} synchronization2={} dynamicRendering={} av1Encode={}",
+                probe.features.shader_int16 == vk::TRUE,
+                probe13.subgroup_size_control == vk::TRUE,
+                probe13.synchronization2 == vk::TRUE,
+                probe13.dynamic_rendering == vk::TRUE,
+                probe_av1.video_encode_av1 == vk::TRUE,
+            );
+            if probe.features.shader_int16 != vk::TRUE
+                || probe13.subgroup_size_control != vk::TRUE
+                || probe13.dynamic_rendering != vk::TRUE
+            {
+                bail!("device lacks PyroWave/presenter required features (shaderInt16, subgroupSizeControl, dynamicRendering)");
+            }
+            if probe13.synchronization2 != vk::TRUE {
+                bail!("device lacks synchronization2, required for Vulkan Video barriers");
+            }
+            if video_info.caps.av1_encode && probe_av1.video_encode_av1 != vk::TRUE {
+                bail!("device advertises AV1 encode without the required feature");
+            }
+
+            if video_info.caps.av1_encode {
+                av1_features.video_encode_av1 = vk::TRUE;
+            }
+            feat13.p_next = feat12 as *mut _ as *mut c_void;
+            feat12.p_next = feat11 as *mut _ as *mut c_void;
+            if video_info.caps.av1_encode {
+                av1_features.p_next = feat13 as *mut _ as *mut c_void;
+                feat2.p_next = av1_features as *mut _ as *mut c_void;
+            } else {
+                feat2.p_next = feat13 as *mut _ as *mut c_void;
+            }
+
+            let dev_exts = instance.enumerate_device_extension_properties(physical_device)?;
+            let mut want_exts = vec![
+                "VK_KHR_external_memory_fd",
+                "VK_KHR_external_semaphore_fd",
+                "VK_KHR_external_fence_fd",
+                "VK_EXT_image_drm_format_modifier",
+                "VK_EXT_external_memory_dma_buf",
+                "VK_EXT_external_memory_host",
+                "VK_KHR_dedicated_allocation",
+                "VK_KHR_get_memory_requirements2",
+                "VK_KHR_bind_memory2",
+                "VK_KHR_swapchain",
+            ];
+            want_exts.extend(video::enabled_extensions(&video_info));
+            let mut ext_names: Vec<&'static CString> = Vec::new();
+            for n in want_exts {
+                if has_ext(&dev_exts, n) {
+                    ext_names.push(leak_cstr(n));
+                } else if n.starts_with("VK_KHR_video") {
+                    bail!("device advertised {n} but it is missing from the extension list");
+                }
+            }
+            let ext_ptrs: &'static [*const c_char] = Box::leak(
+                ext_names
+                    .iter()
+                    .map(|c| c.as_ptr())
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            );
+
+            let priorities: &'static [f32] = Box::leak(Box::new([1.0f32]));
+            let mut families = vec![queue_family];
+            if let Some(f) = video_info.decode_family {
+                families.push(f);
+            }
+            if let Some(f) = video_info.encode_family {
+                families.push(f);
+            }
+            families.sort_unstable();
+            families.dedup();
+            let queue_cis: &'static [vk::DeviceQueueCreateInfo] = Box::leak(Box::new(
+                families
+                    .iter()
+                    .map(|&family| vk::DeviceQueueCreateInfo {
+                        queue_family_index: family,
+                        queue_count: 1,
+                        p_queue_priorities: priorities.as_ptr(),
+                        ..Default::default()
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            ));
+            let device_ci: &'static vk::DeviceCreateInfo = Box::leak(Box::new(vk::DeviceCreateInfo {
+                p_next: feat2 as *mut _ as *mut c_void,
+                queue_create_info_count: queue_cis.len() as u32,
+                p_queue_create_infos: queue_cis.as_ptr(),
+                enabled_extension_count: ext_ptrs.len() as u32,
+                pp_enabled_extension_names: ext_ptrs.as_ptr(),
+                p_enabled_features: std::ptr::null(),
+                ..Default::default()
+            }));
+            let device = instance
+                .create_device(physical_device, device_ci, None)
+                .context("vkCreateDevice with video extensions/queues")?;
+            let queue = device.get_device_queue(queue_family, 0);
+            let command_pool = device.create_command_pool(
+                &vk::CommandPoolCreateInfo {
+                    flags: vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
+                    queue_family_index: queue_family,
+                    ..Default::default()
+                },
+                None,
+            )?;
+            log::info!(
+                "[vkcore] client video queues: decode={:?} encode={:?}; {} extensions enabled",
+                video_info.decode_family,
+                video_info.encode_family,
+                ext_ptrs.len()
+            );
+            Ok((
+                VkCore {
+                    entry,
+                    instance,
+                    physical_device,
+                    device,
+                    queue,
+                    queue_family,
+                    command_pool,
+                    api_version,
+                    synchronization2: true,
+                    video_info: Some(video_info),
                     instance_ci,
                     device_ci,
                 },
@@ -478,6 +781,280 @@ impl VkCore {
                 queue_family,
                 command_pool,
                 api_version,
+                synchronization2: probe13.synchronization2 == vk::TRUE,
+                video_info: None,
+                instance_ci,
+                device_ci,
+            })
+        }
+    }
+
+    /// Create a headless Vulkan device that also enables Vulkan Video when the
+    /// selected physical device supports it.
+    ///
+    /// Unlike [`VkCore::new`] this requires a device with the interop
+    /// extensions, a compute/graphics queue **and** at least one Vulkan Video
+    /// decode or encode queue family. All codec extensions supported by the
+    /// selected video queues are enabled, together with `synchronization2` and
+    /// the AV1 encode feature when present. The returned core can be passed to
+    /// `rdma_display_vkvideo::VideoContext::from_core`.
+    pub fn new_with_video() -> Result<Self> {
+        unsafe {
+            let entry = ash::Entry::load().context("load libvulkan (libvulkan.so.1)")?;
+
+            // ---- instance ----
+            let app_name = leak_cstr("arsa");
+            let app_info: &'static vk::ApplicationInfo = Box::leak(Box::new(vk::ApplicationInfo {
+                p_application_name: app_name.as_ptr(),
+                application_version: 1,
+                api_version: vk::make_api_version(0, 1, 3, 0),
+                ..Default::default()
+            }));
+            let instance_ci: &'static vk::InstanceCreateInfo =
+                Box::leak(Box::new(vk::InstanceCreateInfo {
+                    p_application_info: app_info,
+                    ..Default::default()
+                }));
+            let instance = entry
+                .create_instance(instance_ci, None)
+                .context("vkCreateInstance")?;
+
+            // ---- physical device ----
+            let pds = instance.enumerate_physical_devices()?;
+            if pds.is_empty() {
+                bail!("no Vulkan physical devices");
+            }
+            let required = [
+                "VK_KHR_external_memory_fd",
+                "VK_KHR_external_semaphore_fd",
+                "VK_EXT_external_memory_dma_buf",
+                "VK_EXT_image_drm_format_modifier",
+                "VK_KHR_dedicated_allocation",
+                "VK_KHR_get_memory_requirements2",
+                "VK_KHR_bind_memory2",
+            ];
+            let mut chosen: Option<(vk::PhysicalDevice, u32, video::VideoDeviceInfo)> = None;
+            for pd in &pds {
+                let exts = instance.enumerate_device_extension_properties(*pd)?;
+                let missing: Vec<&str> = required
+                    .iter()
+                    .copied()
+                    .filter(|n| !has_ext(&exts, n))
+                    .collect();
+                if !missing.is_empty() {
+                    let props = instance.get_physical_device_properties(*pd);
+                    let name = std::ffi::CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy();
+                    log::info!("[vkcore] skip {name}: missing {missing:?}");
+                    continue;
+                }
+                let video_info = match video::select_device(&instance, *pd)? {
+                    Some(info) => info,
+                    None => {
+                        let props = instance.get_physical_device_properties(*pd);
+                        let name =
+                            std::ffi::CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy();
+                        log::info!("[vkcore] skip {name}: no usable Vulkan Video queue");
+                        continue;
+                    }
+                };
+                let qfams = instance.get_physical_device_queue_family_properties(*pd);
+                let queue_family = qfams
+                    .iter()
+                    .position(|q| {
+                        q.queue_flags
+                            .contains(vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS)
+                    })
+                    .or_else(|| {
+                        qfams
+                            .iter()
+                            .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
+                    });
+                let Some(queue_family) = queue_family else {
+                    continue;
+                };
+                chosen = Some((*pd, queue_family as u32, video_info));
+                break;
+            }
+            let (physical_device, queue_family, video_info) = chosen.context(
+                "no device with interop extensions, a compute/graphics queue and Vulkan Video",
+            )?;
+
+            let props = instance.get_physical_device_properties(physical_device);
+            let api_version = props.api_version;
+            let dev_name = std::ffi::CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy();
+            log::info!(
+                "[vkcore] video device: {dev_name} (api {}.{}.{}), decode family {:?}, encode family {:?}",
+                vk::api_version_major(api_version),
+                vk::api_version_minor(api_version),
+                vk::api_version_patch(api_version),
+                video_info.decode_family,
+                video_info.encode_family,
+            );
+
+            // ---- features: PyroWave + Vulkan Video ----
+            let av1_features: &'static mut video::PhysicalDeviceVideoEncodeAV1FeaturesKHR =
+                Box::leak(Box::new(video::PhysicalDeviceVideoEncodeAV1FeaturesKHR::default()));
+            let feat11: &'static mut vk::PhysicalDeviceVulkan11Features =
+                Box::leak(Box::new(vk::PhysicalDeviceVulkan11Features::default()));
+            let feat12: &'static mut vk::PhysicalDeviceVulkan12Features =
+                Box::leak(Box::new(vk::PhysicalDeviceVulkan12Features {
+                    storage_buffer8_bit_access: vk::TRUE,
+                    shader_float16: vk::TRUE,
+                    timeline_semaphore: vk::TRUE,
+                    scalar_block_layout: vk::TRUE,
+                    uniform_buffer_standard_layout: vk::TRUE,
+                    ..Default::default()
+                }));
+            let feat13: &'static mut vk::PhysicalDeviceVulkan13Features =
+                Box::leak(Box::new(vk::PhysicalDeviceVulkan13Features {
+                    subgroup_size_control: vk::TRUE,
+                    compute_full_subgroups: vk::TRUE,
+                    synchronization2: vk::TRUE,
+                    ..Default::default()
+                }));
+            let feat2: &'static mut vk::PhysicalDeviceFeatures2 =
+                Box::leak(Box::new(vk::PhysicalDeviceFeatures2 {
+                    features: vk::PhysicalDeviceFeatures {
+                        shader_int16: vk::TRUE,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }));
+
+            // Probe before asking, including the AV1 encode feature that ash
+            // 0.38 does not know about.
+            let mut probe = vk::PhysicalDeviceFeatures2::default();
+            let mut probe13 = vk::PhysicalDeviceVulkan13Features::default();
+            let mut probe_av1 = video::PhysicalDeviceVideoEncodeAV1FeaturesKHR::default();
+            probe.p_next = &mut probe13 as *mut _ as *mut c_void;
+            probe13.p_next = &mut probe_av1 as *mut _ as *mut c_void;
+            instance.get_physical_device_features2(physical_device, &mut probe);
+            log::info!(
+                "[vkcore] video features: shaderInt16={} subgroupSizeControl={} synchronization2={} av1Encode={}",
+                probe.features.shader_int16 == vk::TRUE,
+                probe13.subgroup_size_control == vk::TRUE,
+                probe13.synchronization2 == vk::TRUE,
+                probe_av1.video_encode_av1 == vk::TRUE,
+            );
+            if probe.features.shader_int16 != vk::TRUE
+                || probe13.subgroup_size_control != vk::TRUE
+            {
+                bail!("device lacks PyroWave's required features");
+            }
+            if probe13.synchronization2 != vk::TRUE {
+                bail!("device lacks synchronization2, required for Vulkan Video barriers");
+            }
+            if video_info.caps.av1_encode && probe_av1.video_encode_av1 != vk::TRUE {
+                bail!("device advertises AV1 encode without the required feature");
+            }
+
+            if video_info.caps.av1_encode {
+                av1_features.video_encode_av1 = vk::TRUE;
+            }
+            feat13.p_next = feat12 as *mut _ as *mut c_void;
+            feat12.p_next = feat11 as *mut _ as *mut c_void;
+            if video_info.caps.av1_encode {
+                av1_features.p_next = feat13 as *mut _ as *mut c_void;
+                feat2.p_next = av1_features as *mut _ as *mut c_void;
+            } else {
+                feat2.p_next = feat13 as *mut _ as *mut c_void;
+            }
+
+            // ---- device extensions ----
+            let dev_exts = instance.enumerate_device_extension_properties(physical_device)?;
+            let mut want_exts = vec![
+                "VK_KHR_external_memory_fd",
+                "VK_KHR_external_semaphore_fd",
+                "VK_KHR_external_fence_fd",
+                "VK_EXT_image_drm_format_modifier",
+                "VK_EXT_external_memory_dma_buf",
+                "VK_EXT_external_memory_host",
+                "VK_KHR_dedicated_allocation",
+                "VK_KHR_get_memory_requirements2",
+                "VK_KHR_bind_memory2",
+            ];
+            want_exts.extend(video::enabled_extensions(&video_info));
+            let mut ext_names: Vec<&'static CString> = Vec::new();
+            for n in want_exts {
+                if has_ext(&dev_exts, n) {
+                    ext_names.push(leak_cstr(n));
+                } else if n.starts_with("VK_KHR_video") {
+                    bail!("device advertised {n} but it is missing from the extension list");
+                }
+            }
+            let ext_ptrs: &'static [*const c_char] = Box::leak(
+                ext_names
+                    .iter()
+                    .map(|c| c.as_ptr())
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            );
+
+            // ---- queues: main compute/graphics + video decode/encode ----
+            let priorities: &'static [f32] = Box::leak(Box::new([1.0f32]));
+            let mut families = vec![queue_family];
+            if let Some(f) = video_info.decode_family {
+                families.push(f);
+            }
+            if let Some(f) = video_info.encode_family {
+                families.push(f);
+            }
+            families.sort_unstable();
+            families.dedup();
+            let queue_cis: &'static [vk::DeviceQueueCreateInfo] =
+                Box::leak(Box::new(
+                    families
+                        .iter()
+                        .map(|&family| vk::DeviceQueueCreateInfo {
+                            queue_family_index: family,
+                            queue_count: 1,
+                            p_queue_priorities: priorities.as_ptr(),
+                            ..Default::default()
+                        })
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice(),
+                ));
+
+            let device_ci: &'static vk::DeviceCreateInfo = Box::leak(Box::new(vk::DeviceCreateInfo {
+                p_next: feat2 as *mut _ as *mut c_void,
+                queue_create_info_count: queue_cis.len() as u32,
+                p_queue_create_infos: queue_cis.as_ptr(),
+                enabled_extension_count: ext_ptrs.len() as u32,
+                pp_enabled_extension_names: ext_ptrs.as_ptr(),
+                p_enabled_features: std::ptr::null(),
+                ..Default::default()
+            }));
+            let device = instance
+                .create_device(physical_device, device_ci, None)
+                .context("vkCreateDevice with video extensions/queues")?;
+            let queue = device.get_device_queue(queue_family, 0);
+            let command_pool = device.create_command_pool(
+                &vk::CommandPoolCreateInfo {
+                    flags: vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
+                    queue_family_index: queue_family,
+                    ..Default::default()
+                },
+                None,
+            )?;
+
+            log::info!(
+                "[vkcore] video queues: decode={:?} encode={:?}; {} extensions enabled",
+                video_info.decode_family,
+                video_info.encode_family,
+                ext_ptrs.len()
+            );
+
+            Ok(VkCore {
+                entry,
+                instance,
+                physical_device,
+                device,
+                queue,
+                queue_family,
+                command_pool,
+                api_version,
+                synchronization2: true,
+                video_info: Some(video_info),
                 instance_ci,
                 device_ci,
             })

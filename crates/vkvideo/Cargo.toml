@@ -10,6 +10,7 @@ readme = "README.md"
 anyhow.workspace = true
 ash = "0.38"
 log.workspace = true
+rdma-display-vkcore = { path = "../vkcore" }
 
 [dev-dependencies]
 env_logger.workspace = true

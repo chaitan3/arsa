@@ -21,9 +21,15 @@ use ash::vk::native::{
     StdVideoAV1SequenceHeader, StdVideoAV1TileInfo, StdVideoAV1TxMode,
 };
 
+// The AV1 encode *features* structure is also needed by `vkcore` when it
+// creates the shared device, so keep a single definition there.
+pub(crate) use rdma_display_vkcore::video::{
+    PhysicalDeviceVideoEncodeAV1FeaturesKHR,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_ENCODE_AV1_FEATURES_KHR,
+};
+
 // Vulkan structure types from the 1.4.363 headers. Keeping raw values here
 // avoids inventing a second copy of the whole StructureType enum.
-pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_ENCODE_AV1_FEATURES_KHR: i32 = 1_000_513_004;
 pub(crate) const VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR: i32 = 1_000_513_000;
 pub(crate) const VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR: i32 =
     1_000_513_001;
@@ -247,14 +253,6 @@ pub(crate) struct VideoEncodeAV1RateControlInfoKHR {
     pub temporal_layer_count: u32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct PhysicalDeviceVideoEncodeAV1FeaturesKHR {
-    pub s_type: i32,
-    pub p_next: *mut c_void,
-    pub video_encode_av1: u32,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,6 +272,11 @@ mod tests {
         assert_eq!(size_of::<StdVideoEncodeAV1OperatingPointInfo>(), 20);
         assert_eq!(size_of::<StdVideoEncodeAV1PictureInfo>(), 152);
         assert_eq!(size_of::<StdVideoEncodeAV1ReferenceInfo>(), 24);
+        assert_eq!(size_of::<PhysicalDeviceVideoEncodeAV1FeaturesKHR>(), 24);
+        assert_eq!(
+            offset_of!(PhysicalDeviceVideoEncodeAV1FeaturesKHR, video_encode_av1),
+            16
+        );
 
         assert_eq!(
             offset_of!(VideoEncodeAV1PictureInfoKHR, constant_q_index),

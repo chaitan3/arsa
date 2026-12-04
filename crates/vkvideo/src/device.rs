@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
 use ash::vk;
+use rdma_display_vkcore::VkCore;
 
 use crate::av1_ffi;
 
@@ -36,13 +37,28 @@ impl VideoSupport {
     }
 }
 
+enum DeviceOwner {
+    /// `VideoContext::new()` created this instance/device; drop destroys it.
+    Owned { _entry: ash::Entry },
+    /// `VideoContext::from_core()` borrows an existing `VkCore` device. The
+    /// `Arc` keeps the shared instance/device alive, but drop must not destroy
+    /// them.
+    Shared { _core: Arc<VkCore> },
+}
+
+impl DeviceOwner {
+    fn is_owned(&self) -> bool {
+        matches!(self, DeviceOwner::Owned { .. })
+    }
+}
+
 /// A headless Vulkan device with optional video decode/encode queues.
 ///
 /// Keep this alive (normally in an [`Arc`]) for as long as any encoder or
 /// decoder created from it. The codec objects hold their own `Arc` for that
 /// reason.
 pub struct VideoContext {
-    pub(crate) _entry: ash::Entry,
+    owner: DeviceOwner,
     pub(crate) instance: ash::Instance,
     pub(crate) physical_device: vk::PhysicalDevice,
     pub(crate) device: ash::Device,
@@ -284,7 +300,7 @@ impl VideoContext {
             );
 
             Ok(Arc::new(Self {
-                _entry: entry,
+                owner: DeviceOwner::Owned { _entry: entry },
                 instance,
                 physical_device: choice.physical_device,
                 device,
@@ -295,6 +311,132 @@ impl VideoContext {
                 video_decode_queue_device,
                 video_encode_queue_device,
                 non_coherent_atom_size,
+                support,
+            }))
+        }
+    }
+
+    /// Build a `VideoContext` on an existing [`VkCore`] device.
+    ///
+    /// The core must have been created with [`VkCore::new_with_video`] (or an
+    /// equivalent video-enabled constructor); this validates the video queue
+    /// families and `synchronization2`, creates only the command pools the
+    /// codec layer owns, and keeps the shared device alive through an `Arc`.
+    /// Dropping the returned context destroys those pools but **not** the
+    /// shared instance/device.
+    pub fn from_core(core: Arc<VkCore>) -> Result<Arc<Self>> {
+        let video = core.video_info.context(
+            "VkCore was created without Vulkan Video (use VkCore::new_with_video)",
+        )?;
+        ensure!(
+            core.synchronization2,
+            "VkCore device lacks synchronization2, required for Vulkan Video barriers"
+        );
+        ensure!(
+            core.has_device_ext("VK_KHR_video_queue"),
+            "VkCore device did not enable VK_KHR_video_queue"
+        );
+        let families = unsafe {
+            core.instance
+                .get_physical_device_queue_family_properties(core.physical_device)
+        };
+        if let Some(family) = video.decode_family {
+            ensure!(
+                families.get(family as usize).map_or(false, |q| q
+                    .queue_flags
+                    .contains(vk::QueueFlags::VIDEO_DECODE_KHR)),
+                "VkCore decode queue family {family} is not a video decode queue"
+            );
+        }
+        if let Some(family) = video.encode_family {
+            ensure!(
+                families.get(family as usize).map_or(false, |q| q
+                    .queue_flags
+                    .contains(vk::QueueFlags::VIDEO_ENCODE_KHR)),
+                "VkCore encode queue family {family} is not a video encode queue"
+            );
+        }
+
+        unsafe {
+            let decode = match video.decode_family {
+                Some(family) => Some(VideoQueue {
+                    family,
+                    queue: core.device.get_device_queue(family, 0),
+                    command_pool: create_command_pool(&core.device, family)?,
+                }),
+                None => None,
+            };
+            let encode = match video.encode_family {
+                Some(family) => {
+                    let pool = match create_command_pool(&core.device, family) {
+                        Ok(pool) => pool,
+                        Err(e) => {
+                            if let Some(q) = decode {
+                                core.device.destroy_command_pool(q.command_pool, None);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    Some(VideoQueue {
+                        family,
+                        queue: core.device.get_device_queue(family, 0),
+                        command_pool: pool,
+                    })
+                }
+                None => None,
+            };
+
+            let video_queue_instance =
+                ash::khr::video_queue::Instance::new(&core.entry, &core.instance);
+            let video_queue_device =
+                ash::khr::video_queue::Device::new(&core.instance, &core.device);
+            let video_decode_queue_device = decode
+                .as_ref()
+                .map(|_| ash::khr::video_decode_queue::Device::new(&core.instance, &core.device));
+            let video_encode_queue_device = encode
+                .as_ref()
+                .map(|_| ash::khr::video_encode_queue::Device::new(&core.instance, &core.device));
+
+            let properties = core
+                .instance
+                .get_physical_device_properties(core.physical_device);
+            let device_name = CStr::from_ptr(properties.device_name.as_ptr())
+                .to_string_lossy()
+                .into_owned();
+            let support = VideoSupport {
+                device_name: device_name.clone(),
+                api_version: properties.api_version,
+                h264_decode: video.caps.h264_decode,
+                h264_encode: video.caps.h264_encode,
+                h265_decode: video.caps.h265_decode,
+                h265_encode: video.caps.h265_encode,
+                av1_decode: video.caps.av1_decode,
+                av1_encode: video.caps.av1_encode,
+            };
+
+            log::info!(
+                "[vkvideo] shared device: {device_name} (api {}.{}.{}), decode={:?} encode={:?}",
+                vk::api_version_major(properties.api_version),
+                vk::api_version_minor(properties.api_version),
+                vk::api_version_patch(properties.api_version),
+                video.decode_family,
+                video.encode_family,
+            );
+
+            Ok(Arc::new(Self {
+                owner: DeviceOwner::Shared {
+                    _core: Arc::clone(&core),
+                },
+                instance: core.instance.clone(),
+                physical_device: core.physical_device,
+                device: core.device.clone(),
+                decode,
+                encode,
+                video_queue_instance,
+                video_queue_device,
+                video_decode_queue_device,
+                video_encode_queue_device,
+                non_coherent_atom_size: properties.limits.non_coherent_atom_size.max(1),
                 support,
             }))
         }
@@ -686,8 +828,12 @@ impl Drop for VideoContext {
             if let Some(q) = self.encode {
                 self.device.destroy_command_pool(q.command_pool, None);
             }
-            self.device.destroy_device(None);
-            self.instance.destroy_instance(None);
+            // A shared core owns the instance/device. Only a standalone
+            // context may destroy them here.
+            if self.owner.is_owned() {
+                self.device.destroy_device(None);
+                self.instance.destroy_instance(None);
+            }
         }
     }
 }

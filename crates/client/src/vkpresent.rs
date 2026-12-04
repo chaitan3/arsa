@@ -61,7 +61,8 @@ struct VideoTarget {
 
 impl VideoTarget {
     fn new(core: Arc<VkCore>, codec: Codec, w: u32, h: u32) -> Result<Self> {
-        let ctx = VideoContext::new().context("Vulkan Video decode device")?;
+        let ctx = VideoContext::from_core(core.clone())
+            .context("Vulkan Video shared decode device")?;
         let fps = 60;
         let max_packet = (w as u64) * (h as u64) * 4;
         let decoder = match codec {
@@ -312,8 +313,14 @@ impl Renderer {
         metrics: bool,
         filter_mode: u32,
     ) -> Result<Self> {
-        let (core, surface) = VkCore::new_client(wl_display, wl_surface)
-            .context("create Vulkan Wayland instance/surface")?;
+        let (core, surface) = match codec {
+            Codec::H264 | Codec::H265 | Codec::Av1 => {
+                VkCore::new_client_with_video(wl_display, wl_surface)
+                    .context("create Vulkan Video Wayland instance/surface")?
+            }
+            _ => VkCore::new_client(wl_display, wl_surface)
+                .context("create Vulkan Wayland instance/surface")?,
+        };
         let core = Arc::new(core);
         let surface_loader = surface::Instance::new(&core.entry, &core.instance);
         let swapchain_loader = swapchain::Device::new(&core.instance, &core.device);
@@ -1574,7 +1581,7 @@ mod tests {
         }
         let frame = Nv12Frame::new(w, h, data).expect("nv12");
         let packet = enc.encode(&frame).expect("encode");
-        let core = Arc::new(VkCore::new().expect("vkcore"));
+        let core = Arc::new(VkCore::new_with_video().expect("video vkcore"));
         let mut target = VideoTarget::new(core, Codec::H264, w, h).expect("video target");
         target.decode_and_upload(&packet.data).expect("decode/upload");
     }
@@ -1598,7 +1605,7 @@ mod tests {
         }
         let frame = Nv12Frame::new(w, h, data).expect("nv12");
         let packet = enc.encode(&frame).expect("encode");
-        let core = Arc::new(VkCore::new().expect("vkcore"));
+        let core = Arc::new(VkCore::new_with_video().expect("video vkcore"));
         let mut target = VideoTarget::new(core, Codec::H265, w, h).expect("video target");
         target.decode_and_upload(&packet.data).expect("decode/upload");
     }

@@ -65,8 +65,18 @@ impl Drop for CachedImage {
 
 impl Gpu {
     pub fn new() -> Result<Arc<Self>> {
+        let core = match VkCore::new_with_video() {
+            Ok(c) => {
+                log::info!("[gpu] shared Vulkan device has video queues");
+                c
+            }
+            Err(e) => {
+                log::debug!("[gpu] Vulkan Video queues unavailable ({e:#}); using the regular shared device");
+                VkCore::new().context("create the shared Vulkan context")?
+            }
+        };
         Ok(Arc::new(Self {
-            core: Arc::new(VkCore::new().context("create the shared Vulkan context")?),
+            core: Arc::new(core),
             cache: Mutex::new(HashMap::new()),
         }))
     }
