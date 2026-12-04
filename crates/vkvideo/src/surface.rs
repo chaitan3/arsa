@@ -103,6 +103,48 @@ impl Drop for DecodedSurface {
     }
 }
 
+
+/// Y/UV plane views for an NV12 image, kept alive together.
+pub(crate) struct PlaneViews {
+    device: ash::Device,
+    pub(crate) y: vk::ImageView,
+    pub(crate) uv: vk::ImageView,
+}
+
+impl PlaneViews {
+    pub(crate) fn new(device: &ash::Device, image: vk::Image) -> Result<Self> {
+        let y = create_plane_view(
+            device,
+            image,
+            vk::ImageAspectFlags::PLANE_0,
+            vk::Format::R8_UNORM,
+        )
+        .context("create NV12 Y plane view")?;
+        let uv = match create_plane_view(
+            device,
+            image,
+            vk::ImageAspectFlags::PLANE_1,
+            vk::Format::R8G8_UNORM,
+        ) {
+            Ok(view) => view,
+            Err(e) => {
+                unsafe { device.destroy_image_view(y, None) };
+                return Err(e).context("create NV12 UV plane view");
+            }
+        };
+        Ok(Self { device: device.clone(), y, uv })
+    }
+}
+
+impl Drop for PlaneViews {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_image_view(self.y, None);
+            self.device.destroy_image_view(self.uv, None);
+        }
+    }
+}
+
 fn create_plane_view(
     device: &ash::Device,
     image: vk::Image,

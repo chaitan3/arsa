@@ -37,6 +37,7 @@
 mod av1;
 mod av1_ffi;
 mod av1_obu;
+mod convert;
 mod device;
 mod frame;
 mod h264;

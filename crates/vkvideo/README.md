@@ -12,7 +12,10 @@ are wired up:
   physical device supports.
 * `H264Encoder`/`H265Encoder`/`Av1Encoder` consume tightly packed NV12 frames
   and write Annex-B / AV1 OBU packets using Vulkan Video. Parameter sets are
-  exposed separately through `parameter_sets()`.
+  exposed separately through `parameter_sets()`. `encode_bgra_scanout()` uses
+  the shared compute queue to convert an imported BGRA/RGBA scanout image to
+  NV12 storage planes and copies them into the encoder input without CPU pixel
+  work.
 * `H264Decoder`/`H265Decoder`/`Av1Decoder` accept those packets (the parameter
   sets are bound to the decode session) and either return NV12 frames through
   host readback (`decode`) or keep the decoded NV12 image on the GPU for

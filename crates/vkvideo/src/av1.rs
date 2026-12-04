@@ -18,8 +18,10 @@ use crate::av1_ffi;
 use crate::av1_obu::{
     parse_picture, Av1SequenceParams, FrameHeaderSyntax, SequenceHeaderSyntax,
 };
+use rdma_display_vkcore::VkCore;
 use crate::device::{align_up, Buffer, ImageResource, VideoContext, VideoQueue};
 use crate::frame::EncodedFrame;
+use crate::surface::PlaneViews;
 use crate::nv12::Nv12Frame;
 use crate::surface::DecodedSurface;
 use crate::video::{
@@ -259,7 +261,9 @@ pub struct Av1Encoder {
     session: Session,
     params: Av1SequenceParams,
     input: ImageResource,
+    input_views: PlaneViews,
     input_layout: vk::ImageLayout,
+    converter: Option<crate::convert::BgraNv12Converter>,
     dpb: [ImageResource; 2],
     staging: Buffer,
     bitstream: Buffer,
@@ -391,9 +395,10 @@ impl Av1Encoder {
             config.width,
             config.height,
             src_usage,
-            &[queue.family],
+            &context.nv12_queue_families(queue.family),
             profile.profile(),
         )?;
+        let input_views = PlaneViews::new(&context.device, input.image)?;
         let dpb0 = context.create_nv12_image(
             config.width,
             config.height,
@@ -460,7 +465,9 @@ impl Av1Encoder {
             session,
             params,
             input,
+            input_views,
             input_layout: vk::ImageLayout::UNDEFINED,
+            converter: None,
             dpb: [dpb0, dpb1],
             staging,
             bitstream,
@@ -483,21 +490,75 @@ impl Av1Encoder {
 
     /// Encode one frame as a shown key frame (all-intra IDR equivalent).
     pub fn encode(&mut self, frame: &Nv12Frame) -> Result<EncodedFrame> {
-        ensure!(
-            frame.width() == self.config.width && frame.height() == self.config.height,
-            "frame {}x{} != encoder {}x{}",
-            frame.width(),
-            frame.height(),
-            self.config.width,
-            self.config.height
-        );
+        self.encode_impl(Some(frame), None)
+    }
 
-        self.staging.as_mut_slice().fill(0);
-        self.staging.write(frame.as_slice())?;
+    /// The encoder-owned NV12 input image's Y/UV plane views. A caller can
+    /// fill these views on a shared graphics/compute queue before
+    /// [`encode_bgra_scanout`](Self::encode_bgra_scanout).
+    pub fn input_plane_views(&self) -> (vk::ImageView, vk::ImageView) {
+        (self.input_views.y, self.input_views.uv)
+    }
+
+    /// Preflight the GPU scanout converter so a session can choose the
+    /// texture-direct path before the first frame.
+    pub fn prepare_bgra_scanout(&mut self, core: &VkCore) -> Result<()> {
+        if self.converter.is_none() {
+            self.converter = Some(crate::convert::BgraNv12Converter::new(
+                core,
+                self.queue.family,
+                self.config.width,
+                self.config.height,
+            )?);
+        }
+        Ok(())
+    }
+
+    /// Convert a BGRA/RGBA scanout image directly into the encoder input on the
+    /// shared graphics/compute queue, then encode it. No CPU pixel work or
+    /// staging upload. `scanout_view` must be in SHADER_READ_ONLY_OPTIMAL.
+    pub fn encode_bgra_scanout(
+        &mut self,
+        core: &VkCore,
+        scanout_view: vk::ImageView,
+    ) -> Result<EncodedFrame> {
+        let (w, h) = (self.config.width, self.config.height);
+        if self.converter.is_none() {
+            self.converter = Some(crate::convert::BgraNv12Converter::new(
+                core,
+                self.queue.family,
+                w,
+                h,
+            )?);
+        }
+        let images = self
+            .converter
+            .as_mut()
+            .expect("converter initialized")
+            .convert(core, scanout_view, w, h)?;
+        self.encode_impl(None, Some(images))
+    }
+
+    fn encode_impl(&mut self, frame: Option<&Nv12Frame>, upload_images: Option<(vk::Image, vk::Image)>) -> Result<EncodedFrame> {
+        let staging_buf = if let Some(frame) = frame {
+            ensure!(
+                frame.width() == self.config.width && frame.height() == self.config.height,
+                "frame {}x{} != encoder {}x{}",
+                frame.width(),
+                frame.height(),
+                self.config.width,
+                self.config.height
+            );
+            self.staging.as_mut_slice().fill(0);
+            self.staging.write(frame.as_slice())?;
+            Some(self.staging.buffer)
+        } else {
+            None
+        };
 
         let slot = (self.frame_index % 2) as usize;
         let old_input_layout = self.input_layout;
-        let staging_buf = self.staging.buffer;
+        let upload_images = upload_images;
         let input_image = self.input.image;
         let input_view = self.input.view;
         let dpb_view = self.dpb[slot].view;
@@ -628,39 +689,77 @@ impl Av1Encoder {
         let context = self.context.clone();
         context.one_shot(&queue, |cb| unsafe {
             let dev = &context.device;
-            let src_stage = if old_input_layout == vk::ImageLayout::UNDEFINED {
-                vk::PipelineStageFlags2::NONE
-            } else {
-                vk::PipelineStageFlags2::VIDEO_ENCODE_KHR
-            };
-            let src_access = if old_input_layout == vk::ImageLayout::UNDEFINED {
-                vk::AccessFlags2::NONE
-            } else {
-                vk::AccessFlags2::VIDEO_ENCODE_READ_KHR
-            };
-            image_barrier(
-                dev,
-                cb,
-                input_image,
-                old_input_layout,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                src_stage,
-                src_access,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_WRITE,
-            );
-            copy_buffer_to_nv12(dev, cb, staging_buf, input_image, width, height);
-            image_barrier(
-                dev,
-                cb,
-                input_image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::ImageLayout::VIDEO_ENCODE_SRC_KHR,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_WRITE,
-                vk::PipelineStageFlags2::VIDEO_ENCODE_KHR,
-                vk::AccessFlags2::VIDEO_ENCODE_READ_KHR,
-            );
+            if let Some(staging_buf) = staging_buf {
+                let src_stage = if old_input_layout == vk::ImageLayout::UNDEFINED {
+                    vk::PipelineStageFlags2::NONE
+                } else {
+                    vk::PipelineStageFlags2::VIDEO_ENCODE_KHR
+                };
+                let src_access = if old_input_layout == vk::ImageLayout::UNDEFINED {
+                    vk::AccessFlags2::NONE
+                } else {
+                    vk::AccessFlags2::VIDEO_ENCODE_READ_KHR
+                };
+                image_barrier(
+                    dev,
+                    cb,
+                    input_image,
+                    old_input_layout,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    src_stage,
+                    src_access,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                );
+                copy_buffer_to_nv12(dev, cb, staging_buf, input_image, width, height);
+                image_barrier(
+                    dev,
+                    cb,
+                    input_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::VIDEO_ENCODE_SRC_KHR,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                    vk::PipelineStageFlags2::VIDEO_ENCODE_KHR,
+                    vk::AccessFlags2::VIDEO_ENCODE_READ_KHR,
+                );
+            } else if let Some((storage_y, storage_uv)) = upload_images {
+                let src_stage = if old_input_layout == vk::ImageLayout::UNDEFINED {
+                    vk::PipelineStageFlags2::NONE
+                } else {
+                    vk::PipelineStageFlags2::VIDEO_ENCODE_KHR
+                };
+                let src_access = if old_input_layout == vk::ImageLayout::UNDEFINED {
+                    vk::AccessFlags2::NONE
+                } else {
+                    vk::AccessFlags2::VIDEO_ENCODE_READ_KHR
+                };
+                image_barrier(
+                    dev,
+                    cb,
+                    input_image,
+                    old_input_layout,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    src_stage,
+                    src_access,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                );
+                crate::video::copy_r8_images_to_nv12(
+                    dev, cb, storage_y, storage_uv, input_image, width, height,
+                );
+                image_barrier(
+                    dev,
+                    cb,
+                    input_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::VIDEO_ENCODE_SRC_KHR,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                    vk::PipelineStageFlags2::VIDEO_ENCODE_KHR,
+                    vk::AccessFlags2::VIDEO_ENCODE_READ_KHR,
+                );
+            }
             dev.cmd_reset_query_pool(cb, query_pool, 0, 1);
             let vq = context.video_queue_device.fp();
             let eq = context

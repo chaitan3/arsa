@@ -2022,12 +2022,20 @@ fn run_capture(
                                 fmt.frame_bytes() as usize,
                             )?;
                         }
-                        // Lossless on the GPU: import the scanout into the
-                        // encoder and encode straight from GPU memory. When this
+                        // Lossless and Vulkan Video can import the scanout
+                        // and encode straight from GPU memory. When this
                         // succeeds we never touch the materializer — its
                         // per-frame dmabuf re-import would dominate the frame.
+                        let video_codec = matches!(
+                            session_codec,
+                            rdma_display_codec::Codec::H264
+                                | rdma_display_codec::Codec::H265
+                                | rdma_display_codec::Codec::Av1
+                        );
+                        let scanout_codec = session_codec == rdma_display_codec::Codec::Lossless
+                            || (video_codec && fc.video_scanout_ready());
                         let mut texture_ok = false;
-                        if session_codec == rdma_display_codec::Codec::Lossless && fc.has_gpu() {
+                        if scanout_codec && fc.has_gpu() {
                             match fc.set_scanout(&d) {
                                 Ok(()) => {
                                     texture_ok = true;
@@ -2037,7 +2045,8 @@ fn run_capture(
                                 Err(e) => {
                                     if !fc.scanout_warned {
                                         log::warn!(
-                                            "[server] lossless Vulkan scanout import failed ({e:#}); waiting for a usable scanout"
+                                            "[server] Vulkan scanout import failed for {} ({e:#}); using the materializer",
+                                            session_codec.name()
                                         );
                                         fc.scanout_warned = true;
                                     }
@@ -2162,7 +2171,7 @@ fn run_capture(
                         let out = match mem {
                             rdma_display_rdma::SlotMem::Host(out) => out,
                             rdma_display_rdma::SlotMem::Gpu => {
-                                if !fc.uses_scanout() {
+                                if !fc.uses_gpu_output() {
                                     return Ok(rdma_display_rdma::FrameFill::host(
                                         false,
                                         0,
@@ -2179,8 +2188,8 @@ fn run_capture(
                             }
                         };
                         if fc.uses_scanout() {
-                            // lossless texture-direct: encode from the imported
-                            // dmabuf, write into the host staging slot
+                            // lossless/video texture-direct: encode from the
+                            // imported dmabuf, write into the host staging slot
                             let (changed, n, t) = fc.encode_scanout(slot, out)?;
                             return Ok(rdma_display_rdma::FrameFill {
                                 changed,
@@ -2360,6 +2369,8 @@ struct FrameCodec {
     /// Vulkan Video hardware encoder for h264/h265/av1 codecs.
     video: Option<VideoEncoder>,
     video_context: Option<std::sync::Arc<rdma_display_vkvideo::VideoContext>>,
+    /// The Vulkan Video encoder has a working GPU scanout→NV12 converter.
+    video_scanout: bool,
     /// shared Vulkan device + scanout import cache
     gpu: Option<Arc<gpu::Gpu>>,
     /// currently sampled scanout (owned by the cache)
@@ -2385,6 +2396,7 @@ impl FrameCodec {
             vk: None,
             video: None,
             video_context: None,
+            video_scanout: false,
             gpu: None,
             last_image: None,
             frame_bytes: 0,
@@ -2404,6 +2416,7 @@ impl FrameCodec {
         self.vk = None;
         self.video = None;
         self.video_context = None;
+        self.video_scanout = false;
         self.gpu = None;
         self.last_image = None;
         self.geom = None;
@@ -2476,6 +2489,17 @@ impl FrameCodec {
                     ),
                     _ => unreachable!(),
                 });
+                self.video_scanout = match self.video.as_mut().expect("video encoder") {
+                    VideoEncoder::H264(e) => e.prepare_bgra_scanout(&gpu.core).is_ok(),
+                    VideoEncoder::H265(e) => e.prepare_bgra_scanout(&gpu.core).is_ok(),
+                    VideoEncoder::Av1(e) => e.prepare_bgra_scanout(&gpu.core).is_ok(),
+                };
+                if !self.video_scanout {
+                    log::warn!(
+                        "[server] {}: GPU scanout conversion unavailable; using materializer",
+                        codec.name()
+                    );
+                }
                 self.video_context = Some(ctx);
                 log::info!(
                     "[server] {} hardware encoder: Vulkan Video all-intra",
@@ -2554,12 +2578,59 @@ impl FrameCodec {
         Ok(n)
     }
 
+    fn encode_video_scanout(&mut self, out: &mut [u8]) -> Result<usize> {
+        use rdma_display_vkcore::ash::vk;
+        let gpu = self.gpu.clone().context("Vulkan Video scanout GPU")?;
+        let img = self
+            .last_image
+            .as_ref()
+            .context("no imported Vulkan Video scanout")?
+            .clone();
+        ensure!(
+            matches!(
+                img.format,
+                vk::Format::B8G8R8A8_UNORM | vk::Format::R8G8B8A8_UNORM
+            ),
+            "unsupported Vulkan Video scanout format {:?}",
+            img.format
+        );
+        let view = img.view();
+        let t = std::time::Instant::now();
+        let encoded = match self.video.as_mut().context("video encoder")? {
+            VideoEncoder::H264(e) => e.encode_bgra_scanout(&gpu.core, view)?,
+            VideoEncoder::H265(e) => e.encode_bgra_scanout(&gpu.core, view)?,
+            VideoEncoder::Av1(e) => e.encode_bgra_scanout(&gpu.core, view)?,
+        };
+        let n = encoded.data.len();
+        ensure!(
+            n <= out.len(),
+            "video packet {n} exceeds staging slot {}",
+            out.len()
+        );
+        out[..n].copy_from_slice(&encoded.data);
+        self.first = false;
+        let _ = t.elapsed();
+        Ok(n)
+    }
+
     fn has_gpu(&self) -> bool {
-        self.vk.is_some()
+        self.vk.is_some() || self.video.is_some()
     }
 
     /// Whether the texture-direct path is active for this frame.
     fn uses_scanout(&self) -> bool {
+        self.scanout && (self.vk.is_some() || (self.video.is_some() && self.video_scanout))
+    }
+
+    /// Whether this session can take the GPU video scanout path.
+    fn video_scanout_ready(&self) -> bool {
+        self.video.is_some() && self.video_scanout
+    }
+
+    /// Only the lossless encoder can write its coded stream into a
+    /// dma-buf-registered GPU slot; Vulkan Video output is copied to the host
+    /// staging slot.
+    fn uses_gpu_output(&self) -> bool {
         self.scanout && self.vk.is_some()
     }
 
@@ -2568,15 +2639,15 @@ impl FrameCodec {
         self.last_image = None;
     }
 
-    /// Import the scanout dmabuf into the Vulkan encoder so
+    /// Import the scanout dmabuf into the shared Vulkan device so
     /// [`encode_scanout`](Self::encode_scanout) samples it directly.
     fn set_scanout(&mut self, d: &rdma_display_capture::DmabufScanout) -> Result<()> {
         let Some(gpu) = self.gpu.as_ref() else {
             anyhow::bail!("no Vulkan GPU");
         };
-        let Some(vk) = self.vk.as_mut() else {
+        if self.vk.is_none() && self.video.is_none() {
             anyhow::bail!("no Vulkan encoder");
-        };
+        }
         use rdma_display_vkcore::ash::vk;
         let img = gpu.import(d)?;
         if !matches!(
@@ -2584,7 +2655,7 @@ impl FrameCodec {
             vk::Format::B8G8R8A8_UNORM | vk::Format::R8G8B8A8_UNORM
         ) {
             anyhow::bail!(
-                "scanout fourcc {:#010x} is not 8-bit BGRA/RGBA; the Vulkan lossless path cannot import it",
+                "scanout fourcc {:#010x} is not 8-bit BGRA/RGBA; the Vulkan scanout path cannot import it",
                 d.format.fourcc
             );
         }
@@ -2596,11 +2667,13 @@ impl FrameCodec {
             return Ok(());
         }
         img.ensure_layout(rdma_display_vkcore::ash::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
-        vk.set_scanout_image(img.view())?;
+        if let Some(vk) = self.vk.as_mut() {
+            vk.set_scanout_image(img.view())?;
+        }
         self.last_image = Some(img);
         if !self.scanout {
             log::debug!(
-                "[server] lossless Vulkan: scanout imported (modifier={:#x})",
+                "[server] Vulkan scanout imported (modifier={:#x})",
                 d.format.modifier
             );
         }
@@ -2615,6 +2688,17 @@ impl FrameCodec {
         slot_idx: usize,
         out: &mut [u8],
     ) -> Result<(bool, usize, rdma_display_proto::MatTimes)> {
+        if self.video.is_some() {
+            let n = self.encode_video_scanout(out)?;
+            return Ok((
+                true,
+                n,
+                rdma_display_proto::MatTimes::new(
+                    rdma_display_proto::MatKind::Lossless,
+                    [0, 0, 0, 0, 0, 0],
+                ),
+            ));
+        }
         let staging = self.staging.lock().unwrap().clone();
         let target = staging.as_ref().and_then(|s| {
             s.buffer_for(slot_idx, out.as_ptr() as *mut u8)

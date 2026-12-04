@@ -408,20 +408,22 @@ tests live in `crates/codec`; performance notes are in
 ### Vulkan Video (`h264`, `h265`, `av1`)
 
 These are standard hardware lossy codecs, not replacements for the lossless
-path. The server converts its scanout to NV12, encodes with
-`VK_KHR_video_encode_*`, and sends the access unit through the normal slot
-path. The client decodes with `VK_KHR_video_decode_*` directly into a
-sampleable NV12 DPB/output image; the presenter samples its R8 luma and R8G8
-chroma plane views with the NV12 shader. There is no decoded-frame CPU
-readback, split, or upload. The current implementation is all-intra, 8-bit
-4:2:0, and capability-gated. AV1 encode uses a small local FFI for structures
-newer than Ash 0.38.
+path. The server imports the compositor's scanout dma-buf into the shared
+`VkCore`, runs a compute shader that converts RGB→NV12 into two GPU storage
+planes, copies those planes into the Vulkan Video encoder input, and encodes
+with `VK_KHR_video_encode_*`. When the scanout import or GPU conversion is not
+available (for example a host-linear QEMU scanout or unsupported storage
+format), the existing materializer/CPU conversion remains the fallback.
+The client decodes with `VK_KHR_video_decode_*` directly into a sampleable
+NV12 DPB/output image; the presenter samples its R8 luma and R8G8 chroma plane
+views with the NV12 shader. There is no decoded-frame CPU readback, split, or
+upload. The current implementation is all-intra, 8-bit 4:2:0, and
+capability-gated. AV1 encode uses a small local FFI for structures newer than
+Ash 0.38.
 
-The video queues/sessions use the shared `VkCore` device. Decoder output
-images are created for both the video and graphics/compute queue families so
-the presenter can sample them. The server-side scanout→NV12 conversion is
-still a CPU pass before the hardware encoder; the next optimization is a GPU
-scanout conversion feeding the encoder input image directly.
+The video queues/sessions use the shared `VkCore` device. Encoder input and
+decoder output images are created for both the video and graphics/compute queue
+families, and the scanout conversion runs on the shared compute queue.
 
 ### Lossy (PyroWave)
 
@@ -525,6 +527,7 @@ lossless paths address slot regions with a byte offset into that buffer.
 | lossy | RDMA | **3** R8 decode planes + **S** swapchain images (+ PyroWave internals) | **P** packet pushes into PyroWave; GPU decode writes planes | YUV→RGB in fragment shader→swapchain | **0** full-frame copies |
 | lossy | TCP | same **3** R8 planes + **S** swapchain images | **P** packet pushes; GPU decode writes planes | YUV→RGB in fragment shader→swapchain | **0** full-frame copies |
 | h264/h265/av1 | RDMA/TCP | **1** decoded NV12 DPB/output image (R8 + R8G8 plane views) + **S** swapchain images | Vulkan Video decode writes the image directly; no readback/split/upload | NV12→RGB in fragment shader→swapchain | **0** full-frame copies |
+| h264/h265/av1 server | RDMA/TCP | one imported scanout + two small storage planes + encoder input | GPU RGB→NV12 compute + GPU plane copies into the encoder input | Vulkan Video encode→host staging slot | **0** CPU pixel copies on the scanout path |
 
 Notes:
 

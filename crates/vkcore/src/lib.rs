@@ -35,6 +35,10 @@ pub struct VkCore {
     /// Whether `synchronization2` is actually supported by the physical
     /// device. Vulkan Video barriers depend on it.
     pub synchronization2: bool,
+    /// Whether `shaderStorageImageExtendedFormats` was supported by the
+    /// physical device. The video constructors require it so an NV12 encoder
+    /// input can be written through R8/R8G8 storage-image plane views.
+    pub shader_storage_image_extended_formats: bool,
     /// Video queue families/codec support enabled on this device, or `None`
     /// when it was created without the video path (the default
     /// [`VkCore::new`]/[`VkCore::new_client`] behavior).
@@ -50,6 +54,7 @@ fn has_ext(props: &[vk::ExtensionProperties], name: &str) -> bool {
         n.to_bytes() == name.as_bytes()
     })
 }
+
 
 impl VkCore {
     /// Create the client-side Vulkan device with a Wayland surface and the
@@ -285,6 +290,8 @@ impl VkCore {
                     command_pool,
                     api_version,
                     synchronization2: probe13.synchronization2 == vk::TRUE,
+                    shader_storage_image_extended_formats:
+                        probe.features.shader_storage_image_extended_formats == vk::TRUE,
                     video_info: None,
                     instance_ci,
                     device_ci,
@@ -457,12 +464,13 @@ impl VkCore {
             probe13.p_next = &mut probe_av1 as *mut _ as *mut c_void;
             instance.get_physical_device_features2(physical_device, &mut probe);
             log::info!(
-                "[vkcore] client video features: shaderInt16={} subgroupSizeControl={} synchronization2={} dynamicRendering={} av1Encode={}",
+                "[vkcore] client video features: shaderInt16={} subgroupSizeControl={} synchronization2={} dynamicRendering={} av1Encode={} storageImageExtendedFormats={}",
                 probe.features.shader_int16 == vk::TRUE,
                 probe13.subgroup_size_control == vk::TRUE,
                 probe13.synchronization2 == vk::TRUE,
                 probe13.dynamic_rendering == vk::TRUE,
                 probe_av1.video_encode_av1 == vk::TRUE,
+                probe.features.shader_storage_image_extended_formats == vk::TRUE,
             );
             if probe.features.shader_int16 != vk::TRUE
                 || probe13.subgroup_size_control != vk::TRUE
@@ -477,6 +485,9 @@ impl VkCore {
                 bail!("device advertises AV1 encode without the required feature");
             }
 
+            if probe.features.shader_storage_image_extended_formats == vk::TRUE {
+                feat2.features.shader_storage_image_extended_formats = vk::TRUE;
+            }
             if video_info.caps.av1_encode {
                 av1_features.video_encode_av1 = vk::TRUE;
             }
@@ -579,6 +590,8 @@ impl VkCore {
                     command_pool,
                     api_version,
                     synchronization2: true,
+                    shader_storage_image_extended_formats:
+                        probe.features.shader_storage_image_extended_formats == vk::TRUE,
                     video_info: Some(video_info),
                     instance_ci,
                     device_ci,
@@ -782,6 +795,8 @@ impl VkCore {
                 command_pool,
                 api_version,
                 synchronization2: probe13.synchronization2 == vk::TRUE,
+                shader_storage_image_extended_formats:
+                    probe.features.shader_storage_image_extended_formats == vk::TRUE,
                 video_info: None,
                 instance_ci,
                 device_ci,
@@ -930,11 +945,12 @@ impl VkCore {
             probe13.p_next = &mut probe_av1 as *mut _ as *mut c_void;
             instance.get_physical_device_features2(physical_device, &mut probe);
             log::info!(
-                "[vkcore] video features: shaderInt16={} subgroupSizeControl={} synchronization2={} av1Encode={}",
+                "[vkcore] video features: shaderInt16={} subgroupSizeControl={} synchronization2={} av1Encode={} storageImageExtendedFormats={}",
                 probe.features.shader_int16 == vk::TRUE,
                 probe13.subgroup_size_control == vk::TRUE,
                 probe13.synchronization2 == vk::TRUE,
                 probe_av1.video_encode_av1 == vk::TRUE,
+                probe.features.shader_storage_image_extended_formats == vk::TRUE,
             );
             if probe.features.shader_int16 != vk::TRUE
                 || probe13.subgroup_size_control != vk::TRUE
@@ -946,6 +962,9 @@ impl VkCore {
             }
             if video_info.caps.av1_encode && probe_av1.video_encode_av1 != vk::TRUE {
                 bail!("device advertises AV1 encode without the required feature");
+            }
+            if probe.features.shader_storage_image_extended_formats == vk::TRUE {
+                feat2.features.shader_storage_image_extended_formats = vk::TRUE;
             }
 
             if video_info.caps.av1_encode {
@@ -1054,6 +1073,8 @@ impl VkCore {
                 command_pool,
                 api_version,
                 synchronization2: true,
+                shader_storage_image_extended_formats:
+                    probe.features.shader_storage_image_extended_formats == vk::TRUE,
                 video_info: Some(video_info),
                 instance_ci,
                 device_ci,

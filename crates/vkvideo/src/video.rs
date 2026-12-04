@@ -353,6 +353,73 @@ pub(crate) fn decode_image_source(
     }
 }
 
+
+/// Copy one R8 and one R8G8 image into the two planes of an NV12 image. The
+/// source images must be in TRANSFER_SRC_OPTIMAL and the destination in
+/// TRANSFER_DST_OPTIMAL.
+pub(crate) unsafe fn copy_r8_images_to_nv12(
+    device: &ash::Device,
+    cb: vk::CommandBuffer,
+    y: vk::Image,
+    uv: vk::Image,
+    dst: vk::Image,
+    width: u32,
+    height: u32,
+) {
+    let y_copy = vk::ImageCopy {
+        src_subresource: vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        dst_subresource: vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::PLANE_0,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        extent: vk::Extent3D { width, height, depth: 1 },
+        ..Default::default()
+    };
+    device.cmd_copy_image(
+        cb,
+        y,
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        dst,
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        &[y_copy],
+    );
+    let uv_copy = vk::ImageCopy {
+        src_subresource: vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        dst_subresource: vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::PLANE_1,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        extent: vk::Extent3D {
+            width: width / 2,
+            height: height / 2,
+            depth: 1,
+        },
+        ..Default::default()
+    };
+    device.cmd_copy_image(
+        cb,
+        uv,
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        dst,
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        &[uv_copy],
+    );
+}
+
 pub(crate) unsafe fn copy_buffer_to_nv12(
     device: &ash::Device,
     cb: vk::CommandBuffer,
