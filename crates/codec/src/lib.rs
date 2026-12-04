@@ -67,11 +67,12 @@
 //! fence, before posting the frame (the payload is small, so this is cheap and
 //! gives the client a hard integrity check on the coded stream).
 //!
-//! ## Adding lossy later
+//! ## Lossy and Vulkan Video codecs
 //!
-//! [`Codec`] is the selector: `Raw`, `Lossless` today; a lossy codec is a new
-//! id + a new encoder/decoder. The frame is self-describing via the header
-//! `codec` byte, so the client dispatches without a protocol change.
+//! [`Codec`] is the selector. PyroWave is an intra-only GPU codec with its own
+//! bitstream; H.264/H.265/AV1 are standard Vulkan Video bitstreams handled by
+//! the client/server hardware codec paths. Raw/lossless remain the
+//! pixel-perfect paths.
 
 use anyhow::{ensure, Result};
 
@@ -93,9 +94,11 @@ pub const MODE_DPCM: u32 = 2;
 
 pub const CODEC_RAW: u8 = 0;
 pub const CODEC_LOSSLESS: u8 = 1;
-/// Reserved for a future lossy codec (hardware/vendor bitstream). Recognized
-/// so ids are stable, but not implemented yet.
+/// PyroWave lossy codec, and the Vulkan Video codec ids.
 pub const CODEC_LOSSY: u8 = 2;
+pub const CODEC_H264: u8 = 3;
+pub const CODEC_H265: u8 = 4;
+pub const CODEC_AV1: u8 = 5;
 
 /// Bytes per pixel the materializer always produces (BGRA / XRGB, 4 bpp).
 pub const BPP: u32 = 4;
@@ -106,10 +109,13 @@ pub const BPP: u32 = 4;
 pub enum Codec {
     Raw,
     Lossless,
-    /// Reserved selector for a future lossy codec. Parses and round-trips as
-    /// an id so a lossy codec can be added without a protocol change; nothing
-    /// implements it yet (`implemented()` is false).
+    /// PyroWave lossy codec.
     Lossy,
+    /// Standard hardware lossy codecs; the bitstream is handled by Vulkan
+    /// Video, not by this crate's CPU reference codec.
+    H264,
+    H265,
+    Av1,
 }
 
 impl Codec {
@@ -117,7 +123,10 @@ impl Codec {
         match s {
             "raw" | "off" | "none" => Some(Codec::Raw),
             "lossless" | "ll" => Some(Codec::Lossless),
-            "lossy" => Some(Codec::Lossy),
+            "lossy" | "pyrowave" | "pyro" => Some(Codec::Lossy),
+            "h264" | "avc" => Some(Codec::H264),
+            "h265" | "hevc" => Some(Codec::H265),
+            "av1" => Some(Codec::Av1),
             _ => None,
         }
     }
@@ -127,6 +136,9 @@ impl Codec {
             Codec::Raw => "raw",
             Codec::Lossless => "lossless",
             Codec::Lossy => "lossy",
+            Codec::H264 => "h264",
+            Codec::H265 => "h265",
+            Codec::Av1 => "av1",
         }
     }
 
@@ -135,6 +147,9 @@ impl Codec {
             Codec::Raw => CODEC_RAW,
             Codec::Lossless => CODEC_LOSSLESS,
             Codec::Lossy => CODEC_LOSSY,
+            Codec::H264 => CODEC_H264,
+            Codec::H265 => CODEC_H265,
+            Codec::Av1 => CODEC_AV1,
         }
     }
 
@@ -143,6 +158,9 @@ impl Codec {
             CODEC_RAW => Some(Codec::Raw),
             CODEC_LOSSLESS => Some(Codec::Lossless),
             CODEC_LOSSY => Some(Codec::Lossy),
+            CODEC_H264 => Some(Codec::H264),
+            CODEC_H265 => Some(Codec::H265),
+            CODEC_AV1 => Some(Codec::Av1),
             _ => None,
         }
     }
@@ -162,6 +180,9 @@ impl Codec {
             Codec::Raw => Some(geom.frame_bytes()),
             Codec::Lossless => Some(geom.max_coded_len()),
             Codec::Lossy => None,
+            // The raw BGRA frame is written into the slot first; the
+            // hardware encoder then replaces it with a smaller bitstream.
+            Codec::H264 | Codec::H265 | Codec::Av1 => Some(geom.frame_bytes()),
         }
     }
 }
@@ -831,12 +852,23 @@ mod tests {
         assert_eq!(Codec::parse("lossless"), Some(Codec::Lossless));
         assert_eq!(Codec::parse("lossy"), Some(Codec::Lossy));
         assert_eq!(Codec::parse("nope"), None);
-        for c in [Codec::Raw, Codec::Lossless, Codec::Lossy] {
+        assert_eq!(Codec::parse("lossy"), Some(Codec::Lossy));
+        assert_eq!(Codec::parse("pyrowave"), Some(Codec::Lossy));
+        assert_eq!(Codec::parse("pyro"), Some(Codec::Lossy));
+        assert_eq!(Codec::parse("h264"), Some(Codec::H264));
+        assert_eq!(Codec::parse("avc"), Some(Codec::H264));
+        assert_eq!(Codec::parse("h265"), Some(Codec::H265));
+        assert_eq!(Codec::parse("hevc"), Some(Codec::H265));
+        assert_eq!(Codec::parse("av1"), Some(Codec::Av1));
+        for c in [Codec::Raw, Codec::Lossless, Codec::Lossy, Codec::H264, Codec::H265, Codec::Av1] {
             assert_eq!(Codec::from_id(c.id()), Some(c));
         }
         assert!(Codec::Raw.implemented());
         assert!(Codec::Lossless.implemented());
         assert!(Codec::Lossy.implemented());
+        assert!(Codec::H264.implemented());
+        assert!(Codec::H265.implemented());
+        assert!(Codec::Av1.implemented());
     }
 
     #[test]

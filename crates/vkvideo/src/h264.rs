@@ -17,7 +17,7 @@ use crate::video::{
 };
 
 const PROFILE_MAIN: StdVideoH264ProfileIdc = StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_MAIN;
-const LEVEL_4_1: StdVideoH264LevelIdc = StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_1;
+const LEVEL_5_2: StdVideoH264LevelIdc = StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_5_2;
 const CHROMA_420: StdVideoH264ChromaFormatIdc =
     StdVideoH264ChromaFormatIdc_STD_VIDEO_H264_CHROMA_FORMAT_IDC_420;
 const POC_TYPE_0: StdVideoH264PocType = StdVideoH264PocType_STD_VIDEO_H264_POC_TYPE_0;
@@ -217,7 +217,7 @@ impl H264Params {
             let mut sps: StdVideoH264SequenceParameterSet = std::mem::zeroed();
             sps.flags = sps_flags;
             sps.profile_idc = PROFILE_MAIN;
-            sps.level_idc = LEVEL_4_1;
+            sps.level_idc = LEVEL_5_2;
             sps.chroma_format_idc = CHROMA_420;
             sps.seq_parameter_set_id = 0;
             sps.bit_depth_luma_minus8 = 0;

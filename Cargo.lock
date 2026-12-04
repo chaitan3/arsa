@@ -2530,6 +2530,7 @@ dependencies = [
  "rdma-display-rdma",
  "rdma-display-vkcodec",
  "rdma-display-vkcore",
+ "rdma-display-vkvideo",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
@@ -2580,6 +2581,7 @@ dependencies = [
  "rdma-display-rdma",
  "rdma-display-vkcodec",
  "rdma-display-vkcore",
+ "rdma-display-vkvideo",
  "serde_json",
 ]
 

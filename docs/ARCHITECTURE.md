@@ -38,7 +38,7 @@ capture source            (drm poll / qemu D-Bus signal)
 materializer (Vulkan)     import scanout dmabuf, copy to host staging
    │  staging slot (pinned host RAM)
    ▼
-codec                     raw | lossless (GPU) | lossy (GPU)
+codec                     raw | lossless (GPU) | pyrowave (GPU) | h264/h265/av1 (Vulkan Video)
    │  coded bytes in the slot
    ▼
 RDMA WRITE + immediate ────────────────────────────► recv slot
@@ -333,7 +333,7 @@ nothing queues and no GPU work is spent on a frame that will not be shown.
 
 ## 6. Codecs (`crates/codec`, `crates/vkcodec`)
 
-Selected with the server's `--codec auto|raw|lossless|lossy` (default `auto`).
+Selected with the server's `--codec auto|raw|lossless|h264|h265|av1|lossy` (default `auto`). `lossy`/`pyrowave` aliases the PyroWave path.
 The client sends its preference in `Hello.codec_pref` (`CODEC_ANY` = none); the
 server makes the final choice and reports it in the `Codec` message, which the
 client uses to size its slots and build its decoder. With `auto` the client may
@@ -344,7 +344,10 @@ on the server overrides the client's request (logged). Ids:
 | --- | --- | --- |
 | 0 | `raw` | no header; the slot holds the raw frame (`stride × height`). |
 | 1 | `lossless` | tile-delta against the previous frame; GPU-encoded. |
-| 2 | `lossy` | PyroWave intra-only GPU codec; needs `libpyrowave-shared.so`. |
+| 2 | `lossy`/`pyrowave` | PyroWave intra-only GPU codec; needs `libpyrowave-shared.so`. |
+| 3 | `h264` | Vulkan Video hardware all-intra H.264. |
+| 4 | `h265` | Vulkan Video hardware all-intra H.265. |
+| 5 | `av1` | Vulkan Video hardware all-intra AV1 where supported. |
 
 ### Lossless (v2)
 
@@ -401,6 +404,21 @@ applies `.bgra`. The client decodes the coded stream with its Vulkan compute
 decoder (`crates/client/src/vklossless.rs`). The CPU reference and round-trip
 tests live in `crates/codec`; performance notes are in
 [`DEBUG.md`](DEBUG.md#3-performance).
+
+### Vulkan Video (`h264`, `h265`, `av1`)
+
+These are standard hardware lossy codecs, not replacements for the lossless
+path. The server converts its scanout to NV12, encodes with
+`VK_KHR_video_encode_*`, and sends the access unit through the normal slot
+path. The client decodes with `VK_KHR_video_decode_*`, uploads the decoded
+NV12 planes to three R8 images, and uses the existing YUV presenter shader.
+The current implementation is all-intra, 8-bit 4:2:0, and capability-gated.
+AV1 encode uses a small local FFI for structures newer than Ash 0.38.
+
+The current integration uses a separate headless `VideoContext`/Vulkan Video
+device and CPU-visible NV12 staging at the codec boundary. A later optimization
+pass can attach the video queues/sessions to the shared `VkCore` and feed
+scanout/decode images directly to eliminate the CPU NV12 split/upload copies.
 
 ### Lossy (PyroWave)
 
@@ -503,6 +521,7 @@ lossless paths address slot regions with a byte offset into that buffer.
 | lossless | TCP | same receive-pool `VkBuffer` + **1** RGBA8 image + **S** swapchain images | compute reads the slot region directly and writes the reference image | sample image→swapchain | **0** (network copy only) |
 | lossy | RDMA | **3** R8 decode planes + **S** swapchain images (+ PyroWave internals) | **P** packet pushes into PyroWave; GPU decode writes planes | YUV→RGB in fragment shader→swapchain | **0** full-frame copies |
 | lossy | TCP | same **3** R8 planes + **S** swapchain images | **P** packet pushes; GPU decode writes planes | YUV→RGB in fragment shader→swapchain | **0** full-frame copies |
+| h264/h265/av1 | RDMA/TCP | 3 R8 YUV planes + **S** swapchain images | CPU NV12 split/upload + GPU buffer→image copy; decoder currently runs on a separate headless Vulkan Video device | YUV→RGB in fragment shader→swapchain | 1 CPU split + 3 GPU copies (current integration) |
 
 Notes:
 

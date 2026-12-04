@@ -18,6 +18,7 @@ use anyhow::{bail, Context, Result};
 use rdma_display_proto::Conn;
 
 mod lossy;
+mod video;
 mod vklossless;
 mod vkpresent;
 
@@ -156,7 +157,7 @@ fn main() -> Result<()> {
                 println!("  --scale-filter auto|nearest|linear|cubic|area  sampler for the letterboxed frame (default auto: nearest at integer scale, area when downscaling, else linear)");
                 println!("  --native              ask the server to set its output to this client's monitor mode (read from wl_output) before the session starts");
                 println!("  --set-mode WxH[@R]    ask the server to set its output to this size/refresh before the session starts (R in Hz; omitted = any)");
-                println!("  --codec auto|raw|lossless|lossy  codec to request from the server (honoured under the server's --codec auto). Default auto: the server picks");
+                println!("  --codec auto|raw|lossless|lossy|h264|h265|av1  codec to request from the server (honoured under the server's --codec auto). Default auto: the server picks");
                 println!("  --lossy-bitrate MBPS  lossy: ask the server for this bitstream budget in Mbit/s (e.g. 100); 0 = use the server's default. The server converts it to a per-frame byte cap at a nominal 60 fps");
                 println!("  Ctrl+Alt+G            (--output vk) grab keyboard+mouse for the guest: the local compositor's");
                 println!("                        own shortcuts (alt-f4, alt-tab, alt-f1, ...) reach the guest too; Ctrl+Alt+G again");
@@ -380,6 +381,7 @@ fn main() -> Result<()> {
     // `vkpresent::Renderer`.
     let mut lossy_dec: Option<lossy::LossyDecoder> = None;
     let mut lossless_dec: Option<vklossless::VulkanLossless> = None;
+    let mut video_dec: Option<video::HeadlessVideo> = None;
     let mut frames: u64 = 0;
     let mut first_frame_logged = false;
     let mut last_seq = 0u64;
@@ -497,6 +499,12 @@ fn main() -> Result<()> {
                     rdma_display_codec::Codec::Lossy => {
                         renderer.decode_lossy(link.slot_bytes(slot))?;
                     }
+                    rdma_display_codec::Codec::H264
+                    | rdma_display_codec::Codec::H265
+                    | rdma_display_codec::Codec::Av1 => {
+                        let n = link.last_rx_bytes().min(link.slot_bytes(slot).len());
+                        renderer.decode_video(&link.slot_bytes(slot)[..n])?;
+                    }
                     rdma_display_codec::Codec::Raw => {
                         renderer.upload_raw(slot, link.slot_bytes(slot))?;
                     }
@@ -511,7 +519,10 @@ fn main() -> Result<()> {
                         // submitted; retire it at the next loop boundary.
                         pending_credits.push(slot);
                     }
-                    rdma_display_codec::Codec::Lossy => {
+                    rdma_display_codec::Codec::Lossy
+                    | rdma_display_codec::Codec::H264
+                    | rdma_display_codec::Codec::H265
+                    | rdma_display_codec::Codec::Av1 => {
                         link.credit_slot(slot)?;
                     }
                 }
@@ -606,6 +617,35 @@ fn main() -> Result<()> {
                     if want_dump {
                         frame_owned = Some(dec);
                     }
+                }
+            } else if matches!(
+                link.codec,
+                rdma_display_codec::Codec::H264
+                    | rdma_display_codec::Codec::H265
+                    | rdma_display_codec::Codec::Av1
+            ) {
+                if video_dec.is_none() {
+                    video_dec = Some(video::HeadlessVideo::new(
+                        link.codec,
+                        link.meta.width,
+                        link.meta.height,
+                    )?);
+                }
+                let n = link.last_rx_bytes().min(link.slot_bytes(slot).len());
+                let frame = video_dec
+                    .as_mut()
+                    .unwrap()
+                    .decode(&link.slot_bytes(slot)[..n])?;
+                if want_stats {
+                    let sum: u32 = frame.iter().map(|b| *b as u32).sum();
+                    let nonzero = frame.iter().filter(|b| **b != 0).count();
+                    log::debug!(
+                        "[client-check] seq={} slot={} sum={} nonzero={}/{}",
+                        seq, slot, sum, nonzero, frame.len()
+                    );
+                }
+                if want_dump {
+                    frame_owned = Some(frame.to_vec());
                 }
             } else if link.codec == rdma_display_codec::Codec::Lossless {
                 if lossless_dec.is_none() {
@@ -872,6 +912,9 @@ fn wire_bytes(link: &rdma_display_rdma::ClientLink, slot: usize) -> usize {
         }
         // the lossy bitstream length isn't recoverable from the slot alone
         rdma_display_codec::Codec::Lossy => 0,
+        rdma_display_codec::Codec::H264
+        | rdma_display_codec::Codec::H265
+        | rdma_display_codec::Codec::Av1 => link.last_rx_bytes(),
     }
 }
 

@@ -198,3 +198,51 @@ fn validate_with_ffmpeg(stream: &PathBuf, width: u32, height: u32, frames: usize
     );
     eprintln!("ffmpeg decoded {} frames ({} bytes)", frames, meta.len());
 }
+
+#[test]
+fn h265_4k_all_intra_roundtrip() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let context = match VideoContext::new() {
+        Ok(c) => c,
+        Err(e) => {
+            assert!(!skip_or_fail(format!(
+                "no headless Vulkan video device: {e:#}"
+            )));
+            return;
+        }
+    };
+    if !context.support().h265_roundtrip() {
+        assert!(!skip_or_fail("device lacks H.265 encode+decode"));
+        return;
+    }
+
+    let (w, h) = (3840, 2160);
+    // QP 28 exercises the driver's PPS base-QP handling: the PPS stays at 26
+    // and the slice header carries +2. A decoder built from stale
+    // H265Config-derived PPS values would produce garbage here.
+    let config = H265Config::new(w, h, 60).with_qp(28);
+    let mut encoder = H265Encoder::new(context.clone(), config).expect("4K encoder");
+    let mut decoder = H265Decoder::new(Arc::clone(&context), config).expect("4K decoder");
+    assert!(!encoder.parameter_sets().is_empty());
+
+    let dir = output_dir();
+    std::fs::create_dir_all(&dir).expect("create test output dir");
+    let stream_path = dir.join("roundtrip-4k.h265");
+    let mut stream = encoder.parameter_sets().to_vec();
+
+    let input = frame(w, h, 0x42);
+    let packet = encoder.encode(&input).expect("4K encode");
+    assert!(packet.is_keyframe, "4K frame is not an IDR");
+    eprintln!("4K H.265 packet {} bytes", packet.data.len());
+    stream.extend_from_slice(&packet.data);
+    std::fs::write(&stream_path, &stream).expect("write 4K H.265 elementary stream");
+
+    let decoded = decoder.decode(&packet.data).expect("4K decode");
+    assert_eq!(decoded.width(), w);
+    assert_eq!(decoded.height(), h);
+    let psnr = input.psnr(&decoded);
+    eprintln!("4K H.265 roundtrip PSNR {psnr:.2} dB");
+    assert!(psnr > 18.0, "4K H.265 PSNR {psnr:.2}");
+
+    validate_with_ffmpeg(&stream_path, w, h, 1);
+}

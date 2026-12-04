@@ -33,11 +33,13 @@ boxes on a fast link, not a browser-streaming service.
   Portal (`--source portal`).
 - **Two transports**: RDMA/RoCE (preferred when a device and a routable GID
   exist) or TCP; negotiated per session, `--transport auto|rdma|tcp`.
-- **Three codecs**: `raw`, `lossless` (tile-delta, GPU-encoded), `lossy`
-  (PyroWave intra-only GPU codec).
+- **Codecs**: `raw`, `lossless` (tile-delta, GPU-encoded), `lossy`/`pyrowave`
+  (PyroWave intra-only), and Vulkan Video `h264`/`h265`/`av1` hardware
+  all-intra codecs.
 - **Vulkan Wayland client presenter** with fullscreen, letterbox scaling,
   compositor-direct-scanout hints, and a live latency overlay (`--metrics`).
-  Raw, lossless and lossy decode/upload paths share one Vulkan device; no EGL/GL.
+  Raw, lossless and PyroWave paths share one Vulkan device; Vulkan Video uses
+  its own hardware video device/queues. No EGL/GL.
 - **Input forwarding**: keyboard, absolute + relative pointer, and gamepads
   (rumble back-channel). A `Ctrl+Alt+G` grab (or `-g`) hands the desktop's own
   shortcuts to the remote side.
@@ -61,9 +63,11 @@ boxes on a fast link, not a browser-streaming service.
   both ends; otherwise use TCP.
 - **Audio (optional)**: PipeWire/PulseAudio with the session environment
   available to the server.
-- **Lossy codec (optional)**: `libpyrowave-shared.so` next to the binaries
-  (see `scripts/build-pyrowave-docker.sh`); needed on both server (encode) and
-  client (decode).
+- **PyroWave lossy codec (optional)**: `libpyrowave-shared.so` next to the
+  binaries (see `scripts/build-pyrowave-docker.sh`); needed on both ends.
+- **Vulkan Video codecs (optional)**: a Vulkan driver exposing the matching
+  H.264/H.265/AV1 encode extensions on the server and decode extensions on the
+  client. These are hardware all-intra 4:2:0 paths.
 
 ## Building
 
@@ -205,7 +209,7 @@ both ends.
 | `--source drm\|qemu\|portal` | Capture the host KMS scanout (default), a QEMU guest, or the compositor via the XDG Desktop Portal. |
 | `--input qemu\|uinput` | Injection sink. Default: paired with the source (`drm`→`uinput`, `qemu`→`qemu-dbus`). |
 | `--listen ADDR:PORT` | Bind address (default `0.0.0.0:4791`). May also be given as the first positional argument, e.g. `arsa-server 0.0.0.0:4791`; a bare host gets port 4791. |
-| `--codec auto\|raw\|lossless\|lossy` | Frame coding. `auto` (default) honours the client's requested codec, else lossless; an explicit value forces it. |
+| `--codec auto\|raw\|lossless\|h264\|h265\|av1\|lossy` | Frame coding. `lossy`/`pyrowave` selects PyroWave; `h264`/`h265`/`av1` use Vulkan Video. `auto` honours the client request, else lossless. |
 | `--transport auto\|rdma\|tcp` | Video transport (default `auto`: RDMA when possible). |
 | `--fps N` | Pacing cap; `0` = consumer-paced by client credits (default). |
 | `--pace auto\|latency\|smooth` | Frame pacing: how many frames the server keeps in flight ahead of the client's display (the flow-control window). `auto` (default) sizes it from the measured link; `latency` = 1 (present-paced, lowest latency); `smooth` = the transport maximum (smoothest). |
@@ -229,7 +233,7 @@ both ends.
 | `-f`/`--fullscreen` | Fullscreen on the current output (letterboxed, aspect kept). |
 | `-g`/`--grab` | Start with the input grab on (same as `Ctrl+Alt+G`). |
 | `--native` / `--set-mode WxH[@R]` | Ask the server to change its output resolution. |
-| `--codec auto\|raw\|lossless\|lossy` | Request a codec (honoured under the server's `--codec auto`). Default `auto`: the server picks. |
+| `--codec auto\|raw\|lossless\|h264\|h265\|av1\|lossy` | Request a codec. `lossy`/`pyrowave` selects PyroWave; `h264`/`h265`/`av1` use Vulkan Video. |
 | `--metrics` | Latency overlay + clock-sync pings, plus audio e2e split / A/V offset. |
 | `--scale-filter auto\|nearest\|linear\|cubic\|area` | Letterbox sampler. |
 | `--transport auto\|rdma\|tcp` | Video transport preference. |
@@ -286,8 +290,9 @@ Transport, codec, and presenter are independent axes:
 
 - **Transport** — `rdma` requires a RoCE-capable NIC + routable GID on *both*
   ends; `tcp` works anywhere; `auto` picks RDMA when both sides advertise it.
-- **Codec** — any client works with `raw` and `lossless`; `lossy` additionally
-  needs `libpyrowave-shared.so` on both ends.
+- **Codec** — `raw` and `lossless` work with any client. `lossy`/`pyrowave`
+  needs `libpyrowave-shared.so` on both ends. `h264`/`h265`/`av1` need matching
+  Vulkan Video encode support on the server and decode support on the client.
 - **Presenter** — `vk` needs a Wayland compositor with Vulkan; `none` is headless.
 - **Resolution control** — the server's compositor must be **Hyprland**
   (`hyprctl`) or **KDE/KWin** (`kscreen-doctor`) for `--native`/`--set-mode`

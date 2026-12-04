@@ -9,9 +9,10 @@
 use std::ffi::CString;
 use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use rdma_display_codec::{Codec, Geometry};
 use rdma_display_rdma::ClientSlotMemory;
+use rdma_display_vkvideo::{Av1Config, Av1Decoder, H264Config, H264Decoder, H265Config, H265Decoder, Nv12Frame, VideoContext};
 use rdma_display_vkcore::ash::khr::{surface, swapchain};
 use rdma_display_vkcore::ash::vk;
 use rdma_display_vkcore::{HostBuffer, Image, ImportedHostBuffer, VkCore};
@@ -39,6 +40,211 @@ struct OverlayTarget {
     layout: vk::ImageLayout,
     w: u32,
     h: u32,
+}
+
+enum VideoDecoder {
+    H264(H264Decoder),
+    H265(H265Decoder),
+    Av1(Av1Decoder),
+}
+
+struct VideoTarget {
+    core: Arc<VkCore>,
+    decoder: VideoDecoder,
+    images: [Image; 3],
+    views: [vk::ImageView; 3],
+    hosts: [HostBuffer; 3],
+    layouts: [vk::ImageLayout; 3],
+    width: u32,
+    height: u32,
+}
+
+impl VideoTarget {
+    fn new(core: Arc<VkCore>, codec: Codec, w: u32, h: u32) -> Result<Self> {
+        let ctx = VideoContext::new().context("Vulkan Video decode device")?;
+        let fps = 60;
+        let max_packet = (w as u64) * (h as u64) * 4;
+        let decoder = match codec {
+            Codec::H264 => VideoDecoder::H264(H264Decoder::new(
+                ctx,
+                H264Config::new(w, h, fps).with_max_packet_size(max_packet),
+            )?),
+            Codec::H265 => VideoDecoder::H265(H265Decoder::new(
+                ctx,
+                H265Config::new(w, h, fps).with_max_packet_size(max_packet),
+            )?),
+            Codec::Av1 => VideoDecoder::Av1(Av1Decoder::new(
+                ctx,
+                Av1Config::new(w, h, fps).with_max_packet_size(max_packet),
+            )?),
+            _ => bail!("not a Vulkan Video codec"),
+        };
+        let dims = [(w, h), (w / 2, h / 2), (w / 2, h / 2)];
+        let mut images = Vec::with_capacity(3);
+        let mut views = [vk::ImageView::null(); 3];
+        let mut hosts = Vec::with_capacity(3);
+        let layouts = [vk::ImageLayout::UNDEFINED; 3];
+        for (i, &(pw, ph)) in dims.iter().enumerate() {
+            let image = core.create_image(
+                vk::Format::R8_UNORM,
+                pw,
+                ph,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                vk::ImageTiling::OPTIMAL,
+            )?;
+            views[i] = core.make_view(
+                image.image,
+                vk::Format::R8_UNORM,
+                vk::ImageAspectFlags::COLOR,
+                vk::ComponentSwizzle::IDENTITY,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            )?;
+            hosts.push(core.host_buffer((pw as u64) * (ph as u64))?);
+            images.push(image);
+        }
+        Ok(Self {
+            core,
+            decoder,
+            images: [images.remove(0), images.remove(0), images.remove(0)],
+            views,
+            hosts: [
+                hosts.remove(0),
+                hosts.remove(0),
+                hosts.remove(0),
+            ],
+            layouts,
+            width: w,
+            height: h,
+        })
+    }
+
+    fn views(&self) -> [vk::ImageView; 3] {
+        self.views
+    }
+
+    fn decode_and_upload(&mut self, coded: &[u8]) -> Result<()> {
+        let frame = match self.decoder {
+            VideoDecoder::H264(ref mut d) => d.decode(coded)?,
+            VideoDecoder::H265(ref mut d) => d.decode(coded)?,
+            VideoDecoder::Av1(ref mut d) => d.decode(coded)?,
+        };
+        self.upload(&frame)
+    }
+
+    fn upload(&mut self, frame: &Nv12Frame) -> Result<()> {
+        ensure!(
+            frame.width() == self.width && frame.height() == self.height,
+            "decoded NV12 {}x{} != target {}x{}",
+            frame.width(),
+            frame.height(),
+            self.width,
+            self.height
+        );
+        let uv = frame.uv_plane();
+        let cw = (self.width / 2) as usize;
+        let ch = (self.height / 2) as usize;
+        let (yh, rest) = self.hosts.split_at_mut(1);
+        let (uh, vh) = rest.split_at_mut(1);
+        yh[0].as_mut_slice()[..frame.y_len()].copy_from_slice(frame.y_plane());
+        let u = &mut uh[0].as_mut_slice()[..cw * ch];
+        let v = &mut vh[0].as_mut_slice()[..cw * ch];
+        for i in 0..cw * ch {
+            u[i] = uv[i * 2];
+            v[i] = uv[i * 2 + 1];
+        }
+        let core = self.core.clone();
+        let images = [self.images[0].image, self.images[1].image, self.images[2].image];
+        let buffers = [self.hosts[0].buffer, self.hosts[1].buffer, self.hosts[2].buffer];
+        let old = self.layouts;
+        let dims = [(self.width, self.height), (self.width / 2, self.height / 2), (self.width / 2, self.height / 2)];
+        core.one_shot(|cb| unsafe {
+            for i in 0..3 {
+                let range = vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                let to_dst = vk::ImageMemoryBarrier {
+                    old_layout: old[i],
+                    new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                    dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                    image: images[i],
+                    subresource_range: range,
+                    dst_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                    ..Default::default()
+                };
+                core.device.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[], &[], &[to_dst],
+                );
+                let copy = vk::BufferImageCopy {
+                    image_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    image_extent: vk::Extent3D { width: dims[i].0, height: dims[i].1, depth: 1 },
+                    ..Default::default()
+                };
+                core.device.cmd_copy_buffer_to_image(
+                    cb, buffers[i], images[i], vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[copy],
+                );
+                let to_read = vk::ImageMemoryBarrier {
+                    old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                    dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                    image: images[i],
+                    subresource_range: range,
+                    src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                    dst_access_mask: vk::AccessFlags::SHADER_READ,
+                    ..Default::default()
+                };
+                core.device.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[], &[], &[to_read],
+                );
+            }
+        })?;
+        self.layouts = [vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL; 3];
+        Ok(())
+    }
+}
+
+impl Drop for VideoTarget {
+    fn drop(&mut self) {
+        unsafe {
+            for v in self.views {
+                if v != vk::ImageView::null() {
+                    self.core.device.destroy_image_view(v, None);
+                }
+            }
+            for im in &self.images {
+                self.core.destroy_image(Image {
+                    image: im.image,
+                    memory: im.memory,
+                    format: im.format,
+                    width: im.width,
+                    height: im.height,
+                });
+            }
+            for h in &self.hosts {
+                self.core.device.unmap_memory(h.memory);
+                self.core.device.destroy_buffer(h.buffer, None);
+                self.core.device.free_memory(h.memory, None);
+            }
+        }
+    }
 }
 
 pub struct Renderer {
@@ -85,6 +291,7 @@ pub struct Renderer {
     raw: Option<RawTarget>,
     lossless: Option<VulkanLossless>,
     lossy: Option<LossyDecoder>,
+    video: Option<VideoTarget>,
     overlay: Option<OverlayTarget>,
     slot_pool: Option<Arc<ClientSlotMemory>>,
     host_import: Option<ImportedHostBuffer>,
@@ -216,6 +423,7 @@ impl Renderer {
             raw: None,
             lossless: None,
             lossy: None,
+            video: None,
             overlay: None,
             slot_pool: None,
             host_import: None,
@@ -267,6 +475,16 @@ impl Renderer {
                 )?;
                 self.yuv_views = dec.plane_views();
                 self.lossy = Some(dec);
+            }
+            Codec::H264 | Codec::H265 | Codec::Av1 => {
+                let target = VideoTarget::new(
+                    self.core.clone(),
+                    self.codec,
+                    self.frame_w,
+                    self.frame_h,
+                )?;
+                self.yuv_views = target.views();
+                self.video = Some(target);
             }
         }
         if metrics {
@@ -380,6 +598,13 @@ impl Renderer {
             )?;
         }
         Ok(())
+    }
+
+    pub fn decode_video(&mut self, coded: &[u8]) -> Result<()> {
+        self.video
+            .as_mut()
+            .context("Vulkan Video decoder not active")?
+            .decode_and_upload(coded)
     }
 
     pub fn decode_lossy(&mut self, coded: &[u8]) -> Result<()> {
@@ -800,7 +1025,7 @@ impl Renderer {
                     self.core.device.cmd_push_constants(self.command, self.video_layout, vk::ShaderStageFlags::FRAGMENT, 0, &pc);
                     self.core.device.cmd_draw(self.command, 3, 1, 0, 0);
                 }
-                Codec::Lossy => {
+                Codec::Lossy | Codec::H264 | Codec::H265 | Codec::Av1 => {
                     self.core.device.cmd_bind_pipeline(self.command, vk::PipelineBindPoint::GRAPHICS, self.yuv_pipeline);
                     self.core.device.cmd_bind_descriptor_sets(self.command, vk::PipelineBindPoint::GRAPHICS, self.yuv_layout, 0, &[self.yuv_set], &[]);
                     self.core.device.cmd_push_constants(self.command, self.yuv_layout, vk::ShaderStageFlags::FRAGMENT, 0, &pc);
@@ -931,6 +1156,7 @@ impl Drop for Renderer {
                 self.core.destroy_image(o.image);
             }
             self.lossy.take();
+            self.video.take();
             self.lossless.take();
             if let Some(imp) = self.host_import.take() {
                 self.core.device.destroy_buffer(imp.buffer, None);
@@ -1320,4 +1546,61 @@ fn sampler(core: &VkCore, filter: vk::Filter) -> Result<vk::Sampler> {
             )
             .context("create sampler")
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rdma_display_vkvideo::{
+        H264Config, H264Encoder, H265Config, H265Encoder, Nv12Frame, VideoContext,
+    };
+
+    #[test]
+    #[ignore = "requires Vulkan Video hardware"]
+    fn h264_video_target_decodes_and_uploads() {
+        let ctx = match VideoContext::new() {
+            Ok(c) if c.support().h264_roundtrip() => c,
+            _ => {
+                eprintln!("SKIP: H.264 Vulkan Video unavailable");
+                return;
+            }
+        };
+        let (w, h) = (256u32, 256u32);
+        let cfg = H264Config::new(w, h, 60);
+        let mut enc = H264Encoder::new(ctx, cfg).expect("encoder");
+        let mut data = vec![0u8; (w * h * 3 / 2) as usize];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i * 31 + 7) as u8;
+        }
+        let frame = Nv12Frame::new(w, h, data).expect("nv12");
+        let packet = enc.encode(&frame).expect("encode");
+        let core = Arc::new(VkCore::new().expect("vkcore"));
+        let mut target = VideoTarget::new(core, Codec::H264, w, h).expect("video target");
+        target.decode_and_upload(&packet.data).expect("decode/upload");
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan Video hardware"]
+    fn h265_video_target_decodes_and_uploads() {
+        let ctx = match VideoContext::new() {
+            Ok(c) if c.support().h265_roundtrip() => c,
+            _ => {
+                eprintln!("SKIP: H.265 Vulkan Video unavailable");
+                return;
+            }
+        };
+        let (w, h) = (256u32, 256u32);
+        let cfg = H265Config::new(w, h, 60);
+        let mut enc = H265Encoder::new(ctx, cfg).expect("encoder");
+        let mut data = vec![0u8; (w * h * 3 / 2) as usize];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i * 17 + 3) as u8;
+        }
+        let frame = Nv12Frame::new(w, h, data).expect("nv12");
+        let packet = enc.encode(&frame).expect("encode");
+        let core = Arc::new(VkCore::new().expect("vkcore"));
+        let mut target = VideoTarget::new(core, Codec::H265, w, h).expect("video target");
+        target.decode_and_upload(&packet.data).expect("decode/upload");
+    }
+
 }

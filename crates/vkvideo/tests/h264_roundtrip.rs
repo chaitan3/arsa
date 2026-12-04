@@ -153,3 +153,25 @@ fn validate_with_ffmpeg(stream: &PathBuf, width: u32, height: u32, frames: usize
     );
     eprintln!("ffmpeg decoded {} frames ({} bytes)", frames, meta.len());
 }
+
+#[test]
+fn h264_4k_all_intra_roundtrip() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let context = match VideoContext::new() {
+        Ok(c) if c.support().h264_roundtrip() => c,
+        _ => {
+            eprintln!("SKIP: H.264 Vulkan Video unavailable");
+            return;
+        }
+    };
+    let (w, h) = (3840, 2160);
+    let config = H264Config::new(w, h, 60).with_qp(28);
+    let mut encoder = H264Encoder::new(context.clone(), config).expect("4K encoder");
+    let mut decoder = H264Decoder::new(Arc::clone(&context), config).expect("4K decoder");
+    let input = frame(w, h, 0x42);
+    let packet = encoder.encode(&input).expect("4K encode");
+    eprintln!("4K H.264 packet {} bytes", packet.data.len());
+    let decoded = decoder.decode(&packet.data).expect("4K decode");
+    let psnr = input.psnr(&decoded);
+    assert!(psnr > 18.0, "4K H.264 PSNR {psnr:.2}");
+}

@@ -227,7 +227,7 @@ capture: --source qemu|drm (qemu = QEMU dbus-display, the guest; drm = KMS captu
   --materialize vk (default) imports the dmabuf into Vulkan; RDMA prefers dma-buf MRs (lossless coded GPU buffer, raw linear scanout) and falls back to host staging, where raw copies and lossless encodes. plain = D-Bus host-memory scanouts (qemu gl=off).\n  \
   --capture-sync auto|settle[:ms]|fence  (drm) when to capture, on top of the 1 ms poll that emits only when the plane's fb changes: auto (default) and fence read the current frame when the compositor's per-frame completion fence signals (tracefs; ~1 ms, tear-free, needs root), falling back to settle:2ms while the watch calibrates or if tracefs is unavailable; settle[:ms] = emit the current fb ms after its commit (default 2 ms; usually complete, but frames whose render outlasts the window tear)\n  \
   --pace auto|latency|smooth  frame pacing: the server's flow-control window — how many frames it keeps in flight ahead of the client's display. The client credits one frame per present, which paces both TCP and RDMA. auto (default) sizes the window from the measured link (ceil(turnaround / source frame period): keeps the pipe full without queueing); latency = 1 (present-paced, lowest latency, may stall if the link is slower than the display); smooth = the transport maximum (smoothest cadence, highest latency).\n  \
-  --codec auto|raw|lossless|lossy  frame coding for the whole session (default auto = honour the client's Hello preference, else lossless). raw = unchanged wire; lossless = v2 tile-delta against the previous frame (desktop-friendly); lossy = PyroWave intra-only GPU codec (needs libpyrowave-shared.so). A non-auto value forces the codec. Build server and client together (lossless v2 is a wire-format version).\n  \
+  --codec auto|raw|lossless|lossy|h264|h265|av1  frame coding for the whole session (default auto = honour the client's Hello preference, else lossless). raw = unchanged wire; lossless = v2 tile-delta against the previous frame (desktop-friendly); lossy = PyroWave; h264/h265/av1 = Vulkan Video hardware all-intra codecs. A non-auto value forces the codec. Build server and client together (lossless v2 is a wire-format version).\n  \
   --lossy-bitrate MBPS  lossy: bitstream budget in Mbit/s, converted to the encoder's per-frame byte cap at a nominal 60 fps (default 480 ~= the old 1 MB/frame; the slot size sent to the client is derived from it). The client can override it via --lossy-bitrate.\n  \
   --lossy-chroma 420|444  lossy: chroma subsampling (default 420).\n  \
   --gpu-power off|p5|p0|max|<sm>[,<mem>]  floor the NVIDIA GPU clocks with nvidia-smi, still allowing boost above the floor (needs root; warns and continues if unavailable). p5 = the measured fast floor (sm 435 / mem 810 MHz), p0/max = floor at the card's maximum (i.e. pinned), <sm>[,<mem>] = explicit MHz floors. Default off. GeForce cards reject the memory-clock floor.\n  \
@@ -1931,7 +1931,13 @@ fn run_capture(
                                 }
                             }
                             pipelined_capable = external.is_some()
-                                && link.transport() == rdma_display_rdma::Transport::Rdma;
+                                && link.transport() == rdma_display_rdma::Transport::Rdma
+                                && !matches!(
+                                    session_codec,
+                                    rdma_display_codec::Codec::H264
+                                        | rdma_display_codec::Codec::H265
+                                        | rdma_display_codec::Codec::Av1
+                                );
                             pipelined = pipelined_capable;
                             session_meta = Some(meta.clone());
                             session = Some(link);
@@ -2316,9 +2322,44 @@ fn run_capture(
 /// on the GPU (Vulkan compute, `rdma-display-vkcodec`).
 /// The encoder's reference is reset in `configure` (once per session, and on a
 /// geometry change) so the first frame a new client receives is always full.
+fn bgra_to_nv12(width: u32, height: u32, stride: usize, bgra: &[u8]) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let y_len = w * h;
+    let uv_len = y_len / 2;
+    let mut out = vec![0u8; y_len + uv_len];
+    for yy in 0..h {
+        for xx in 0..w {
+            let i = yy * stride + xx * 4;
+            let b = bgra[i] as f32;
+            let g = bgra[i + 1] as f32;
+            let r = bgra[i + 2] as f32;
+            let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            out[yy * w + xx] = y.clamp(0.0, 255.0) as u8;
+            if yy % 2 == 0 && xx % 2 == 0 {
+                let u = (b - y) / 1.8556 + 128.0;
+                let v = (r - y) / 1.5748 + 128.0;
+                let uv = (yy / 2) * w + xx;
+                out[y_len + uv] = u.clamp(0.0, 255.0) as u8;
+                out[y_len + uv + 1] = v.clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+enum VideoEncoder {
+    H264(rdma_display_vkvideo::H264Encoder),
+    H265(rdma_display_vkvideo::H265Encoder),
+    Av1(rdma_display_vkvideo::Av1Encoder),
+}
+
 struct FrameCodec {
-    /// Vulkan lossless encoder; None for raw.
+    /// Vulkan lossless encoder; None for raw/video.
     vk: Option<rdma_display_vkcodec::Encoder>,
+    /// Vulkan Video hardware encoder for h264/h265/av1 codecs.
+    video: Option<VideoEncoder>,
+    video_context: Option<std::sync::Arc<rdma_display_vkvideo::VideoContext>>,
     /// shared Vulkan device + scanout import cache
     gpu: Option<Arc<gpu::Gpu>>,
     /// currently sampled scanout (owned by the cache)
@@ -2342,6 +2383,8 @@ impl FrameCodec {
     fn new() -> Self {
         Self {
             vk: None,
+            video: None,
+            video_context: None,
             gpu: None,
             last_image: None,
             frame_bytes: 0,
@@ -2359,6 +2402,8 @@ impl FrameCodec {
     /// buffers; the next session reconfigures.
     fn teardown(&mut self) {
         self.vk = None;
+        self.video = None;
+        self.video_context = None;
         self.gpu = None;
         self.last_image = None;
         self.geom = None;
@@ -2385,6 +2430,8 @@ impl FrameCodec {
         self.last_image = None;
         self.first = true;
         self.scanout = false;
+        self.video = None;
+        self.video_context = None;
         match codec {
             rdma_display_codec::Codec::Raw | rdma_display_codec::Codec::Lossy => {}
             rdma_display_codec::Codec::Lossless => {
@@ -2395,6 +2442,45 @@ impl FrameCodec {
                         .context("lossless Vulkan encoder (no CPU fallback)")?,
                 );
                 log::info!("[server] lossless encoder: GPU (Vulkan compute)");
+            }
+            rdma_display_codec::Codec::H264
+            | rdma_display_codec::Codec::H265
+            | rdma_display_codec::Codec::Av1 => {
+                let geom = rdma_display_codec::Geometry::new(width, height, stride);
+                self.geom = Some(geom);
+                let ctx = rdma_display_vkvideo::VideoContext::new()
+                    .context("Vulkan Video device")?;
+                let fps = 60;
+                let max_packet = frame_bytes as u64;
+                self.video = Some(match codec {
+                    rdma_display_codec::Codec::H264 => VideoEncoder::H264(
+                        rdma_display_vkvideo::H264Encoder::new(
+                            ctx.clone(),
+                            rdma_display_vkvideo::H264Config::new(width, height, fps)
+                                .with_max_packet_size(max_packet),
+                        )?,
+                    ),
+                    rdma_display_codec::Codec::H265 => VideoEncoder::H265(
+                        rdma_display_vkvideo::H265Encoder::new(
+                            ctx.clone(),
+                            rdma_display_vkvideo::H265Config::new(width, height, fps)
+                                .with_max_packet_size(max_packet),
+                        )?,
+                    ),
+                    rdma_display_codec::Codec::Av1 => VideoEncoder::Av1(
+                        rdma_display_vkvideo::Av1Encoder::new(
+                            ctx.clone(),
+                            rdma_display_vkvideo::Av1Config::new(width, height, fps)
+                                .with_max_packet_size(max_packet),
+                        )?,
+                    ),
+                    _ => unreachable!(),
+                });
+                self.video_context = Some(ctx);
+                log::info!(
+                    "[server] {} hardware encoder: Vulkan Video all-intra",
+                    codec.name()
+                );
             }
         }
         Ok(())
@@ -2415,6 +2501,9 @@ impl FrameCodec {
     /// shared staging buffer the encoder writes the coded bytes straight into
     /// it (no CPU copy).
     fn encode_in_place(&mut self, slot_idx: usize, out: &mut [u8]) -> Result<usize> {
+        if self.video.is_some() {
+            return self.encode_video_in_place(out);
+        }
         let Some(vk) = self.vk.as_mut() else {
             // raw has no codec; lossless always installs the Vulkan encoder
             return Ok(self.frame_bytes);
@@ -2438,6 +2527,30 @@ impl FrameCodec {
             out[..n].copy_from_slice(&vk.coded()[..n]);
         }
         self.first = false;
+        Ok(n)
+    }
+
+    fn encode_video_in_place(&mut self, out: &mut [u8]) -> Result<usize> {
+        let w = self.geom.context("video geometry")?.width;
+        let h = self.geom.context("video geometry")?.height;
+        let stride = self.geom.context("video geometry")?.stride as usize;
+        let nv12 = bgra_to_nv12(w, h, stride, &out[..self.frame_bytes]);
+        let frame = rdma_display_vkvideo::Nv12Frame::new(w, h, nv12)?;
+        let t = std::time::Instant::now();
+        let encoded = match self.video.as_mut().context("video encoder")? {
+            VideoEncoder::H264(e) => e.encode(&frame)?,
+            VideoEncoder::H265(e) => e.encode(&frame)?,
+            VideoEncoder::Av1(e) => e.encode(&frame)?,
+        };
+        let n = encoded.data.len();
+        ensure!(
+            n <= out.len(),
+            "video packet {n} exceeds staging slot {}",
+            out.len()
+        );
+        out[..n].copy_from_slice(&encoded.data);
+        self.first = false;
+        let _ = t.elapsed();
         Ok(n)
     }
 
@@ -3119,6 +3232,72 @@ mod codec_tests {
             let out = dec.decode(&slot[..n]).unwrap();
             assert_eq!(out, &orig[..], "frame {i} round trip");
         }
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan Video hardware"]
+    fn h264_video_encode_round_trips_through_decoder() {
+        use rdma_display_vkvideo::{H264Config, H264Decoder, Nv12Frame, VideoContext};
+        let (w, h) = (256u32, 256u32);
+        let stride = w * 4;
+        let fb = (w * h * 4) as usize;
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        let staging: crate::gpu::SharedStaging =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let ctx = match VideoContext::new() {
+            Ok(c) if c.support().h264_roundtrip() => c,
+            _ => {
+                eprintln!("SKIP: H.264 Vulkan Video unavailable");
+                return;
+            }
+        };
+        let mut fc = FrameCodec::new();
+        fc.configure(&gpu, &staging, Codec::H264, w, h, stride, fb).unwrap();
+        let mut out = vec![0u8; fb];
+        let input = synthetic(w, h, 9);
+        out.copy_from_slice(&input);
+        let n = fc.encode_in_place(0, &mut out).unwrap();
+        assert!(n > 0 && n <= out.len());
+        let cfg = H264Config::new(w, h, 60).with_max_packet_size(fb as u64);
+        let mut dec = H264Decoder::new(ctx, cfg).unwrap();
+        let decoded = dec.decode(&out[..n]).unwrap();
+        let src = super::bgra_to_nv12(w, h, stride as usize, &input);
+        let src = Nv12Frame::new(w, h, src).unwrap();
+        let psnr = src.psnr(&decoded);
+        assert!(psnr > 20.0, "H.264 roundtrip PSNR {psnr:.2}");
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan Video hardware"]
+    fn h265_video_encode_round_trips_through_decoder() {
+        use rdma_display_vkvideo::{H265Config, H265Decoder, Nv12Frame, VideoContext};
+        let (w, h) = (256u32, 256u32);
+        let stride = w * 4;
+        let fb = (w * h * 4) as usize;
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        let staging: crate::gpu::SharedStaging =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let ctx = match VideoContext::new() {
+            Ok(c) if c.support().h265_roundtrip() => c,
+            _ => {
+                eprintln!("SKIP: H.265 Vulkan Video unavailable");
+                return;
+            }
+        };
+        let mut fc = FrameCodec::new();
+        fc.configure(&gpu, &staging, Codec::H265, w, h, stride, fb).unwrap();
+        let mut out = vec![0u8; fb];
+        let input = synthetic(w, h, 11);
+        out.copy_from_slice(&input);
+        let n = fc.encode_in_place(0, &mut out).unwrap();
+        assert!(n > 0 && n <= out.len());
+        let cfg = H265Config::new(w, h, 60).with_max_packet_size(fb as u64);
+        let mut dec = H265Decoder::new(ctx, cfg).unwrap();
+        let decoded = dec.decode(&out[..n]).unwrap();
+        let src = super::bgra_to_nv12(w, h, stride as usize, &input);
+        let src = Nv12Frame::new(w, h, src).unwrap();
+        let psnr = src.psnr(&decoded);
+        assert!(psnr > 20.0, "H.265 roundtrip PSNR {psnr:.2}");
     }
 
     /// Direct-output variant: when the codec writes into the transport's

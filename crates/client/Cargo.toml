@@ -13,6 +13,7 @@ rdma-display-proto.workspace = true
 rdma-display-rdma = { path = "../rdma" }
 rdma-display-auth = { path = "../auth" }
 rdma-display-vkcore = { path = "../vkcore" }
+rdma-display-vkvideo = { path = "../vkvideo" }
 rdma-display-codec = { path = "../codec" }
 rdma-display-audio = { path = "../audio" }
 anyhow.workspace = true

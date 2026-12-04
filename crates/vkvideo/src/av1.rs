@@ -27,7 +27,7 @@ use crate::video::{
 };
 
 const PROFILE_MAIN: StdVideoAV1Profile = StdVideoAV1Profile_STD_VIDEO_AV1_PROFILE_MAIN;
-const LEVEL_4_1: StdVideoAV1Level = StdVideoAV1Level_STD_VIDEO_AV1_LEVEL_4_1;
+const LEVEL_5_2: StdVideoAV1Level = StdVideoAV1Level_STD_VIDEO_AV1_LEVEL_5_2;
 
 /// Encoder/decoder configuration for one AV1 all-intra session.
 #[derive(Clone, Copy, Debug)]
@@ -62,7 +62,7 @@ impl Av1Config {
             fps,
             qindex: 100,
             use_128x128_superblock: false,
-            level: LEVEL_4_1 as u8,
+            level: LEVEL_5_2 as u8,
             max_packet_size,
         }
     }
