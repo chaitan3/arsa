@@ -1,0 +1,15 @@
+[package]
+name = "rdma-display-vkvideo"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+readme = "README.md"
+
+[dependencies]
+anyhow.workspace = true
+ash = "0.38"
+log.workspace = true
+
+[dev-dependencies]
+env_logger.workspace = true

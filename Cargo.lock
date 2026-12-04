@@ -2605,6 +2605,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rdma-display-vkvideo"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ash",
+ "env_logger",
+ "log 0.4.34",
+]
+
+[[package]]
 name = "reborrow"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
