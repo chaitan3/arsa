@@ -8,8 +8,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use rdma_display_capture::{CaptureEvent, CaptureSource, CaptureSync};
+use rdma_display_capture::{
+    CaptureEvent, CaptureSource, CaptureSync, InputSink, QemuDbusInput, ScreenSize, UinputSink,
+};
 use rdma_display_codec::Codec;
+use rdma_display_proto::InputEvent;
 
 use crate::{build_source, gpu, FrameCodec};
 
@@ -67,6 +70,18 @@ pub fn run_web(
     let (tx, rx) = mpsc::channel();
     let source = build_source(source_name, dbus_socket, console, drm_card, &None, capture_sync)?;
     let running = CaptureSource::spawn(source, tx)?;
+    let (input_tx, input_rx) = mpsc::channel();
+    let screen = ScreenSize::new();
+    let sink: Box<dyn InputSink> = match source_name {
+        "qemu" => Box::new(QemuDbusInput::new(dbus_socket.clone(), console)),
+        _ => Box::new(UinputSink),
+    };
+    let _input_running = InputSink::spawn(
+        sink,
+        input_rx,
+        screen.clone(),
+        rdma_display_proto::gamepad::RumbleHub::new(),
+    )?;
     let mut fc = FrameCodec::new();
     let mailbox = Mailbox::new();
     let mut server = None;
@@ -79,6 +94,7 @@ pub fn run_web(
             _ => continue,
         };
         let f = &d.format;
+        screen.set(f.width, f.height);
         let frame_bytes = f.frame_bytes() as usize;
         let key = (f.width, f.height, f.stride, frame_bytes);
         if geom != Some(key) {
@@ -109,6 +125,7 @@ pub fn run_web(
                     mailbox.clone(),
                     web_active.clone(),
                     native_active.clone(),
+                    input_tx.clone(),
                 )?);
             }
             geom = Some(key);
@@ -157,6 +174,7 @@ fn spawn_server(
     mailbox: Arc<Mailbox>,
     web_active: Arc<AtomicBool>,
     native_active: Arc<AtomicBool>,
+    input_tx: mpsc::Sender<InputEvent>,
 ) -> Result<std::thread::JoinHandle<()>> {
     let listener = TcpListener::bind(&listen).with_context(|| format!("bind web {listen}"))?;
     log::info!("[web] HTTP/WebSocket listening on {listen}");
@@ -169,6 +187,7 @@ fn spawn_server(
                 &mailbox,
                 &web_active,
                 &native_active,
+                &input_tx,
             ) {
                 log::debug!("[web] connection ended: {e:#}");
             }
@@ -182,6 +201,7 @@ fn handle_http(
     mailbox: &Mailbox,
     web_active: &AtomicBool,
     native_active: &AtomicBool,
+    input_tx: &mpsc::Sender<InputEvent>,
 ) -> Result<()> {
     let mut buf = Vec::with_capacity(8192);
     let mut chunk = [0u8; 2048];
@@ -230,6 +250,10 @@ fn handle_http(
     }
     let _active = ActiveGuard(web_active);
     web_active.store(true, Ordering::SeqCst);
+    if let Ok(mut reader) = stream.try_clone() {
+        let input_tx = input_tx.clone();
+        std::thread::spawn(move || read_client_frames(&mut reader, &input_tx));
+    }
     send_ws(stream, 1, serde_json::json!({
         "type": "config",
         "codec": config.codec,
@@ -245,6 +269,95 @@ fn handle_http(
             }
         }
     }
+}
+
+fn read_client_frames(stream: &mut TcpStream, input: &mpsc::Sender<InputEvent>) {
+    loop {
+        let mut h = [0u8; 2];
+        if stream.read_exact(&mut h).is_err() { return; }
+        let opcode = h[0] & 0x0f;
+        let masked = h[1] & 0x80 != 0;
+        let mut len = (h[1] & 0x7f) as u64;
+        if len == 126 {
+            let mut b = [0u8; 2];
+            if stream.read_exact(&mut b).is_err() { return; }
+            len = u16::from_be_bytes(b) as u64;
+        } else if len == 127 {
+            let mut b = [0u8; 8];
+            if stream.read_exact(&mut b).is_err() { return; }
+            len = u64::from_be_bytes(b);
+        }
+        if len > 64 * 1024 { return; }
+        let mut mask = [0u8; 4];
+        if masked && stream.read_exact(&mut mask).is_err() { return; }
+        let mut p = vec![0u8; len as usize];
+        if stream.read_exact(&mut p).is_err() { return; }
+        if masked {
+            for (i, b) in p.iter_mut().enumerate() { *b ^= mask[i % 4]; }
+        }
+        if opcode == 8 { return; }
+        if opcode == 1 && handle_input_json(&p, input).is_err() { return; }
+    }
+}
+
+fn handle_input_json(data: &[u8], input: &mpsc::Sender<InputEvent>) -> Result<()> {
+    let v: serde_json::Value = serde_json::from_slice(data)?;
+    let t = v.get("t").and_then(|v| v.as_str()).unwrap_or("");
+    let ev = match t {
+        "key" => {
+            let code = v.get("code").and_then(|v| v.as_str()).and_then(js_key_to_linux);
+            let down = v.get("down").and_then(|v| v.as_bool()).unwrap_or(false);
+            match code {
+                Some(c) => InputEvent::Key { code: c, down },
+                None => return Ok(()),
+            }
+        }
+        "btn" => InputEvent::Btn {
+            button: v.get("button").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+            down: v.get("down").and_then(|v| v.as_bool()).unwrap_or(false),
+        },
+        "abs" => InputEvent::Abs {
+            x: v.get("x").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+            y: v.get("y").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+        },
+        "rel" => InputEvent::Rel {
+            dx: v.get("dx").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+            dy: v.get("dy").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+        },
+        _ => return Ok(()),
+    };
+    let _ = input.send(ev);
+    Ok(())
+}
+
+fn js_key_to_linux(code: &str) -> Option<u32> {
+    let c = match code {
+        "Escape" => 1, "Digit1" => 2, "Digit2" => 3, "Digit3" => 4, "Digit4" => 5,
+        "Digit5" => 6, "Digit6" => 7, "Digit7" => 8, "Digit8" => 9, "Digit9" => 10,
+        "Digit0" => 11, "Minus" => 12, "Equal" => 13, "Backspace" => 14, "Tab" => 15,
+        "KeyQ" => 16, "KeyW" => 17, "KeyE" => 18, "KeyR" => 19, "KeyT" => 20,
+        "KeyY" => 21, "KeyU" => 22, "KeyI" => 23, "KeyO" => 24, "KeyP" => 25,
+        "BracketLeft" => 26, "BracketRight" => 27, "Enter" => 28, "ControlLeft" => 29,
+        "KeyA" => 30, "KeyS" => 31, "KeyD" => 32, "KeyF" => 33, "KeyG" => 34,
+        "KeyH" => 35, "KeyJ" => 36, "KeyK" => 37, "KeyL" => 38, "Semicolon" => 39,
+        "Quote" => 40, "Backquote" => 41, "ShiftLeft" => 42, "Backslash" => 43,
+        "KeyZ" => 44, "KeyX" => 45, "KeyC" => 46, "KeyV" => 47, "KeyB" => 48,
+        "KeyN" => 49, "KeyM" => 50, "Comma" => 51, "Period" => 52, "Slash" => 53,
+        "ShiftRight" => 54, "NumpadMultiply" => 55, "AltLeft" => 56, "Space" => 57,
+        "CapsLock" => 58, "F1" => 59, "F2" => 60, "F3" => 61, "F4" => 62, "F5" => 63,
+        "F6" => 64, "F7" => 65, "F8" => 66, "F9" => 67, "F10" => 68, "F11" => 87,
+        "F12" => 88, "PrintScreen" => 99, "ScrollLock" => 70, "Pause" => 119,
+        "Insert" => 110, "Home" => 102, "PageUp" => 104, "Delete" => 111,
+        "End" => 107, "PageDown" => 109, "ArrowRight" => 106, "ArrowLeft" => 105,
+        "ArrowDown" => 108, "ArrowUp" => 103, "NumLock" => 69, "NumpadDivide" => 98,
+        "NumpadSubtract" => 74, "NumpadAdd" => 78, "NumpadEnter" => 96,
+        "NumpadDecimal" => 83, "Numpad0" => 82, "Numpad1" => 79, "Numpad2" => 80,
+        "Numpad3" => 81, "Numpad4" => 75, "Numpad5" => 76, "Numpad6" => 77,
+        "Numpad7" => 71, "Numpad8" => 72, "Numpad9" => 73, "MetaLeft" => 125,
+        "MetaRight" => 126,
+        _ => return None,
+    };
+    rdma_display_proto::keymap::linux_to_qnum(c)
 }
 
 fn send_ws(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
@@ -367,15 +480,25 @@ fn base64(data: &[u8]) -> String {
 
 const INDEX_HTML: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>arsa web</title>
 <style>html,body{margin:0;background:#111;color:#ddd;font:13px sans-serif;height:100%}canvas{display:block;width:100vw;height:100vh;object-fit:contain}#s{position:fixed;left:8px;top:8px}</style>
-</head><body><canvas id="c"></canvas><div id="s">connecting…</div>
+</head><body><canvas id="c" tabindex="0"></canvas><div id="s">connecting…</div>
 <script>
 const c=document.getElementById('c'),x=c.getContext('2d'),s=document.getElementById('s');
 const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
-ws.binaryType='arraybuffer';let dec=null,ts=0;
+ws.binaryType='arraybuffer';let dec=null,ts=0,cfg=null;
 const b64=v=>Uint8Array.from(atob(v),b=>b.charCodeAt(0));
+const send=o=>{if(ws.readyState===1)ws.send(JSON.stringify(o))};
+const abs=e=>{if(!cfg)return;const r=c.getBoundingClientRect();const sc=Math.min(r.width/cfg.width,r.height/cfg.height);const ox=(r.width-cfg.width*sc)/2,oy=(r.height-cfg.height*sc)/2;const px=(e.clientX-r.left-ox)/sc,py=(e.clientY-r.top-oy)/sc;send({t:'abs',x:Math.max(0,Math.min(cfg.width-1,Math.round(px))),y:Math.max(0,Math.min(cfg.height-1,Math.round(py)))})};
+c.addEventListener('click',()=>{c.focus();c.requestPointerLock?.()});
+c.addEventListener('pointermove',e=>{if(document.pointerLockElement===c)send({t:'rel',dx:e.movementX,dy:e.movementY});else abs(e)});
+c.addEventListener('pointerdown',e=>{e.preventDefault();send({t:'btn',button:e.button,down:true})});
+c.addEventListener('pointerup',e=>{e.preventDefault();send({t:'btn',button:e.button,down:false})});
+c.addEventListener('contextmenu',e=>e.preventDefault());
+c.addEventListener('wheel',e=>{e.preventDefault();const b=e.deltaY<0?3:4;send({t:'btn',button:b,down:true});send({t:'btn',button:b,down:false})},{passive:false});
+document.addEventListener('keydown',e=>{if(!cfg)return;e.preventDefault();send({t:'key',code:e.code,down:true})});
+document.addEventListener('keyup',e=>{if(!cfg)return;e.preventDefault();send({t:'key',code:e.code,down:false})});
 ws.onmessage=async e=>{
  if(typeof e.data==='string'){
-  const cfg=JSON.parse(e.data); if(cfg.type==='error'){s.textContent=cfg.message;return}
+  cfg=JSON.parse(e.data); if(cfg.type==='error'){s.textContent=cfg.message;return}
   if(!('VideoDecoder' in window)){s.textContent='WebCodecs is unavailable. Use HTTPS or localhost (or Chrome --unsafely-treat-insecure-origin-as-secure), and a WebCodecs-capable browser.';return}
   try{dec=new VideoDecoder({output:f=>{if(c.width!==f.displayWidth){c.width=f.displayWidth;c.height=f.displayHeight}x.drawImage(f,0,0);f.close();s.textContent='arsa web '+cfg.width+'x'+cfg.height},error:err=>{s.textContent='decoder: '+err}});
    dec.configure({codec:cfg.codec,description:b64(cfg.description),codedWidth:cfg.width,codedHeight:cfg.height,optimizeForLatency:true,hardwareAcceleration:'prefer-hardware'});s.textContent='connected '+cfg.codec;
@@ -443,9 +566,10 @@ mod tests {
         let mailbox_for_server = mailbox.clone();
         let web_active = Arc::new(AtomicBool::new(false));
         let native_active = Arc::new(AtomicBool::new(false));
+        let (input_tx, _input_rx) = mpsc::channel();
         let h = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let _ = handle_http(&mut s, &config, &mailbox_for_server, &web_active, &native_active);
+            let _ = handle_http(&mut s, &config, &mailbox_for_server, &web_active, &native_active, &input_tx);
         });
         let mut c = TcpStream::connect(addr).unwrap();
         c.write_all(b"GET /ws HTTP/1.1\r\nHost: x\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").unwrap();
