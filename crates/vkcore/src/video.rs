@@ -71,25 +71,6 @@ pub struct VideoDeviceInfo {
     pub caps: VideoCaps,
 }
 
-/// `VkPhysicalDeviceVideoMaintenance2FeaturesKHR`, not present in ash 0.38.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct PhysicalDeviceVideoMaintenance2FeaturesKHR {
-    pub s_type: i32,
-    pub p_next: *mut std::ffi::c_void,
-    pub video_maintenance2: vk::Bool32,
-}
-
-impl Default for PhysicalDeviceVideoMaintenance2FeaturesKHR {
-    fn default() -> Self {
-        Self {
-            s_type: 1_000_586_000,
-            p_next: std::ptr::null_mut(),
-            video_maintenance2: vk::FALSE,
-        }
-    }
-}
-
 /// `VkPhysicalDeviceVideoEncodeAV1FeaturesKHR`, added after the Vulkan-Headers
 /// snapshot bundled with ash 0.38.
 ///
@@ -304,8 +285,6 @@ fn select_device_with_transfer(
 /// Device extension names required by a selected video device.
 pub(crate) fn enabled_extensions(info: &VideoDeviceInfo) -> Vec<&'static str> {
     let mut names = vec!["VK_KHR_video_queue"];
-    names.push("VK_KHR_video_maintenance1");
-    names.push("VK_KHR_video_maintenance2");
     if info.decode_family.is_some() {
         names.push("VK_KHR_video_decode_queue");
         if info.caps.h264_decode {
