@@ -62,6 +62,9 @@ struct VideoTarget {
     height: u32,
     dump_path: Option<String>,
     dumped: bool,
+    /// Intel's direct multi-planar PLANE_1 -> R8G8 image copy leaves the
+    /// destination undefined. Use an intermediate transfer buffer there.
+    uv_stage: Option<rdma_display_vkcore::HostBuffer>,
 }
 
 impl VideoTarget {
@@ -105,6 +108,16 @@ impl VideoTarget {
             )?;
             images.push(image);
         }
+        let vendor = unsafe {
+            core.instance
+                .get_physical_device_properties(core.physical_device)
+                .vendor_id
+        };
+        let uv_stage = if vendor == 0x8086 {
+            Some(core.host_buffer((w as u64) * (h as u64) / 2)?)
+        } else {
+            None
+        };
         Ok(Self {
             core,
             decoder,
@@ -115,6 +128,7 @@ impl VideoTarget {
             height: h,
             dump_path: std::env::var("ARSA_DUMP_NV12").ok(),
             dumped: false,
+            uv_stage,
         })
     }
 
@@ -143,6 +157,7 @@ impl VideoTarget {
             (self.images[1].image, vk::ImageAspectFlags::PLANE_1, vk::ImageAspectFlags::COLOR, self.width / 2, self.height / 2),
         ];
         let old = self.layouts;
+        let uv_stage = self.uv_stage.as_ref().map(|b| b.buffer);
         core.one_shot_result(|cb| unsafe {
             // Multi-planar aspect masks must name one plane per barrier.
             // NVIDIA tolerates both planes in one barrier; Intel ANV does not
@@ -193,22 +208,59 @@ impl VideoTarget {
                 &[],
                 &bars,
             );
-            // Copy each decoded plane into its ordinary sample image.
+            // Copy each decoded plane into its ordinary sample image. Intel's
+            // direct PLANE_1 image copy is not reliable with this driver; use
+            // a TRANSFER buffer for chroma there.
             for &(image, src_aspect, dst_aspect, ew, eh) in &dst {
-                let copy = vk::ImageCopy {
-                    src_subresource: vk::ImageSubresourceLayers {
+                let region = vk::BufferImageCopy {
+                    buffer_row_length: ew,
+                    buffer_image_height: eh,
+                    image_subresource: vk::ImageSubresourceLayers {
                         aspect_mask: src_aspect,
                         mip_level: 0,
                         base_array_layer: 0,
                         layer_count: 1,
                     },
+                    image_extent: vk::Extent3D { width: ew, height: eh, depth: 1 },
+                    ..Default::default()
+                };
+                if src_aspect == vk::ImageAspectFlags::PLANE_1 {
+                    if let Some(stage) = uv_stage {
+                        core.device.cmd_copy_image_to_buffer(
+                            cb,
+                            surface.image(),
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            stage,
+                            &[region],
+                        );
+                        let from_buf = vk::BufferImageCopy {
+                            image_subresource: vk::ImageSubresourceLayers {
+                                aspect_mask: dst_aspect,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            },
+                            ..region
+                        };
+                        core.device.cmd_copy_buffer_to_image(
+                            cb,
+                            stage,
+                            image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &[from_buf],
+                        );
+                        continue;
+                    }
+                }
+                let copy = vk::ImageCopy {
+                    src_subresource: region.image_subresource,
                     dst_subresource: vk::ImageSubresourceLayers {
                         aspect_mask: dst_aspect,
                         mip_level: 0,
                         base_array_layer: 0,
                         layer_count: 1,
                     },
-                    extent: vk::Extent3D { width: ew, height: eh, depth: 1 },
+                    extent: region.image_extent,
                     ..Default::default()
                 };
                 core.device.cmd_copy_image(
@@ -274,7 +326,7 @@ impl VideoTarget {
         self.layouts = [vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL; 2];
         if !self.dumped {
             if let Some(path) = self.dump_path.clone() {
-                self.dump_planes(core, &path)?;
+                self.dump_planes(core, &path, surface.image())?;
                 self.dumped = true;
             }
         }
@@ -285,7 +337,7 @@ impl VideoTarget {
     /// queue. The Intel decode queue has no transfer capability, so the
     /// decoded surface itself cannot be read back there; these are exactly the
     /// images the NV12 fragment shader samples.
-    fn dump_planes(&mut self, core: &VkCore, path: &str) -> Result<()> {
+    fn dump_planes(&mut self, core: &VkCore, path: &str, source: vk::Image) -> Result<()> {
         let w = self.width as usize;
         let h = self.height as usize;
         let y = core.host_buffer((w * h) as u64)?;
@@ -377,10 +429,97 @@ impl VideoTarget {
             .with_context(|| format!("write {path}.y"))?;
         std::fs::write(format!("{path}.uv"), uv.as_slice())
             .with_context(|| format!("write {path}.uv"))?;
+
+        // Also dump the decoder's source chroma plane. If this is neutral too,
+        // the decoder produced grey; if it has data, the plane copy is at
+        // fault.
+        let src_uv = core.host_buffer((w * h / 2) as u64)?;
+        let src_uv_buf = src_uv.buffer;
+        core.one_shot_result(|cb| unsafe {
+            let to_src = vk::ImageMemoryBarrier {
+                old_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                image: source,
+                subresource_range: vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::PLANE_1,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                src_access_mask: vk::AccessFlags::SHADER_READ,
+                dst_access_mask: vk::AccessFlags::TRANSFER_READ,
+                ..Default::default()
+            };
+            core.device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[to_src],
+            );
+            let copy = vk::BufferImageCopy {
+                buffer_row_length: (w / 2) as u32,
+                buffer_image_height: (h / 2) as u32,
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::PLANE_1,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_extent: vk::Extent3D {
+                    width: (w / 2) as u32,
+                    height: (h / 2) as u32,
+                    depth: 1,
+                },
+                ..Default::default()
+            };
+            core.device.cmd_copy_image_to_buffer(
+                cb,
+                source,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                src_uv_buf,
+                &[copy],
+            );
+            let back = vk::ImageMemoryBarrier {
+                old_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                image: source,
+                subresource_range: vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::PLANE_1,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                src_access_mask: vk::AccessFlags::TRANSFER_READ,
+                dst_access_mask: vk::AccessFlags::SHADER_READ,
+                ..Default::default()
+            };
+            core.device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[back],
+            );
+            Ok(())
+        })?;
+        std::fs::write(format!("{path}.src_uv"), src_uv.as_slice())
+            .with_context(|| format!("write {path}.src_uv"))?;
         log::info!(
-            "[video] dumped decoded planes: {path}.y ({} bytes) and {path}.uv ({} bytes)",
+            "[video] dumped decoded planes: {path}.y ({} bytes), {path}.uv ({} bytes), {path}.src_uv ({} bytes)",
             y.as_slice().len(),
-            uv.as_slice().len()
+            uv.as_slice().len(),
+            src_uv.as_slice().len()
         );
         Ok(())
     }
