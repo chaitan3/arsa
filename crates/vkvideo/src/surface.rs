@@ -39,24 +39,26 @@ impl DecodedSurface {
         width: u32,
         height: u32,
     ) -> Result<Self> {
+        // Plane views are a convenience for tests/sampling. The production
+        // video path copies the whole image and does not need them; Intel's
+        // output image may not be MUTABLE_FORMAT.
         let y_view = create_plane_view(
             device,
             image.image,
             vk::ImageAspectFlags::PLANE_0,
             vk::Format::R8_UNORM,
         )
-        .context("create decoded surface Y plane view")?;
-        let uv_view = match create_plane_view(
-            device,
-            image.image,
-            vk::ImageAspectFlags::PLANE_1,
-            vk::Format::R8G8_UNORM,
-        ) {
-            Ok(view) => view,
-            Err(e) => {
-                unsafe { device.destroy_image_view(y_view, None) };
-                return Err(e).context("create decoded surface UV plane view");
-            }
+        .unwrap_or(vk::ImageView::null());
+        let uv_view = if y_view == vk::ImageView::null() {
+            vk::ImageView::null()
+        } else {
+            create_plane_view(
+                device,
+                image.image,
+                vk::ImageAspectFlags::PLANE_1,
+                vk::Format::R8G8_UNORM,
+            )
+            .unwrap_or(vk::ImageView::null())
         };
         Ok(Self {
             image,

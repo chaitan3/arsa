@@ -651,6 +651,19 @@ impl VideoContext {
             .any(|p| p.format == vk::Format::G8_B8R8_2PLANE_420_UNORM))
     }
 
+    /// Decoder output/DPB image without MUTABLE_FORMAT. The decode path copies
+    /// its planes and never needs a single-plane view on Intel.
+    pub(crate) fn create_nv12_decoder_image(
+        &self,
+        width: u32,
+        height: u32,
+        usage: vk::ImageUsageFlags,
+        queue_families: &[u32],
+        profile: &vk::VideoProfileInfoKHR<'_>,
+    ) -> Result<ImageResource> {
+        self.create_nv12_image_impl(width, height, usage, queue_families, profile, false)
+    }
+
     pub(crate) fn create_nv12_image(
         &self,
         width: u32,
@@ -658,6 +671,18 @@ impl VideoContext {
         usage: vk::ImageUsageFlags,
         queue_families: &[u32],
         profile: &vk::VideoProfileInfoKHR<'_>,
+    ) -> Result<ImageResource> {
+        self.create_nv12_image_impl(width, height, usage, queue_families, profile, true)
+    }
+
+    fn create_nv12_image_impl(
+        &self,
+        width: u32,
+        height: u32,
+        usage: vk::ImageUsageFlags,
+        queue_families: &[u32],
+        profile: &vk::VideoProfileInfoKHR<'_>,
+        mutable: bool,
     ) -> Result<ImageResource> {
         unsafe {
             ensure!(
@@ -672,7 +697,11 @@ impl VideoContext {
             let (sharing_mode, q_count, q_ptr) = sharing(queue_families);
             let ci = vk::ImageCreateInfo {
                 p_next: &profile_list as *const _ as *const c_void,
-                flags: vk::ImageCreateFlags::MUTABLE_FORMAT,
+                flags: if mutable {
+                    vk::ImageCreateFlags::MUTABLE_FORMAT
+                } else {
+                    vk::ImageCreateFlags::empty()
+                },
                 image_type: vk::ImageType::TYPE_2D,
                 format: vk::Format::G8_B8R8_2PLANE_420_UNORM,
                 extent: vk::Extent3D {

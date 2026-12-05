@@ -1022,14 +1022,14 @@ impl H264Decoder {
         let params = H264Params::new(config.width, config.height, config.fps)?;
         session.create_decode_params(&params)?;
 
-        let output0 = Arc::new(context.create_nv12_image(
+        let output0 = Arc::new(context.create_nv12_decoder_image(
             config.width,
             config.height,
             dst_usage,
             &image_families,
             profile.profile(),
         )?);
-        let output1 = Arc::new(context.create_nv12_image(
+        let output1 = Arc::new(context.create_nv12_decoder_image(
             config.width,
             config.height,
             dst_usage,
