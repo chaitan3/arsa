@@ -63,6 +63,7 @@ struct VideoTarget {
     height: u32,
     dump_path: Option<String>,
     dumped: bool,
+    h264_dumped: bool,
     /// Intel's direct multi-planar PLANE_1 -> R8G8 image copy leaves the
     /// destination undefined. Use an intermediate transfer buffer there.
     uv_stage: Option<rdma_display_vkcore::HostBuffer>,
@@ -129,6 +130,7 @@ impl VideoTarget {
             height: h,
             dump_path: std::env::var("ARSA_DUMP_NV12").ok(),
             dumped: false,
+            h264_dumped: false,
             uv_stage,
         })
     }
@@ -140,13 +142,13 @@ impl VideoTarget {
     /// Decode one packet and copy its NV12 planes into ordinary single-plane
     /// sample images.
     fn decode_frame(&mut self, core: &VkCore, coded: &[u8]) -> Result<()> {
-        if let Ok(path) = std::env::var("ARSA_DUMP_H264") {
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-            {
-                let _ = f.write_all(coded);
+        if !self.h264_dumped {
+            if let Ok(path) = std::env::var("ARSA_DUMP_H264") {
+                if let Ok(mut f) = std::fs::File::create(&path) {
+                    let _ = f.write_all(coded);
+                    self.h264_dumped = true;
+                    log::info!("[video] dumped first H.264 access unit to {path}");
+                }
             }
         }
         let surface = match self.decoder {
