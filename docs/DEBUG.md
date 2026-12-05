@@ -311,20 +311,20 @@ replace/destroy its scanout buffers, so the fb the capture loop is reading stops
 existing (`GETFB2 … ENOENT`); after a few consecutive failures the loop re-picks
 the plane and logs `GETFB2 failed Nx in a row … re-picking the plane`.
 
-**H.264 decodes to grey/noise on Intel (ANV) while mpv plays it.** Two
-client-side format assumptions were NVIDIA-tolerated but wrong. The decoder now
-feeds only VCL slice NAL units, each with a three-byte Annex-B start code (SPS/
-PPS travel in the video session parameters); Intel assumes a three-byte start
-code at every `pSliceOffsets` entry, so a four-byte prefix or parameter sets
-ahead of the slice shifts its slice-header parse. The PPS parser also consumed
-the fields in the wrong order (it skipped `num_slice_groups_minus1`), which
-shifted every later field and produced bogus QP/deblocking flags when the
-server PPS was applied. Both are fixed in `crates/vkvideo/src/h264.rs`; a
-decoded NV12 frame should now match `ffmpeg -i stream.h264 -pix_fmt nv12` to
-the byte. The Intel chroma symptoms that prompted the earlier per-frame
-UV transfer-buffer workaround were a consequence of this decode bug, so the
-client copies plane 1 directly again and the extra host-visible buffer/copy is
-gone.
+**H.264/H.265 decode to grey/green/noise on Intel (ANV) while mpv plays it.**
+The shared cause is the bitstream format handed to the driver. The decoders
+now feed only VCL slice NAL units, each with a three-byte Annex-B start code
+(SPS/PPS travel in the video session parameters); Intel assumes a three-byte
+start code at every slice offset, so a four-byte prefix or parameter sets ahead
+of the slice shifts its slice-header parse. For H.264 the PPS parser also
+consumed the fields in the wrong order (it skipped `num_slice_groups_minus1`),
+which shifted every later field and produced bogus QP/deblocking flags when the
+server PPS was applied. Both are fixed in `crates/vkvideo/src/h264.rs` and
+`h265.rs`; a decoded NV12 frame should now match
+`ffmpeg -i stream -pix_fmt nv12` to the byte. The Intel chroma symptoms that
+prompted the earlier per-frame UV transfer-buffer workaround were a consequence
+of these decode bugs, so the client copies plane 1 directly again and the extra
+host-visible buffer/copy is gone.
 
 **Audio / resolution control / `--gpu-power` do nothing under `sudo`.** The
 server needs the session environment (`XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY`).

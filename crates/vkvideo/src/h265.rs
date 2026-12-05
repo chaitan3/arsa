@@ -11,7 +11,7 @@ use crate::device::{align_up, Buffer, ImageResource, VideoContext, VideoQueue};
 use rdma_display_vkcore::VkCore;
 use crate::frame::EncodedFrame;
 use crate::surface::PlaneViews;
-use crate::nal::{h265_nal_units, h265_vcl_slice_offsets};
+use crate::nal::h265_nal_units;
 use crate::nv12::Nv12Frame;
 use crate::surface::DecodedSurface;
 use crate::video::{
@@ -1082,6 +1082,52 @@ impl H265Encoder {
     }
 }
 
+/// Write the decoder's Annex-B bitstream from the VCL NAL units of `packet`
+/// into `out`, returning the used length and slice offsets.
+///
+/// Only slice segment NAL units are copied, each with a three-byte start code.
+/// VPS/SPS/PPS travel through the video session parameters. Intel ANV assumes
+/// the start code at every `pSliceSegmentOffsets` entry is three bytes long; a
+/// four-byte prefix (or parameter sets ahead of the slice) makes it parse the
+/// slice header at the wrong byte and produce a corrupt picture.
+fn write_vcl_bitstream(packet: &[u8], out: &mut [u8]) -> Result<(usize, Vec<u32>)> {
+    let units = h265_nal_units(packet);
+    ensure!(
+        units.iter().any(|u| u.is_h265_idr(packet)),
+        "decoder expects an all-intra H.265 IDR packet"
+    );
+
+    let mut len = 0usize;
+    let mut slice_offsets = Vec::new();
+    for unit in &units {
+        if !unit.is_h265_vcl(packet) {
+            continue;
+        }
+        let slice = &packet[unit.header..unit.end];
+        let end = len
+            .checked_add(3 + slice.len())
+            .context("H.265 bitstream length overflow")?;
+        ensure!(
+            end <= out.len(),
+            "H.265 access unit {} bytes exceeds decoder input buffer {}",
+            end,
+            out.len()
+        );
+        let offset = u32::try_from(len)
+            .map_err(|_| anyhow::anyhow!("H.265 slice offset does not fit in u32"))?;
+        slice_offsets.push(offset);
+        out[len..len + 3].copy_from_slice(&[0, 0, 1]);
+        len += 3;
+        out[len..len + slice.len()].copy_from_slice(slice);
+        len += slice.len();
+    }
+    ensure!(
+        !slice_offsets.is_empty(),
+        "no H.265 VCL slice segment NAL unit found"
+    );
+    Ok((len, slice_offsets))
+}
+
 /// Hardware H.265 all-intra decoder.
 pub struct H265Decoder {
     config: H265Config,
@@ -1156,7 +1202,7 @@ impl H265Decoder {
             queue.family,
             extent,
             2,
-            0,
+            1,
             &caps.std_header_version,
             std::ptr::null(),
         )?;
@@ -1228,32 +1274,21 @@ impl H265Decoder {
             );
         }
         ensure!(!packet.is_empty(), "empty H.265 packet");
+        let src_size = self.src.size;
+        let (bitstream_len, slice_offsets) = {
+            let dst = self.src.as_mut_slice();
+            dst.fill(0);
+            write_vcl_bitstream(packet, dst)?
+        };
         ensure!(
-            packet.len() as u64 <= self.src.size,
-            "H.265 packet {} bytes exceeds decoder input buffer {}",
-            packet.len(),
-            self.src.size
+            bitstream_len as u64 <= src_size,
+            "H.265 packet {bitstream_len} bytes exceeds decoder input buffer {src_size}"
         );
-        let src_range = align_up(packet.len() as u64, self.min_size_align);
+        let src_range = align_up(bitstream_len as u64, self.min_size_align);
         ensure!(
-            src_range <= self.src.size,
-            "aligned H.265 packet range {src_range} exceeds decoder input buffer {}",
-            self.src.size
+            src_range <= src_size,
+            "aligned H.265 packet range {src_range} exceeds decoder input buffer {src_size}"
         );
-        let slice_offsets = h265_vcl_slice_offsets(packet)?;
-        ensure!(
-            slice_offsets.len() <= u32::MAX as usize,
-            "too many H.265 slices"
-        );
-
-        let units = h265_nal_units(packet);
-        ensure!(
-            units.iter().any(|u| u.is_h265_idr(packet)),
-            "decoder expects an all-intra H.265 IDR packet"
-        );
-
-        self.src.as_mut_slice().fill(0);
-        self.src.write(packet)?;
 
         let slot = (self.frame_index % 2) as usize;
         let old_layout = self.output_layout[slot];
@@ -1670,5 +1705,25 @@ mod tests {
         assert_eq!(q.sps.flags.conformance_window_flag(), 1);
         assert_eq!(q.sps.conf_win_right_offset, 0);
         assert_eq!(q.sps.conf_win_bottom_offset, 8);
+    }
+
+    #[test]
+    fn vcl_bitstream_strips_parameter_sets_and_uses_three_byte_start_codes() {
+        let packet = [
+            0, 0, 0, 1, 0x40, 0x01, // VPS
+            0, 0, 0, 1, 0x42, 0x01, // SPS
+            0, 0, 0, 1, 0x44, 0x01, // PPS
+            0, 0, 0, 1, 0x26, 0x01, 0xAA, // IDR
+        ];
+        let mut out = vec![0u8; packet.len() + 8];
+        let (len, offsets) = write_vcl_bitstream(&packet, &mut out).unwrap();
+        assert_eq!(&out[..len], &[0, 0, 1, 0x26, 0x01, 0xAA]);
+        assert_eq!(offsets, vec![0]);
+
+        let two_slices = [0, 0, 1, 0x26, 0x01, 0x11, 0, 0, 1, 0x26, 0x01, 0x22];
+        let mut out = vec![0u8; two_slices.len() + 8];
+        let (len, offsets) = write_vcl_bitstream(&two_slices, &mut out).unwrap();
+        assert_eq!(&out[..len], two_slices);
+        assert_eq!(offsets, vec![0, 6]);
     }
 }

@@ -123,15 +123,14 @@ pub fn vcl_slice_offsets(data: &[u8]) -> Result<Vec<u32>> {
 
 /// Offsets of the VCL slice segment NAL units in an H.265 `data` packet.
 ///
-/// Unlike the H.264 decode extension, NVIDIA's H.265 implementation expects
-/// these offsets to point at the two-byte NAL header rather than at the Annex-B
-/// start code.
+/// Like the H.264 decode extension, these offsets point at the Annex-B start
+/// code of each slice segment.
 pub fn h265_vcl_slice_offsets(data: &[u8]) -> Result<Vec<u32>> {
     let units = h265_nal_units(data);
     let mut offsets = Vec::new();
     for unit in units {
         if unit.is_h265_vcl(data) {
-            let off = u32::try_from(unit.header)
+            let off = u32::try_from(unit.start)
                 .map_err(|_| anyhow::anyhow!("NAL offset does not fit in u32"))?;
             offsets.push(off);
         }
@@ -246,7 +245,7 @@ mod tests {
         assert!(units[3].is_h265_idr(&data));
         assert_eq!(units[3].h265_layer_id(&data), 0);
         assert_eq!(units[3].h265_temporal_id_plus1(&data), 1);
-        assert_eq!(h265_vcl_slice_offsets(&data).unwrap(), vec![22]);
+        assert_eq!(h265_vcl_slice_offsets(&data).unwrap(), vec![18]);
     }
 
     #[test]
