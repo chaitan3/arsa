@@ -321,7 +321,10 @@ the fields in the wrong order (it skipped `num_slice_groups_minus1`), which
 shifted every later field and produced bogus QP/deblocking flags when the
 server PPS was applied. Both are fixed in `crates/vkvideo/src/h264.rs`; a
 decoded NV12 frame should now match `ffmpeg -i stream.h264 -pix_fmt nv12` to
-the byte.
+the byte. The Intel chroma symptoms that prompted the earlier per-frame
+UV transfer-buffer workaround were a consequence of this decode bug, so the
+client copies plane 1 directly again and the extra host-visible buffer/copy is
+gone.
 
 **Audio / resolution control / `--gpu-power` do nothing under `sudo`.** The
 server needs the session environment (`XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY`).

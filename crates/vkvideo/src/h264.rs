@@ -961,34 +961,47 @@ impl H264Encoder {
     }
 }
 
-/// Build the decoder's Annex-B bitstream from the VCL NAL units of `packet`.
+/// Write the decoder's Annex-B bitstream from the VCL NAL units of `packet`
+/// into `out`, returning the used length and slice offsets.
 ///
 /// Only slice NAL units are copied, each with a three-byte start code.
 /// SPS/PPS travel through the video session parameters. Intel ANV assumes the
 /// start code at every `pSliceOffsets` entry is three bytes long; a four-byte
 /// prefix (or parameter sets ahead of the slice) makes it parse the slice
 /// header at the wrong byte and produce a corrupt picture.
-fn vcl_bitstream(packet: &[u8]) -> Result<(Vec<u8>, Vec<u32>)> {
+fn write_vcl_bitstream(packet: &[u8], out: &mut [u8]) -> Result<(usize, Vec<u32>)> {
     let units = nal_units(packet);
     ensure!(
         units.iter().any(|u| u.is_idr(packet)),
         "decoder expects an all-intra IDR packet"
     );
 
-    let mut bitstream = Vec::with_capacity(packet.len());
+    let mut len = 0usize;
     let mut slice_offsets = Vec::new();
     for unit in &units {
         if !unit.is_vcl(packet) {
             continue;
         }
-        let offset = u32::try_from(bitstream.len())
+        let slice = &packet[unit.header..unit.end];
+        let end = len
+            .checked_add(3 + slice.len())
+            .context("H.264 bitstream length overflow")?;
+        ensure!(
+            end <= out.len(),
+            "H.264 access unit {} bytes exceeds decoder input buffer {}",
+            end,
+            out.len()
+        );
+        let offset = u32::try_from(len)
             .map_err(|_| anyhow::anyhow!("H.264 slice offset does not fit in u32"))?;
         slice_offsets.push(offset);
-        bitstream.extend_from_slice(&[0, 0, 1]);
-        bitstream.extend_from_slice(&packet[unit.header..unit.end]);
+        out[len..len + 3].copy_from_slice(&[0, 0, 1]);
+        len += 3;
+        out[len..len + slice.len()].copy_from_slice(slice);
+        len += slice.len();
     }
     ensure!(!slice_offsets.is_empty(), "no H.264 VCL slice NAL unit found");
-    Ok((bitstream, slice_offsets))
+    Ok((len, slice_offsets))
 }
 
 /// Hardware H.264 all-intra decoder.
@@ -1136,22 +1149,21 @@ impl H264Decoder {
             );
         }
         ensure!(!packet.is_empty(), "empty H.264 packet");
-        let (bitstream, slice_offsets) = vcl_bitstream(packet)?;
+        let src_size = self.src.size;
+        let (bitstream_len, slice_offsets) = {
+            let dst = self.src.as_mut_slice();
+            dst.fill(0);
+            write_vcl_bitstream(packet, dst)?
+        };
         ensure!(
-            bitstream.len() as u64 <= self.src.size,
-            "H.264 packet {} bytes exceeds decoder input buffer {}",
-            bitstream.len(),
-            self.src.size
+            bitstream_len as u64 <= src_size,
+            "H.264 packet {bitstream_len} bytes exceeds decoder input buffer {src_size}"
         );
-        let src_range = align_up(bitstream.len() as u64, self.min_size_align);
+        let src_range = align_up(bitstream_len as u64, self.min_size_align);
         ensure!(
-            src_range <= self.src.size,
-            "aligned H.264 packet range {src_range} exceeds decoder input buffer {}",
-            self.src.size
+            src_range <= src_size,
+            "aligned H.264 packet range {src_range} exceeds decoder input buffer {src_size}"
         );
-
-        self.src.as_mut_slice().fill(0);
-        self.src.write(&bitstream)?;
 
         if let Some(pps) = nal_units(packet)
             .into_iter()
@@ -1598,13 +1610,15 @@ mod tests {
             0, 0, 0, 1, 0x68, 0xBB, // PPS
             0, 0, 0, 1, 0x65, 0xCC, 0xDD, // IDR
         ];
-        let (bitstream, offsets) = vcl_bitstream(&packet).unwrap();
-        assert_eq!(bitstream, vec![0, 0, 1, 0x65, 0xCC, 0xDD]);
+        let mut out = vec![0u8; packet.len() + 8];
+        let (len, offsets) = write_vcl_bitstream(&packet, &mut out).unwrap();
+        assert_eq!(&out[..len], &[0, 0, 1, 0x65, 0xCC, 0xDD]);
         assert_eq!(offsets, vec![0]);
 
         let two_slices = [0, 0, 1, 0x65, 0x11, 0, 0, 1, 0x65, 0x22];
-        let (bitstream, offsets) = vcl_bitstream(&two_slices).unwrap();
-        assert_eq!(bitstream, two_slices);
+        let mut out = vec![0u8; two_slices.len() + 8];
+        let (len, offsets) = write_vcl_bitstream(&two_slices, &mut out).unwrap();
+        assert_eq!(&out[..len], two_slices);
         assert_eq!(offsets, vec![0, 5]);
     }
 }

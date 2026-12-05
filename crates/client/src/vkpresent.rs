@@ -65,9 +65,6 @@ struct VideoTarget {
     dumped: bool,
     h264_dumped: bool,
     frame_seq: u64,
-    /// Intel's direct multi-planar PLANE_1 -> R8G8 image copy leaves the
-    /// destination undefined. Use an intermediate transfer buffer there.
-    uv_stage: Option<rdma_display_vkcore::HostBuffer>,
 }
 
 impl VideoTarget {
@@ -111,16 +108,6 @@ impl VideoTarget {
             )?;
             images.push(image);
         }
-        let vendor = unsafe {
-            core.instance
-                .get_physical_device_properties(core.physical_device)
-                .vendor_id
-        };
-        let uv_stage = if vendor == 0x8086 {
-            Some(core.host_buffer((w as u64) * (h as u64) / 2)?)
-        } else {
-            None
-        };
         Ok(Self {
             core,
             decoder,
@@ -133,7 +120,6 @@ impl VideoTarget {
             dumped: false,
             h264_dumped: false,
             frame_seq: 0,
-            uv_stage,
         })
     }
 
@@ -177,7 +163,6 @@ impl VideoTarget {
             (self.images[1].image, vk::ImageAspectFlags::PLANE_1, vk::ImageAspectFlags::COLOR, self.width / 2, self.height / 2),
         ];
         let old = self.layouts;
-        let uv_stage = self.uv_stage.as_ref().map(|b| b.buffer);
         core.one_shot_result(|cb| unsafe {
             // Multi-planar aspect masks must name one plane per barrier.
             // NVIDIA tolerates both planes in one barrier; Intel ANV does not
@@ -228,59 +213,22 @@ impl VideoTarget {
                 &[],
                 &bars,
             );
-            // Copy each decoded plane into its ordinary sample image. Intel's
-            // direct PLANE_1 image copy is not reliable with this driver; use
-            // a TRANSFER buffer for chroma there.
+            // Copy each decoded plane into its ordinary sample image.
             for &(image, src_aspect, dst_aspect, ew, eh) in &dst {
-                let region = vk::BufferImageCopy {
-                    buffer_row_length: ew,
-                    buffer_image_height: eh,
-                    image_subresource: vk::ImageSubresourceLayers {
+                let copy = vk::ImageCopy {
+                    src_subresource: vk::ImageSubresourceLayers {
                         aspect_mask: src_aspect,
                         mip_level: 0,
                         base_array_layer: 0,
                         layer_count: 1,
                     },
-                    image_extent: vk::Extent3D { width: ew, height: eh, depth: 1 },
-                    ..Default::default()
-                };
-                if src_aspect == vk::ImageAspectFlags::PLANE_1 {
-                    if let Some(stage) = uv_stage {
-                        core.device.cmd_copy_image_to_buffer(
-                            cb,
-                            surface.image(),
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            stage,
-                            &[region],
-                        );
-                        let from_buf = vk::BufferImageCopy {
-                            image_subresource: vk::ImageSubresourceLayers {
-                                aspect_mask: dst_aspect,
-                                mip_level: 0,
-                                base_array_layer: 0,
-                                layer_count: 1,
-                            },
-                            ..region
-                        };
-                        core.device.cmd_copy_buffer_to_image(
-                            cb,
-                            stage,
-                            image,
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                            &[from_buf],
-                        );
-                        continue;
-                    }
-                }
-                let copy = vk::ImageCopy {
-                    src_subresource: region.image_subresource,
                     dst_subresource: vk::ImageSubresourceLayers {
                         aspect_mask: dst_aspect,
                         mip_level: 0,
                         base_array_layer: 0,
                         layer_count: 1,
                     },
-                    extent: region.image_extent,
+                    extent: vk::Extent3D { width: ew, height: eh, depth: 1 },
                     ..Default::default()
                 };
                 core.device.cmd_copy_image(

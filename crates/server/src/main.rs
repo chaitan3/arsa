@@ -2107,24 +2107,24 @@ fn run_capture(
                 native_last_seq = seq;
                 // Send the parameter sets with every IDR. The native client
                 // decoder uses local session parameters, but Intel ANV also
-                // needs the in-band SPS/PPS present in the access unit.
-                let data = {
-                    let mut d = Vec::with_capacity(packet.parameter_sets.len() + packet.data.len());
-                    d.extend_from_slice(&packet.parameter_sets);
-                    d.extend_from_slice(&packet.data);
-                    d
-                };
+                // needs the in-band SPS/PPS present in the access unit. Write
+                // both straight into the slot to avoid a per-frame copy of the
+                // coded frame through an intermediate Vec.
+                let sets = &packet.parameter_sets;
+                let coded = &packet.data;
+                let total = sets.len() + coded.len();
                 let t = rdma_display_proto::unix_now_us();
                 if let Err(e) = link.send_frame_checked(
                     |_slot, mem| {
                         let rdma_display_rdma::SlotMem::Host(dst) = mem else {
                             anyhow::bail!("encoded video requires host staging")
                         };
-                        ensure!(data.len() <= dst.len(), "video packet exceeds slot");
-                        dst[..data.len()].copy_from_slice(&data);
+                        ensure!(total <= dst.len(), "video packet exceeds slot");
+                        dst[..sets.len()].copy_from_slice(sets);
+                        dst[sets.len()..total].copy_from_slice(coded);
                         Ok(rdma_display_rdma::FrameFill::host(
                             true,
-                            data.len(),
+                            total,
                             rdma_display_proto::MatTimes::ZERO,
                         ))
                     },
