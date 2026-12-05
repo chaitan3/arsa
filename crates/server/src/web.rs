@@ -2,8 +2,9 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -21,6 +22,34 @@ struct WebConfig {
     description: Vec<u8>,
 }
 
+struct Mailbox {
+    slot: Mutex<Option<Vec<u8>>>,
+    cv: Condvar,
+}
+
+impl Mailbox {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { slot: Mutex::new(None), cv: Condvar::new() })
+    }
+    fn put(&self, packet: Vec<u8>) {
+        *self.slot.lock().unwrap() = Some(packet);
+        self.cv.notify_one();
+    }
+    fn take(&self, timeout: Duration) -> Option<Vec<u8>> {
+        let mut g = self.slot.lock().unwrap();
+        if g.is_none() {
+            let (ng, _) = self.cv.wait_timeout(g, timeout).unwrap();
+            g = ng;
+        }
+        g.take()
+    }
+}
+
+struct ActiveGuard<'a>(&'a AtomicBool);
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); }
+}
+
 /// Run a browser-only capture/encode pipeline. The native server continues to
 /// own its own listener; the two are intentionally independent in phase 2.
 pub fn run_web(
@@ -30,6 +59,8 @@ pub fn run_web(
     drm_card: &Option<String>,
     listen: &str,
     capture_sync: CaptureSync,
+    web_active: Arc<AtomicBool>,
+    native_active: Arc<AtomicBool>,
 ) -> Result<()> {
     let gpu = Arc::new(gpu::Gpu::new().context("web: shared Vulkan GPU")?);
     let staging: gpu::SharedStaging = Arc::new(std::sync::Mutex::new(None));
@@ -37,8 +68,7 @@ pub fn run_web(
     let source = build_source(source_name, dbus_socket, console, drm_card, &None, capture_sync)?;
     let running = CaptureSource::spawn(source, tx)?;
     let mut fc = FrameCodec::new();
-    let (frame_tx, frame_rx) = mpsc::sync_channel::<Vec<u8>>(1);
-    let mut frame_rx = Some(frame_rx);
+    let mailbox = Mailbox::new();
     let mut server = None;
     let mut geom: Option<(u32, u32, u32, usize)> = None;
 
@@ -76,7 +106,9 @@ pub fn run_web(
                 server = Some(spawn_server(
                     listen.to_string(),
                     config,
-                    frame_rx.take().context("web frame receiver")?,
+                    mailbox.clone(),
+                    web_active.clone(),
+                    native_active.clone(),
                 )?);
             }
             geom = Some(key);
@@ -85,7 +117,7 @@ pub fn run_web(
         let mut out = vec![0u8; frame_bytes.min(H264_FRAME_MAX)];
         let (_, n, _) = fc.encode_scanout(0, &mut out)?;
         if n > 0 && !out[..n].is_empty() {
-            let _ = frame_tx.try_send(out[..n].to_vec());
+            mailbox.put(out[..n].to_vec());
         }
     }
     drop(running);
@@ -122,21 +154,35 @@ impl WebConfig {
 fn spawn_server(
     listen: String,
     config: WebConfig,
-    frames: mpsc::Receiver<Vec<u8>>,
+    mailbox: Arc<Mailbox>,
+    web_active: Arc<AtomicBool>,
+    native_active: Arc<AtomicBool>,
 ) -> Result<std::thread::JoinHandle<()>> {
     let listener = TcpListener::bind(&listen).with_context(|| format!("bind web {listen}"))?;
     log::info!("[web] HTTP/WebSocket listening on {listen}");
     Ok(std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            if let Err(e) = handle_http(&mut stream, &config, &frames) {
+            if let Err(e) = handle_http(
+                &mut stream,
+                &config,
+                &mailbox,
+                &web_active,
+                &native_active,
+            ) {
                 log::debug!("[web] connection ended: {e:#}");
             }
         }
     }))
 }
 
-fn handle_http(stream: &mut TcpStream, config: &WebConfig, frames: &mpsc::Receiver<Vec<u8>>) -> Result<()> {
+fn handle_http(
+    stream: &mut TcpStream,
+    config: &WebConfig,
+    mailbox: &Mailbox,
+    web_active: &AtomicBool,
+    native_active: &AtomicBool,
+) -> Result<()> {
     let mut buf = Vec::with_capacity(8192);
     let mut chunk = [0u8; 2048];
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -178,6 +224,12 @@ fn handle_http(stream: &mut TcpStream, config: &WebConfig, frames: &mpsc::Receiv
         stream,
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
     )?;
+    if native_active.load(Ordering::SeqCst) {
+        let _ = send_ws(stream, 1, br#"{"type":"error","message":"native client is active"}"#);
+        return Ok(());
+    }
+    let _active = ActiveGuard(web_active);
+    web_active.store(true, Ordering::SeqCst);
     send_ws(stream, 1, serde_json::json!({
         "type": "config",
         "codec": config.codec,
@@ -186,15 +238,11 @@ fn handle_http(stream: &mut TcpStream, config: &WebConfig, frames: &mpsc::Receiv
         "description": base64(&config.description),
     }).to_string().as_bytes())?;
     loop {
-        match frames.recv_timeout(Duration::from_millis(500)) {
-            Ok(packet) => {
-                let avcc = annexb_to_avcc(&packet);
-                if send_ws(stream, 2, &avcc).is_err() {
-                    return Ok(());
-                }
+        if let Some(packet) = mailbox.take(Duration::from_millis(500)) {
+            let avcc = annexb_to_avcc(&packet);
+            if send_ws(stream, 2, &avcc).is_err() {
+                return Ok(());
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
         }
     }
 }
@@ -391,10 +439,13 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let header = [0, 0, 0, 1, 0x67, 0x4d, 0x40, 0x34, 0xaa, 0, 0, 1, 0x68, 0xee];
         let config = WebConfig::from_h264(&header, 320, 240).unwrap();
-        let (tx, rx) = mpsc::sync_channel(1);
+        let mailbox = Mailbox::new();
+        let mailbox_for_server = mailbox.clone();
+        let web_active = Arc::new(AtomicBool::new(false));
+        let native_active = Arc::new(AtomicBool::new(false));
         let h = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let _ = handle_http(&mut s, &config, &rx);
+            let _ = handle_http(&mut s, &config, &mailbox_for_server, &web_active, &native_active);
         });
         let mut c = TcpStream::connect(addr).unwrap();
         c.write_all(b"GET /ws HTTP/1.1\r\nHost: x\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").unwrap();
@@ -411,11 +462,11 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 101"), "{resp}");
         let cfg = read_frame(&mut c);
         assert!(String::from_utf8_lossy(&cfg).contains("\"width\":320"));
-        tx.send(header.to_vec()).unwrap();
+        mailbox.put(header.to_vec());
         let frame = read_frame(&mut c);
         assert_eq!(frame[..4], [0, 0, 0, 5]);
         drop(c);
-        drop(tx);
+        mailbox.put(header.to_vec());
         h.join().unwrap();
     }
 

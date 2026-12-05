@@ -948,11 +948,15 @@ fn run_capture(
         // binary is non-dumpable, so shed the caps we don't need here
         drop_caps_for_portal()?;
     }
+    let web_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let session_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     if web_enabled {
         let source_name = source_name.to_string();
         let dbus_socket = dbus_socket.clone();
         let drm_card = drm_card.clone();
         let web_listen = web_listen.to_string();
+        let web_active_for_web = web_active.clone();
+        let native_active_for_web = session_active.clone();
         std::thread::spawn(move || {
             if let Err(e) = web::run_web(
                 &source_name,
@@ -961,13 +965,14 @@ fn run_capture(
                 &drm_card,
                 &web_listen,
                 capture_sync,
+                web_active_for_web,
+                native_active_for_web,
             ) {
                 log::error!("[web] pipeline failed: {e:#}");
             }
         });
     }
     // idle/session resource logger (Phase 3 measurement)
-    let session_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     if idle_metrics > 0 {
         spawn_resource_metrics(idle_metrics, session_active.clone());
     }
@@ -1440,6 +1445,8 @@ fn run_capture(
             let _ = stream.set_read_timeout(None);
             if !tag_ok {
                 log::warn!("[server] connection with no routing tag dropped ({addr})");
+            } else if web_active.load(std::sync::atomic::Ordering::SeqCst) {
+                log::warn!("[server] native connection dropped while a browser session is active ({addr})");
             } else if tag[0] == rdma_display_audio::wire::TAG_AUDIO {
                 let authed = match *session_secret.lock().unwrap() {
                     Some(s) => {

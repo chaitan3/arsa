@@ -147,8 +147,10 @@ http://SERVER:4792/
 
 It serves an H.264 all-intra stream over WebSocket to a WebCodecs/Canvas client.
 This phase has no audio, input forwarding, authentication, or lossless/PyroWave
-support. It is intended for local/LAN testing. The native server still runs in
-parallel; use only one active display consumer while testing.
+support. It is intended for local/LAN testing. A running browser or native
+session excludes the other display consumer; frames use a latest-wins mailbox
+so a slow browser cannot build a queue. WebTransport is deferred because it
+requires TLS even when application-level authentication is disabled.
 
 ```bash
 ./target/release/arsa-server --source drm --web --web-listen 0.0.0.0:4792
