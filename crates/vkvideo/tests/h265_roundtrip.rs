@@ -82,8 +82,10 @@ fn h265_all_intra_hardware_roundtrip() {
     let mut stream = encoder.parameter_sets().to_vec();
 
     let seeds = [0x35u8, 0x91, 0x44, 0xc7];
+    let mut inputs = Vec::with_capacity(seeds.len());
     for (i, seed) in seeds.into_iter().enumerate() {
         let input = frame(config.width, config.height, seed);
+        inputs.push(input.clone());
         let packet = encoder.encode(&input).expect("hardware encode");
         assert!(packet.is_keyframe, "frame {i} is not an IDR");
         assert!(!packet.data.is_empty(), "frame {i} produced no bitstream");
@@ -121,7 +123,7 @@ fn h265_all_intra_hardware_roundtrip() {
     std::fs::write(&stream_path, &stream).expect("write H.265 elementary stream");
     eprintln!("wrote {}", stream_path.display());
 
-    validate_with_ffmpeg(&stream_path, config.width, config.height, seeds.len());
+    validate_with_ffmpeg(&stream_path, config.width, config.height, &inputs);
 }
 
 #[test]
@@ -154,8 +156,10 @@ fn h265_non_ctb_aligned_hardware_roundtrip() {
     let mut stream = encoder.parameter_sets().to_vec();
 
     let seeds = [0x18u8, 0x72];
+    let mut inputs = Vec::with_capacity(seeds.len());
     for (i, seed) in seeds.into_iter().enumerate() {
         let input = frame(config.width, config.height, seed);
+        inputs.push(input.clone());
         let packet = encoder.encode(&input).expect("hardware encode");
         stream.extend_from_slice(&packet.data);
         let decoded = decoder.decode(&packet.data).expect("hardware decode");
@@ -165,10 +169,10 @@ fn h265_non_ctb_aligned_hardware_roundtrip() {
     }
 
     std::fs::write(&stream_path, &stream).expect("write H.265 elementary stream");
-    validate_with_ffmpeg(&stream_path, config.width, config.height, seeds.len());
+    validate_with_ffmpeg(&stream_path, config.width, config.height, &inputs);
 }
 
-fn validate_with_ffmpeg(stream: &PathBuf, width: u32, height: u32, frames: usize) {
+fn validate_with_ffmpeg(stream: &PathBuf, width: u32, height: u32, inputs: &[Nv12Frame]) {
     let raw = stream.with_extension("nv12");
     let status = match Command::new("ffmpeg")
         .args(["-v", "error", "-y", "-f", "hevc", "-i"])
@@ -189,14 +193,41 @@ fn validate_with_ffmpeg(stream: &PathBuf, width: u32, height: u32, frames: usize
         "ffmpeg rejected the encoded H.265 elementary stream"
     );
     let meta = std::fs::metadata(&raw).expect("ffmpeg raw output");
-    let expected = (width as u64) * (height as u64) * 3 / 2 * frames as u64;
+    let frame_bytes = (width as u64) * (height as u64) * 3 / 2;
+    let expected = frame_bytes * inputs.len() as u64;
     assert_eq!(
         meta.len(),
         expected,
         "ffmpeg decoded {n} bytes, expected {expected}",
         n = meta.len()
     );
-    eprintln!("ffmpeg decoded {} frames ({} bytes)", frames, meta.len());
+    let raw = std::fs::read(&raw).expect("read ffmpeg raw output");
+    for (i, input) in inputs.iter().enumerate() {
+        let start = i * frame_bytes as usize;
+        let decoded = Nv12Frame::from_slice(
+            width,
+            height,
+            &raw[start..start + frame_bytes as usize],
+        )
+        .expect("ffmpeg NV12 frame");
+        let psnr = input.psnr(&decoded);
+        let mad = input.mean_abs_diff(&decoded);
+        eprintln!("ffmpeg frame {i}: PSNR {psnr:.2} dB, MAD {mad:.2}");
+        assert!(
+            psnr > 20.0,
+            "ffmpeg frame {i}: decoded output too different (PSNR {psnr:.2} dB)"
+        );
+        let src_uv = input.uv_plane();
+        let dec_uv = decoded.uv_plane();
+        let uv_mad = src_uv
+            .iter()
+            .zip(dec_uv.iter())
+            .map(|(&a, &b)| (a as i32 - b as i32).unsigned_abs() as u64)
+            .sum::<u64>() as f64
+            / src_uv.len() as f64;
+        assert!(uv_mad < 24.0, "ffmpeg frame {i}: chroma MAD {uv_mad:.2}");
+    }
+    eprintln!("ffmpeg decoded {} frames ({} bytes)", inputs.len(), meta.len());
 }
 
 #[test]
@@ -244,5 +275,5 @@ fn h265_4k_all_intra_roundtrip() {
     eprintln!("4K H.265 roundtrip PSNR {psnr:.2} dB");
     assert!(psnr > 18.0, "4K H.265 PSNR {psnr:.2}");
 
-    validate_with_ffmpeg(&stream_path, w, h, 1);
+    validate_with_ffmpeg(&stream_path, w, h, std::slice::from_ref(&input));
 }
