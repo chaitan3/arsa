@@ -48,7 +48,7 @@ impl BgraNv12Converter {
         }
         let (y_image, y_memory, y_view) =
             create_storage(core, vk::Format::R8_UNORM, width, height, &families)?;
-        let uv_size = u64::from(width / 2) * u64::from(height / 2) * 4;
+        let uv_size = u64::from(width / 2) * u64::from(height / 2) * 2;
         let (uv_buffer, uv_memory) = match create_uv_buffer(core, uv_size, &families) {
             Ok(v) => v,
             Err(e) => {

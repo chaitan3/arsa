@@ -31,9 +31,12 @@ fn check_psnr(frame: &rdma_display_vkvideo::Nv12Frame, _w: u32, _h: u32) {
     eprintln!("decoded luma: {l:.1}");
     assert!((l - 76.0).abs() < 20.0, "luma {l}");
     let uv = frame.uv_plane();
-    eprintln!("decoded chroma first: U={} V={}", uv[0], uv[1]);
-    assert!((uv[0] as i32 - 108).abs() < 40, "U {}", uv[0]);
-    assert!((uv[1] as i32 - 219).abs() < 40, "V {}", uv[1]);
+    let n = uv.len() / 2;
+    let avg_u = uv.iter().step_by(2).map(|&v| v as u32).sum::<u32>() as f64 / n as f64;
+    let avg_v = uv.iter().skip(1).step_by(2).map(|&v| v as u32).sum::<u32>() as f64 / n as f64;
+    eprintln!("decoded chroma: first=({}, {}), avg=({avg_u:.1}, {avg_v:.1})", uv[0], uv[1]);
+    assert!((avg_u - 108.0).abs() < 8.0, "average U {avg_u:.1}");
+    assert!((avg_v - 219.0).abs() < 8.0, "average V {avg_v:.1}");
 }
 
 fn bgra_image(core: &VkCore, w: u32, h: u32) -> Result<(vk::Image, vk::ImageView, vk::DeviceMemory, vk::Buffer, vk::DeviceMemory)> {

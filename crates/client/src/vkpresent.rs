@@ -12,7 +12,7 @@ use std::sync::Arc;
 use anyhow::{bail, ensure, Context, Result};
 use rdma_display_codec::{Codec, Geometry};
 use rdma_display_rdma::ClientSlotMemory;
-use rdma_display_vkvideo::{Av1Config, Av1Decoder, DecodedSurface, H264Config, H264Decoder, H265Config, H265Decoder, VideoContext};
+use rdma_display_vkvideo::{Av1Config, Av1Decoder, H264Config, H264Decoder, H265Config, H265Decoder, VideoContext};
 use rdma_display_vkcore::ash::khr::{surface, swapchain};
 use rdma_display_vkcore::ash::vk;
 use rdma_display_vkcore::{HostBuffer, Image, ImportedHostBuffer, VkCore};
@@ -50,18 +50,22 @@ enum VideoDecoder {
 }
 
 struct VideoTarget {
-    /// Keep the last decoded surface (and its plane views) alive until the
-    /// renderer has finished sampling it.
-    surface: Option<DecodedSurface>,
+    core: Arc<VkCore>,
     decoder: VideoDecoder,
+    /// Single-plane sample targets. Sampling the decoder's multi-planar/DPB
+    /// image directly is not valid without a YCbCr conversion on some drivers;
+    /// copy the two decoded planes into ordinary R8/R8G8 images first.
+    images: [Image; 2],
     views: [vk::ImageView; 2],
+    uv_staging: HostBuffer,
+    layouts: [vk::ImageLayout; 2],
     width: u32,
     height: u32,
 }
 
 impl VideoTarget {
     fn new(core: Arc<VkCore>, codec: Codec, w: u32, h: u32) -> Result<Self> {
-        let ctx = VideoContext::from_core(core)
+        let ctx = VideoContext::from_core(core.clone())
             .context("Vulkan Video shared decode device")?;
         let fps = 60;
         let max_packet = (w as u64) * (h as u64) * 4;
@@ -80,10 +84,34 @@ impl VideoTarget {
             )?),
             _ => bail!("not a Vulkan Video codec"),
         };
+        let dims = [(w, h, vk::Format::R8_UNORM), (w / 2, h / 2, vk::Format::R8G8_UNORM)];
+        let mut images = Vec::with_capacity(2);
+        let mut views = [vk::ImageView::null(); 2];
+        for (i, &(pw, ph, format)) in dims.iter().enumerate() {
+            let image = core.create_image(
+                format,
+                pw,
+                ph,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                vk::ImageTiling::OPTIMAL,
+            )?;
+            views[i] = core.make_view(
+                image.image,
+                format,
+                vk::ImageAspectFlags::COLOR,
+                vk::ComponentSwizzle::IDENTITY,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            )?;
+            images.push(image);
+        }
+        let uv_staging = core.host_buffer((w as u64 / 2) * (h as u64 / 2) * 2)?;
         Ok(Self {
-            surface: None,
+            core,
             decoder,
-            views: [vk::ImageView::null(); 2],
+            images: [images.remove(0), images.remove(0)],
+            views,
+            uv_staging,
+            layouts: [vk::ImageLayout::UNDEFINED; 2],
             width: w,
             height: h,
         })
@@ -93,9 +121,9 @@ impl VideoTarget {
         self.views
     }
 
-    /// Decode straight into a GPU NV12 surface; the returned plane views stay
-    /// valid until the next decode on this target.
-    fn decode_frame(&mut self, coded: &[u8]) -> Result<()> {
+    /// Decode one packet and copy its NV12 planes into ordinary single-plane
+    /// sample images.
+    fn decode_frame(&mut self, core: &VkCore, coded: &[u8]) -> Result<()> {
         let surface = match self.decoder {
             VideoDecoder::H264(ref mut d) => d.decode_surface(coded)?,
             VideoDecoder::H265(ref mut d) => d.decode_surface(coded)?,
@@ -109,9 +137,190 @@ impl VideoTarget {
             self.width,
             self.height
         );
-        self.views = [surface.y_view(), surface.uv_view()];
-        self.surface = Some(surface);
+        let dst = [
+            (self.images[0].image, vk::ImageAspectFlags::PLANE_0, vk::ImageAspectFlags::COLOR, self.width, self.height),
+            (self.images[1].image, vk::ImageAspectFlags::PLANE_1, vk::ImageAspectFlags::COLOR, self.width / 2, self.height / 2),
+        ];
+        let old = self.layouts;
+        core.one_shot_result(|cb| unsafe {
+            let src_range = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::PLANE_0 | vk::ImageAspectFlags::PLANE_1,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            let src = vk::ImageMemoryBarrier {
+                old_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                image: surface.image(),
+                subresource_range: src_range,
+                src_access_mask: vk::AccessFlags::SHADER_READ,
+                dst_access_mask: vk::AccessFlags::TRANSFER_READ,
+                ..Default::default()
+            };
+            let dst_bars: Vec<vk::ImageMemoryBarrier> = dst
+                .iter()
+                .map(|&(image, _, _, _, _)| vk::ImageMemoryBarrier {
+                    old_layout: old[dst.iter().position(|x| x.0 == image).unwrap()],
+                    new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                    dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                    image,
+                    subresource_range: color_range(),
+                    dst_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                    ..Default::default()
+                })
+                .collect();
+            let mut bars = Vec::with_capacity(3);
+            bars.push(src);
+            bars.extend(dst_bars);
+            core.device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &bars,
+            );
+            // Plane 0 copies directly. Plane 1 goes through a staging buffer:
+            // image-to-image copies from a multi-planar video plane are not
+            // reliable on all drivers.
+            let y = &dst[0];
+            let ycopy = vk::ImageCopy {
+                src_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: y.1,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                dst_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: y.2,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                extent: vk::Extent3D { width: y.3, height: y.4, depth: 1 },
+                ..Default::default()
+            };
+            core.device.cmd_copy_image(
+                cb,
+                surface.image(),
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                y.0,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[ycopy],
+            );
+            let uv = &dst[1];
+            let uv_dim = vk::Extent3D { width: uv.3, height: uv.4, depth: 1 };
+            let to_stage = vk::BufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: uv.3,
+                buffer_image_height: 0,
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: uv.1,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_extent: uv_dim,
+                ..Default::default()
+            };
+            core.device.cmd_copy_image_to_buffer(
+                cb,
+                surface.image(),
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                self.uv_staging.buffer,
+                &[to_stage],
+            );
+            let stage_bar = vk::BufferMemoryBarrier {
+                src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                dst_access_mask: vk::AccessFlags::TRANSFER_READ,
+                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                buffer: self.uv_staging.buffer,
+                offset: 0,
+                size: vk::WHOLE_SIZE,
+                ..Default::default()
+            };
+            core.device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[stage_bar],
+                &[],
+            );
+            let from_stage = vk::BufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: uv.3,
+                buffer_image_height: 0,
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: uv.2,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_extent: uv_dim,
+                ..Default::default()
+            };
+            core.device.cmd_copy_buffer_to_image(
+                cb,
+                self.uv_staging.buffer,
+                uv.0,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[from_stage],
+            );
+            let to_read: Vec<vk::ImageMemoryBarrier> = dst
+                .iter()
+                .map(|&(image, _, _, _, _)| vk::ImageMemoryBarrier {
+                    old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                    dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                    image,
+                    subresource_range: color_range(),
+                    src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                    dst_access_mask: vk::AccessFlags::SHADER_READ,
+                    ..Default::default()
+                })
+                .collect();
+            core.device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &to_read,
+            );
+            Ok(())
+        })?;
+        self.layouts = [vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL; 2];
         Ok(())
+    }
+}
+
+impl Drop for VideoTarget {
+    fn drop(&mut self) {
+        unsafe {
+            for v in self.views {
+                if v != vk::ImageView::null() {
+                    self.core.device.destroy_image_view(v, None);
+                }
+            }
+            for im in &self.images {
+                let im = std::ptr::read(im);
+                self.core.destroy_image(im);
+            }
+            self.core.device.unmap_memory(self.uv_staging.memory);
+            self.core.device.destroy_buffer(self.uv_staging.buffer, None);
+            self.core.device.free_memory(self.uv_staging.memory, None);
+        }
     }
 }
 
@@ -497,7 +706,7 @@ impl Renderer {
             .video
             .as_mut()
             .context("Vulkan Video decoder not active")?;
-        target.decode_frame(coded)?;
+        target.decode_frame(&self.core, coded)?;
         let views = target.views();
         if views != self.nv12_views {
             self.nv12_views = views;
@@ -1500,49 +1709,334 @@ mod tests {
         H264Config, H264Encoder, H265Config, H265Encoder, Nv12Frame, VideoContext,
     };
 
+    fn render_nv12(
+        core: &VkCore,
+        yv: vk::ImageView,
+        uv: vk::ImageView,
+        w: u32,
+        h: u32,
+    ) -> Result<Vec<u8>> {
+        let out = core.create_image(
+            vk::Format::B8G8R8A8_UNORM,
+            w,
+            h,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+            vk::ImageTiling::OPTIMAL,
+        )?;
+        let out_view = core.make_view(
+            out.image,
+            vk::Format::B8G8R8A8_UNORM,
+            vk::ImageAspectFlags::COLOR,
+            vk::ComponentSwizzle::IDENTITY,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        )?;
+        let host = core.host_buffer((w as u64) * (h as u64) * 4)?;
+
+        let sl = set_layout(core, 2)?;
+        let pl = pipeline_layout(core, sl, 20)?;
+        let vs = shader_module(core, VIDEO_SPV)?;
+        let fs = shader_module(core, NV12_FRAG_SPV)?;
+        let pipeline = make_pipeline(core, vk::Format::B8G8R8A8_UNORM, pl, vs, fs, false)?;
+        let samp = sampler(core, vk::Filter::NEAREST)?;
+        let pool = unsafe {
+            core.device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo {
+                    max_sets: 1,
+                    pool_size_count: 1,
+                    p_pool_sizes: &vk::DescriptorPoolSize {
+                        ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                        descriptor_count: 2,
+                    },
+                    ..Default::default()
+                },
+                None,
+            )?
+        };
+        let set = unsafe {
+            core.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo {
+                    descriptor_pool: pool,
+                    descriptor_set_count: 1,
+                    p_set_layouts: &sl,
+                    ..Default::default()
+                },
+            )?[0]
+        };
+        let infos = [
+            vk::DescriptorImageInfo {
+                sampler: samp,
+                image_view: yv,
+                image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            },
+            vk::DescriptorImageInfo {
+                sampler: samp,
+                image_view: uv,
+                image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            },
+        ];
+        let writes = [
+            vk::WriteDescriptorSet {
+                dst_set: set,
+                dst_binding: 0,
+                descriptor_count: 1,
+                descriptor_type: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                p_image_info: &infos[0],
+                ..Default::default()
+            },
+            vk::WriteDescriptorSet {
+                dst_set: set,
+                dst_binding: 1,
+                descriptor_count: 1,
+                descriptor_type: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                p_image_info: &infos[1],
+                ..Default::default()
+            },
+        ];
+        unsafe { core.device.update_descriptor_sets(&writes, &[]) };
+
+        core.one_shot_result(|cb| unsafe {
+            let range = color_range();
+            let to_color = barrier(
+                out.image,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                range,
+                vk::AccessFlags::empty(),
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            );
+            core.device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[to_color],
+            );
+            let viewport = vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: w as f32,
+                height: h as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            let scissor = vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D { width: w, height: h },
+            };
+            let clear = vk::ClearValue {
+                color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] },
+            };
+            let attachment = vk::RenderingAttachmentInfo {
+                image_view: out_view,
+                image_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                load_op: vk::AttachmentLoadOp::CLEAR,
+                store_op: vk::AttachmentStoreOp::STORE,
+                clear_value: clear,
+                ..Default::default()
+            };
+            let rendering = vk::RenderingInfo {
+                render_area: scissor,
+                layer_count: 1,
+                color_attachment_count: 1,
+                p_color_attachments: &attachment,
+                ..Default::default()
+            };
+            core.device.cmd_begin_rendering(cb, &rendering);
+            core.device.cmd_set_viewport(cb, 0, &[viewport]);
+            core.device.cmd_set_scissor(cb, 0, &[scissor]);
+            core.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            core.device.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::GRAPHICS,
+                pl,
+                0,
+                &[set],
+                &[],
+            );
+            let mut pc = [0u8; 20];
+            let f = [w as f32, h as f32, w as f32, h as f32];
+            pc[..16].copy_from_slice(std::slice::from_raw_parts(f.as_ptr() as *const u8, 16));
+            pc[16..20].copy_from_slice(&0i32.to_le_bytes());
+            core.device.cmd_push_constants(
+                cb,
+                pl,
+                vk::ShaderStageFlags::FRAGMENT,
+                0,
+                &pc,
+            );
+            core.device.cmd_draw(cb, 3, 1, 0, 0);
+            core.device.cmd_end_rendering(cb);
+            let to_src = barrier(
+                out.image,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                range,
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+            );
+            core.device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[to_src],
+            );
+            let copy = vk::BufferImageCopy {
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_extent: vk::Extent3D { width: w, height: h, depth: 1 },
+                ..Default::default()
+            };
+            core.device.cmd_copy_image_to_buffer(
+                cb,
+                out.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                host.buffer,
+                &[copy],
+            );
+            Ok(())
+        })?;
+        unsafe { core.device.device_wait_idle()? };
+        Ok(host.as_slice().to_vec())
+    }
+
+    fn assert_red(px: &[u8]) {
+        let (mut r, mut g, mut b) = (0u64, 0u64, 0u64);
+        for p in px.chunks_exact(4) {
+            b += p[0] as u64;
+            g += p[1] as u64;
+            r += p[2] as u64;
+        }
+        let n = px.len() as u64 / 4;
+        let (r, g, b) = (r / n, g / n, b / n);
+        eprintln!("NV12 presenter RGB average: ({r}, {g}, {b})");
+        assert!(r > 180 && g < 100 && b < 100, "expected red, got ({r},{g},{b})");
+    }
+
     #[test]
-    #[ignore = "requires Vulkan Video hardware"]
-    fn nv12_presenter_pipeline_builds() {
-        let core = match VkCore::new_with_video() {
-            Ok(c) => Arc::new(c),
+    fn nv12_presenter_samples_color_planes() {
+        let core = match VkCore::new_with_video().or_else(|_| VkCore::new()) {
+            Ok(c) => c,
             Err(e) => {
-                eprintln!("SKIP: Vulkan Video device unavailable: {e:#}");
+                eprintln!("SKIP: Vulkan unavailable: {e:#}");
                 return;
             }
         };
-        let video_sl = set_layout(&core, 1).expect("video set layout");
-        let yuv_sl = set_layout(&core, 3).expect("yuv set layout");
-        let nv12_sl = set_layout(&core, 2).expect("nv12 set layout");
-        let overlay_sl = set_layout(&core, 1).expect("overlay set layout");
-        let video_pl = pipeline_layout(&core, video_sl, 20).expect("video layout");
-        let yuv_pl = pipeline_layout(&core, yuv_sl, 20).expect("yuv layout");
-        let nv12_pl = pipeline_layout(&core, nv12_sl, 20).expect("nv12 layout");
-        let overlay_pl = pipeline_layout(&core, overlay_sl, 24).expect("overlay layout");
-        let (video, yuv, nv12, overlay, _) = create_pipelines(
-            &core,
+        let (w, h) = (256u32, 256u32);
+        let (_img, views) = make_planes(&core, w, h, 76, 85, 240).expect("synthetic planes");
+        let px = render_nv12(&core, views[0], views[1], w, h).expect("render planes");
+        assert_red(&px);
+    }
+
+    fn make_planes(core: &VkCore, w: u32, h: u32, y: u8, u: u8, v: u8) -> Result<([Image; 2], [vk::ImageView; 2])> {
+        let yimg = core.create_image(vk::Format::R8_UNORM, w, h, vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST, vk::ImageTiling::OPTIMAL)?;
+        let uvimg = core.create_image(vk::Format::R8G8_UNORM, w/2, h/2, vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST, vk::ImageTiling::OPTIMAL)?;
+        let yv = core.make_view(yimg.image, vk::Format::R8_UNORM, vk::ImageAspectFlags::COLOR, vk::ComponentSwizzle::IDENTITY, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
+        let uvv = core.make_view(uvimg.image, vk::Format::R8G8_UNORM, vk::ImageAspectFlags::COLOR, vk::ComponentSwizzle::IDENTITY, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
+        let mut yh = core.host_buffer((w as u64)*(h as u64))?;
+        yh.as_mut_slice().fill(y);
+        let mut uvh = core.host_buffer((w as u64/2)*(h as u64/2)*2)?;
+        for p in uvh.as_mut_slice().chunks_exact_mut(2) { p[0]=u; p[1]=v; }
+        core.one_shot_result(|cb| unsafe {
+            let range = color_range();
+            let to_dst = barrier(yimg.image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, range, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE);
+            let to_dst2 = barrier(uvimg.image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, range, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE);
+            core.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to_dst, to_dst2]);
+            let yc = vk::BufferImageCopy { image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level:0, base_array_layer:0, layer_count:1 }, image_extent: vk::Extent3D{width:w,height:h,depth:1}, ..Default::default() };
+            core.device.cmd_copy_buffer_to_image(cb, yh.buffer, yimg.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[yc]);
+            let uvc = vk::BufferImageCopy { image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level:0, base_array_layer:0, layer_count:1 }, image_extent: vk::Extent3D{width:w/2,height:h/2,depth:1}, ..Default::default() };
+            core.device.cmd_copy_buffer_to_image(cb, uvh.buffer, uvimg.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[uvc]);
+            let ry = barrier(yimg.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, range, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::SHADER_READ);
+            let ruv = barrier(uvimg.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, range, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::SHADER_READ);
+            core.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::FRAGMENT_SHADER, vk::DependencyFlags::empty(), &[], &[], &[ry, ruv]);
+            Ok(())
+        })?;
+        Ok(([yimg, uvimg], [yv, uvv]))
+    }
+
+    fn make_bgra_red(core: &VkCore, w: u32, h: u32) -> Result<(Image, vk::ImageView)> {
+        let image = core.create_image(
             vk::Format::B8G8R8A8_UNORM,
-            video_pl,
-            yuv_pl,
-            nv12_pl,
-            overlay_pl,
-        )
-        .expect("create presenter pipelines");
-        unsafe {
-            for p in [video, yuv, nv12, overlay] {
-                core.device.destroy_pipeline(p, None);
-            }
-            for l in [video_pl, yuv_pl, nv12_pl, overlay_pl] {
-                core.device.destroy_pipeline_layout(l, None);
-            }
-            for l in [video_sl, yuv_sl, nv12_sl, overlay_sl] {
-                core.device.destroy_descriptor_set_layout(l, None);
-            }
+            w,
+            h,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            vk::ImageTiling::OPTIMAL,
+        )?;
+        let view = core.make_view(
+            image.image,
+            vk::Format::B8G8R8A8_UNORM,
+            vk::ImageAspectFlags::COLOR,
+            vk::ComponentSwizzle::IDENTITY,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )?;
+        let mut host = core.host_buffer((w as u64) * (h as u64) * 4)?;
+        for p in host.as_mut_slice().chunks_exact_mut(4) {
+            p[0] = 40;
+            p[1] = 40;
+            p[2] = 220;
+            p[3] = 255;
         }
+        core.upload_image(image.image, &host, w, h)?;
+        Ok((image, view))
     }
 
     #[test]
     #[ignore = "requires Vulkan Video hardware"]
-    fn h264_video_target_decodes_and_uploads() {
+    fn h264_scanout_to_client_nv12_presenter() {
+        let core = match VkCore::new_with_video() {
+            Ok(c) if c.video_info.as_ref().map_or(false, |v| v.caps.h264_encode && v.caps.h264_decode) => Arc::new(c),
+            _ => {
+                eprintln!("SKIP: H.264 Vulkan Video encode+decode unavailable");
+                return;
+            }
+        };
+        let ctx = VideoContext::from_core(core.clone()).expect("shared video context");
+        let (w, h) = (256u32, 256u32);
+        let cfg = H264Config::new(w, h, 60);
+        let mut enc = H264Encoder::new(ctx, cfg).expect("H.264 encoder");
+        let mut target = VideoTarget::new(core.clone(), Codec::H264, w, h).expect("client target");
+        let (_img, view) = make_bgra_red(&core, w, h).expect("BGRA source");
+        let packet = enc.encode_bgra_scanout(&core, view).expect("server-style encode");
+        target.decode_frame(&core, &packet.data).expect("client decode");
+        let views = target.views();
+        let px = render_nv12(&core, views[0], views[1], w, h).expect("sample decoded NV12");
+        assert_red(&px);
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan Video hardware"]
+    fn h265_scanout_to_client_nv12_presenter() {
+        let core = match VkCore::new_with_video() {
+            Ok(c) if c.video_info.as_ref().map_or(false, |v| v.caps.h265_encode && v.caps.h265_decode) => Arc::new(c),
+            _ => {
+                eprintln!("SKIP: H.265 Vulkan Video encode+decode unavailable");
+                return;
+            }
+        };
+        let ctx = VideoContext::from_core(core.clone()).expect("shared video context");
+        let (w, h) = (256u32, 256u32);
+        let cfg = H265Config::new(w, h, 60);
+        let mut enc = H265Encoder::new(ctx, cfg).expect("H.265 encoder");
+        let mut target = VideoTarget::new(core.clone(), Codec::H265, w, h).expect("client target");
+        let (_img, view) = make_bgra_red(&core, w, h).expect("BGRA source");
+        let packet = enc.encode_bgra_scanout(&core, view).expect("server-style encode");
+        target.decode_frame(&core, &packet.data).expect("client decode");
+        let views = target.views();
+        let px = render_nv12(&core, views[0], views[1], w, h).expect("sample decoded NV12");
+        assert_red(&px);
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan Video hardware"]
+    fn h264_video_target_decodes() {
         let ctx = match VideoContext::new() {
             Ok(c) if c.support().h264_roundtrip() => c,
             _ => {
@@ -1560,13 +2054,13 @@ mod tests {
         let frame = Nv12Frame::new(w, h, data).expect("nv12");
         let packet = enc.encode(&frame).expect("encode");
         let core = Arc::new(VkCore::new_with_video().expect("video vkcore"));
-        let mut target = VideoTarget::new(core, Codec::H264, w, h).expect("video target");
-        target.decode_frame(&packet.data).expect("decode");
+        let mut target = VideoTarget::new(core.clone(), Codec::H264, w, h).expect("video target");
+        target.decode_frame(&core, &packet.data).expect("decode");
     }
 
     #[test]
     #[ignore = "requires Vulkan Video hardware"]
-    fn h265_video_target_decodes_and_uploads() {
+    fn h265_video_target_decodes() {
         let ctx = match VideoContext::new() {
             Ok(c) if c.support().h265_roundtrip() => c,
             _ => {
@@ -1584,8 +2078,7 @@ mod tests {
         let frame = Nv12Frame::new(w, h, data).expect("nv12");
         let packet = enc.encode(&frame).expect("encode");
         let core = Arc::new(VkCore::new_with_video().expect("video vkcore"));
-        let mut target = VideoTarget::new(core, Codec::H265, w, h).expect("video target");
-        target.decode_frame(&packet.data).expect("decode");
+        let mut target = VideoTarget::new(core.clone(), Codec::H265, w, h).expect("video target");
+        target.decode_frame(&core, &packet.data).expect("decode");
     }
-
 }

@@ -681,6 +681,7 @@ impl VkCore {
                     subgroup_size_control: vk::TRUE,
                     compute_full_subgroups: vk::TRUE,
                     synchronization2: vk::TRUE,
+                    dynamic_rendering: vk::TRUE,
                     ..Default::default()
                 }));
             let feat2: &'static mut vk::PhysicalDeviceFeatures2 =
@@ -925,6 +926,7 @@ impl VkCore {
                     subgroup_size_control: vk::TRUE,
                     compute_full_subgroups: vk::TRUE,
                     synchronization2: vk::TRUE,
+                    dynamic_rendering: vk::TRUE,
                     ..Default::default()
                 }));
             let feat2: &'static mut vk::PhysicalDeviceFeatures2 =
@@ -1427,6 +1429,7 @@ impl VkCore {
         unsafe {
             let image = self.device.create_image(
                 &vk::ImageCreateInfo {
+                    flags: vk::ImageCreateFlags::MUTABLE_FORMAT,
                     image_type: vk::ImageType::TYPE_2D,
                     format,
                     extent: vk::Extent3D { width, height, depth: 1 },

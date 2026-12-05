@@ -654,6 +654,7 @@ impl VideoContext {
             let (sharing_mode, q_count, q_ptr) = sharing(queue_families);
             let ci = vk::ImageCreateInfo {
                 p_next: &profile_list as *const _ as *const c_void,
+                flags: vk::ImageCreateFlags::MUTABLE_FORMAT,
                 image_type: vk::ImageType::TYPE_2D,
                 format: vk::Format::G8_B8R8_2PLANE_420_UNORM,
                 extent: vk::Extent3D {

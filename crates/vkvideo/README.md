@@ -19,7 +19,9 @@ are wired up:
 * `H264Decoder`/`H265Decoder`/`Av1Decoder` accept those packets (the parameter
   sets are bound to the decode session) and either return NV12 frames through
   host readback (`decode`) or keep the decoded NV12 image on the GPU for
-  sampling (`decode_surface`).
+  sampling (`decode_surface`). The client copies the decoded NV12 planes into
+  ordinary single-plane sample images because sampling a multi-planar video
+  image directly requires a YCbCr conversion on portable drivers.
 
 No FFmpeg or GStreamer is used by the runtime code. The integration tests may
 invoke the `ffmpeg` command-line tool, when installed, only to validate that the

@@ -1173,9 +1173,13 @@ impl Av1Decoder {
                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                     vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
                     vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                    vk::PipelineStageFlags2::FRAGMENT_SHADER
-                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    vk::AccessFlags2::SHADER_READ,
+                    // The final transition runs on the video decode queue,
+                    // whose family may not support graphics/compute stages.
+                    // ALL_COMMANDS is valid there; the client waits on the
+                    // submission fence before sampling from the graphics
+                    // queue.
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::AccessFlags2::MEMORY_READ,
                 );
             } else {
                 image_barrier(
