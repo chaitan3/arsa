@@ -8,6 +8,7 @@ publish = false
 rdma-display-capture = { path = "../capture", default-features = false }
 rdma-display-codec = { path = "../codec" }
 rdma-display-proto.workspace = true
+rdma-display-lifecycle = { path = "../lifecycle" }
 rdma-display-vkcodec = { path = "../vkcodec" }
 rdma-display-vkcore = { path = "../vkcore" }
 rdma-display-vkvideo = { path = "../vkvideo" }

@@ -69,11 +69,9 @@ pub fn run_web(
     audio: bool,
     audio_device: Option<String>,
 ) -> Result<()> {
-    let gpu = Arc::new(gpu::Gpu::new().context("web: shared Vulkan GPU")?);
-    let staging: gpu::SharedStaging = Arc::new(std::sync::Mutex::new(None));
-    let (tx, rx) = mpsc::channel();
+    let gpu = gpu::Gpu::new().context("web: shared Vulkan GPU")?;
     let source = build_source(source_name, dbus_socket, console, drm_card, &None, capture_sync)?;
-    let running = CaptureSource::spawn(source, tx)?;
+    let mut session = rdma_display_pipeline::VideoSession::start(source, gpu, Codec::H264)?;
     let (input_tx, input_rx) = mpsc::channel();
     let screen = ScreenSize::new();
     let sink: Box<dyn InputSink> = match source_name {
@@ -95,63 +93,35 @@ pub fn run_web(
         None
     };
     let audio_mailbox = audio_capture.as_ref().map(|a| a.mailbox.clone());
-    let mut fc = FrameCodec::new();
     let mailbox = Mailbox::new();
+    let mut out = vec![0u8; H264_FRAME_MAX];
     let mut server = None;
-    let mut geom: Option<(u32, u32, u32, usize)> = None;
-
-    while let Ok(event) = rx.recv() {
-        let d = match event {
-            CaptureEvent::Scanout(d, _) => d,
-            CaptureEvent::Disabled => continue,
-            _ => continue,
-        };
-        let f = &d.format;
-        screen.set(f.width, f.height);
-        let frame_bytes = f.frame_bytes() as usize;
-        let key = (f.width, f.height, f.stride, frame_bytes);
-        if geom != Some(key) {
-            fc.configure(
-                &gpu,
-                &staging,
-                Codec::H264,
-                f.width,
-                f.height,
-                f.stride,
-                frame_bytes,
+    while let Some(packet) = session.next(&mut out)? {
+        if server.is_none() {
+            let config = WebConfig::from_h264(
+                &packet.parameter_sets,
+                packet.width,
+                packet.height,
             )?;
-            let header = fc
-                .video_parameter_sets()
-                .context("web: H.264 encoder has no parameter sets")?;
-            let config = WebConfig::from_h264(&header, f.width, f.height)?;
             log::info!(
                 "[web] H.264 {}x{} description {} bytes; serving {}",
-                f.width,
-                f.height,
+                packet.width,
+                packet.height,
                 config.description.len(),
                 listen
             );
-            if server.is_none() {
-                server = Some(spawn_server(
-                    listen.to_string(),
-                    config,
-                    mailbox.clone(),
-                    web_active.clone(),
-                    native_active.clone(),
-                    input_tx.clone(),
-                    audio_mailbox.clone(),
-                )?);
-            }
-            geom = Some(key);
+            server = Some(spawn_server(
+                listen.to_string(),
+                config,
+                mailbox.clone(),
+                web_active.clone(),
+                native_active.clone(),
+                input_tx.clone(),
+                audio_mailbox.clone(),
+            )?);
         }
-        fc.set_scanout(&d)?;
-        let mut out = vec![0u8; frame_bytes.min(H264_FRAME_MAX)];
-        let (_, n, _) = fc.encode_scanout(0, &mut out)?;
-        if n > 0 && !out[..n].is_empty() {
-            mailbox.put(out[..n].to_vec());
-        }
+        mailbox.put(packet.data);
     }
-    drop(running);
     Ok(())
 }
 

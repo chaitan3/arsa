@@ -2555,6 +2555,7 @@ dependencies = [
  "log 0.4.34",
  "rdma-display-capture",
  "rdma-display-codec",
+ "rdma-display-lifecycle",
  "rdma-display-proto",
  "rdma-display-vkcodec",
  "rdma-display-vkcore",
