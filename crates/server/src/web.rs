@@ -129,21 +129,32 @@ fn spawn_server(
     Ok(std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            let _ = handle_http(&mut stream, &config, &frames);
+            if let Err(e) = handle_http(&mut stream, &config, &frames) {
+                log::debug!("[web] connection ended: {e:#}");
+            }
         }
     }))
 }
 
 fn handle_http(stream: &mut TcpStream, config: &WebConfig, frames: &mpsc::Receiver<Vec<u8>>) -> Result<()> {
-    let mut buf = [0u8; 8192];
-    let n = stream.read(&mut buf)?;
-    if n == 0 {
-        return Ok(());
+    let mut buf = Vec::with_capacity(8192);
+    let mut chunk = [0u8; 2048];
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    loop {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 64 * 1024 {
+            break;
+        }
     }
-    let req = String::from_utf8_lossy(&buf[..n]);
+    let req = String::from_utf8_lossy(&buf);
     let mut lines = req.lines();
     let first = lines.next().unwrap_or("");
     let path = first.split_whitespace().nth(1).unwrap_or("/");
+    log::info!("[web] HTTP request {path}");
     if path == "/" || path == "/index.html" {
         let body = INDEX_HTML.as_bytes();
         write!(
