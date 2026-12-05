@@ -64,6 +64,7 @@ struct VideoTarget {
     dump_path: Option<String>,
     dumped: bool,
     h264_dumped: bool,
+    frame_seq: u64,
     /// Intel's direct multi-planar PLANE_1 -> R8G8 image copy leaves the
     /// destination undefined. Use an intermediate transfer buffer there.
     uv_stage: Option<rdma_display_vkcore::HostBuffer>,
@@ -131,6 +132,7 @@ impl VideoTarget {
             dump_path: std::env::var("ARSA_DUMP_NV12").ok(),
             dumped: false,
             h264_dumped: false,
+            frame_seq: 0,
             uv_stage,
         })
     }
@@ -142,12 +144,18 @@ impl VideoTarget {
     /// Decode one packet and copy its NV12 planes into ordinary single-plane
     /// sample images.
     fn decode_frame(&mut self, core: &VkCore, coded: &[u8]) -> Result<()> {
+        let seq = self.frame_seq;
+        self.frame_seq = self.frame_seq.wrapping_add(1);
         if !self.h264_dumped {
             if let Ok(path) = std::env::var("ARSA_DUMP_H264") {
                 if let Ok(mut f) = std::fs::File::create(&path) {
                     let _ = f.write_all(coded);
                     self.h264_dumped = true;
-                    log::info!("[video] dumped first H.264 access unit to {path}");
+                    log::info!(
+                        "[video] h264-dump seq={seq} len={} hash={:016x} path={path}",
+                        coded.len(),
+                        fnv1a(coded)
+                    );
                 }
             }
         }
@@ -338,7 +346,7 @@ impl VideoTarget {
         self.layouts = [vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL; 2];
         if !self.dumped {
             if let Some(path) = self.dump_path.clone() {
-                self.dump_planes(core, &path, surface.image())?;
+                self.dump_planes(core, &path, surface.image(), seq)?;
                 self.dumped = true;
             }
         }
@@ -349,7 +357,7 @@ impl VideoTarget {
     /// queue. The Intel decode queue has no transfer capability, so the
     /// decoded surface itself cannot be read back there; these are exactly the
     /// images the NV12 fragment shader samples.
-    fn dump_planes(&mut self, core: &VkCore, path: &str, source: vk::Image) -> Result<()> {
+    fn dump_planes(&mut self, core: &VkCore, path: &str, source: vk::Image, seq: u64) -> Result<()> {
         let w = self.width as usize;
         let h = self.height as usize;
         let y = core.host_buffer((w * h) as u64)?;
@@ -528,13 +536,24 @@ impl VideoTarget {
         std::fs::write(format!("{path}.src_uv"), src_uv.as_slice())
             .with_context(|| format!("write {path}.src_uv"))?;
         log::info!(
-            "[video] dumped decoded planes: {path}.y ({} bytes), {path}.uv ({} bytes), {path}.src_uv ({} bytes)",
+            "[video] nv12-dump seq={seq} y_len={} y_hash={:016x} uv_len={} uv_hash={:016x} src_uv_hash={:016x} path={path}",
             y.as_slice().len(),
+            fnv1a(y.as_slice()),
             uv.as_slice().len(),
-            src_uv.as_slice().len()
+            fnv1a(uv.as_slice()),
+            fnv1a(src_uv.as_slice())
         );
         Ok(())
     }
+}
+
+fn fnv1a(data: &[u8]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 impl Drop for VideoTarget {
