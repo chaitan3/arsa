@@ -74,6 +74,8 @@ pub struct VideoContext {
     pub(crate) video_decode_queue_device: Option<ash::khr::video_decode_queue::Device>,
     pub(crate) video_encode_queue_device: Option<ash::khr::video_encode_queue::Device>,
     pub(crate) non_coherent_atom_size: u64,
+    /// Identity YCbCr conversion attached to multi-planar video image views.
+    ycbcr_conversion: vk::SamplerYcbcrConversion,
     support: VideoSupport,
 }
 
@@ -254,6 +256,7 @@ impl VideoContext {
             let device = instance
                 .create_device(choice.physical_device, &device_ci, None)
                 .context("vkCreateDevice with video extensions/queues")?;
+            let ycbcr_conversion = create_ycbcr_conversion(&device)?;
 
             let decode = match choice.decode_family {
                 Some(family) => Some(VideoQueue {
@@ -317,6 +320,7 @@ impl VideoContext {
                 video_decode_queue_device,
                 video_encode_queue_device,
                 non_coherent_atom_size,
+                ycbcr_conversion,
                 support,
             }))
         }
@@ -392,6 +396,7 @@ impl VideoContext {
                 None => None,
             };
 
+            let ycbcr_conversion = create_ycbcr_conversion(&core.device)?;
             let video_queue_instance =
                 ash::khr::video_queue::Instance::new(&core.entry, &core.instance);
             let video_queue_device =
@@ -444,6 +449,7 @@ impl VideoContext {
                 video_decode_queue_device,
                 video_encode_queue_device,
                 non_coherent_atom_size: properties.limits.non_coherent_atom_size.max(1),
+                ycbcr_conversion,
                 support,
             }))
         }
@@ -702,8 +708,13 @@ impl VideoContext {
                 self.device.destroy_image(image, None);
                 return Err(e.into());
             }
+            let ycbcr_info = vk::SamplerYcbcrConversionInfo {
+                conversion: self.ycbcr_conversion,
+                ..Default::default()
+            };
             let view = match self.device.create_image_view(
                 &vk::ImageViewCreateInfo {
+                    p_next: &ycbcr_info as *const _ as *const c_void,
                     image,
                     view_type: vk::ImageViewType::TYPE_2D,
                     format: vk::Format::G8_B8R8_2PLANE_420_UNORM,
@@ -863,6 +874,8 @@ impl Drop for VideoContext {
             if let Some(q) = self.encode {
                 self.device.destroy_command_pool(q.command_pool, None);
             }
+            self.device
+                .destroy_sampler_ycbcr_conversion(self.ycbcr_conversion, None);
             // A shared core owns the instance/device. Only a standalone
             // context may destroy them here.
             if self.owner.is_owned() {
@@ -870,6 +883,28 @@ impl Drop for VideoContext {
                 self.instance.destroy_instance(None);
             }
         }
+    }
+}
+
+fn create_ycbcr_conversion(device: &ash::Device) -> Result<vk::SamplerYcbcrConversion> {
+    unsafe {
+        Ok(device.create_sampler_ycbcr_conversion(
+            &vk::SamplerYcbcrConversionCreateInfo {
+                format: vk::Format::G8_B8R8_2PLANE_420_UNORM,
+                ycbcr_model: vk::SamplerYcbcrModelConversion::RGB_IDENTITY,
+                ycbcr_range: vk::SamplerYcbcrRange::ITU_NARROW,
+                components: vk::ComponentMapping {
+                    r: vk::ComponentSwizzle::IDENTITY,
+                    g: vk::ComponentSwizzle::IDENTITY,
+                    b: vk::ComponentSwizzle::IDENTITY,
+                    a: vk::ComponentSwizzle::IDENTITY,
+                },
+                x_chroma_offset: vk::ChromaLocation::COSITED_EVEN,
+                y_chroma_offset: vk::ChromaLocation::COSITED_EVEN,
+                ..Default::default()
+            },
+            None,
+        )?)
     }
 }
 

@@ -168,7 +168,12 @@ impl VkCore {
             );
 
             let feat11: &'static mut vk::PhysicalDeviceVulkan11Features =
-                Box::leak(Box::new(vk::PhysicalDeviceVulkan11Features::default()));
+                Box::leak(Box::new(vk::PhysicalDeviceVulkan11Features {
+                    // Multi-planar video image views with aspect COLOR require
+                    // an identity YCbCr conversion (Intel ANV enforces this).
+                    sampler_ycbcr_conversion: vk::TRUE,
+                    ..Default::default()
+                }));
             let feat12: &'static mut vk::PhysicalDeviceVulkan12Features =
                 Box::leak(Box::new(vk::PhysicalDeviceVulkan12Features {
                     storage_buffer8_bit_access: vk::TRUE,
@@ -430,7 +435,12 @@ impl VkCore {
             let av1_features: &'static mut video::PhysicalDeviceVideoEncodeAV1FeaturesKHR =
                 Box::leak(Box::new(video::PhysicalDeviceVideoEncodeAV1FeaturesKHR::default()));
             let feat11: &'static mut vk::PhysicalDeviceVulkan11Features =
-                Box::leak(Box::new(vk::PhysicalDeviceVulkan11Features::default()));
+                Box::leak(Box::new(vk::PhysicalDeviceVulkan11Features {
+                    // Multi-planar video image views with aspect COLOR require
+                    // an identity YCbCr conversion (Intel ANV enforces this).
+                    sampler_ycbcr_conversion: vk::TRUE,
+                    ..Default::default()
+                }));
             let feat12: &'static mut vk::PhysicalDeviceVulkan12Features =
                 Box::leak(Box::new(vk::PhysicalDeviceVulkan12Features {
                     storage_buffer8_bit_access: vk::TRUE,
@@ -666,7 +676,12 @@ impl VkCore {
 
             // ---- features PyroWave requires ----
             let feat11: &'static mut vk::PhysicalDeviceVulkan11Features =
-                Box::leak(Box::new(vk::PhysicalDeviceVulkan11Features::default()));
+                Box::leak(Box::new(vk::PhysicalDeviceVulkan11Features {
+                    // Multi-planar video image views with aspect COLOR require
+                    // an identity YCbCr conversion (Intel ANV enforces this).
+                    sampler_ycbcr_conversion: vk::TRUE,
+                    ..Default::default()
+                }));
             let feat12: &'static mut vk::PhysicalDeviceVulkan12Features =
                 Box::leak(Box::new(vk::PhysicalDeviceVulkan12Features {
                     storage_buffer8_bit_access: vk::TRUE,
@@ -911,7 +926,12 @@ impl VkCore {
             let av1_features: &'static mut video::PhysicalDeviceVideoEncodeAV1FeaturesKHR =
                 Box::leak(Box::new(video::PhysicalDeviceVideoEncodeAV1FeaturesKHR::default()));
             let feat11: &'static mut vk::PhysicalDeviceVulkan11Features =
-                Box::leak(Box::new(vk::PhysicalDeviceVulkan11Features::default()));
+                Box::leak(Box::new(vk::PhysicalDeviceVulkan11Features {
+                    // Multi-planar video image views with aspect COLOR require
+                    // an identity YCbCr conversion (Intel ANV enforces this).
+                    sampler_ycbcr_conversion: vk::TRUE,
+                    ..Default::default()
+                }));
             let feat12: &'static mut vk::PhysicalDeviceVulkan12Features =
                 Box::leak(Box::new(vk::PhysicalDeviceVulkan12Features {
                     storage_buffer8_bit_access: vk::TRUE,
