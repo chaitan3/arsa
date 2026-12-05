@@ -140,24 +140,30 @@ impl VideoTarget {
         ];
         let old = self.layouts;
         core.one_shot_result(|cb| unsafe {
-            let src_range = vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::PLANE_0 | vk::ImageAspectFlags::PLANE_1,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            };
-            let src = vk::ImageMemoryBarrier {
-                old_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                image: surface.image(),
-                subresource_range: src_range,
-                src_access_mask: vk::AccessFlags::SHADER_READ,
-                dst_access_mask: vk::AccessFlags::TRANSFER_READ,
-                ..Default::default()
-            };
+            // Multi-planar aspect masks must name one plane per barrier.
+            // NVIDIA tolerates both planes in one barrier; Intel ANV does not
+            // reliably transition the chroma plane, which leaves the copy
+            // reading an undefined/grey UV plane.
+            let src = [vk::ImageAspectFlags::PLANE_0, vk::ImageAspectFlags::PLANE_1]
+                .into_iter()
+                .map(|aspect| vk::ImageMemoryBarrier {
+                    old_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                    dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                    image: surface.image(),
+                    subresource_range: vk::ImageSubresourceRange {
+                        aspect_mask: aspect,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    src_access_mask: vk::AccessFlags::SHADER_READ,
+                    dst_access_mask: vk::AccessFlags::TRANSFER_READ,
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>();
             let dst_bars: Vec<vk::ImageMemoryBarrier> = dst
                 .iter()
                 .map(|&(image, _, _, _, _)| vk::ImageMemoryBarrier {
@@ -171,8 +177,8 @@ impl VideoTarget {
                     ..Default::default()
                 })
                 .collect();
-            let mut bars = Vec::with_capacity(3);
-            bars.push(src);
+            let mut bars = Vec::with_capacity(4);
+            bars.extend(src);
             bars.extend(dst_bars);
             core.device.cmd_pipeline_barrier(
                 cb,
