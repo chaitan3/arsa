@@ -2105,7 +2105,15 @@ fn run_capture(
             let lease = native_lease.as_ref().unwrap();
             if let Some((seq, packet)) = lease.wait_video(native_last_seq, std::time::Duration::from_millis(20)) {
                 native_last_seq = seq;
-                let data = &packet.data;
+                // Send the parameter sets with every IDR. The native client
+                // decoder uses local session parameters, but Intel ANV also
+                // needs the in-band SPS/PPS present in the access unit.
+                let data = {
+                    let mut d = Vec::with_capacity(packet.parameter_sets.len() + packet.data.len());
+                    d.extend_from_slice(&packet.parameter_sets);
+                    d.extend_from_slice(&packet.data);
+                    d
+                };
                 let t = rdma_display_proto::unix_now_us();
                 if let Err(e) = link.send_frame_checked(
                     |_slot, mem| {
@@ -2113,7 +2121,7 @@ fn run_capture(
                             anyhow::bail!("encoded video requires host staging")
                         };
                         ensure!(data.len() <= dst.len(), "video packet exceeds slot");
-                        dst[..data.len()].copy_from_slice(data);
+                        dst[..data.len()].copy_from_slice(&data);
                         Ok(rdma_display_rdma::FrameFill::host(
                             true,
                             data.len(),
