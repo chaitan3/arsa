@@ -78,7 +78,7 @@ impl Mailbox {
         dropped
     }
 
-    fn take_wait(&self, timeout: Duration) -> Option<AudioPacket> {
+    pub fn take_wait(&self, timeout: Duration) -> Option<AudioPacket> {
         let (lock, cv) = &*self.inner;
         let mut g = lock.lock().unwrap();
         let deadline = std::time::Instant::now() + timeout;

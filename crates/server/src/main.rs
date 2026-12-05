@@ -957,6 +957,7 @@ fn run_capture(
         let web_listen = web_listen.to_string();
         let web_active_for_web = web_active.clone();
         let native_active_for_web = session_active.clone();
+        let web_audio_device = audio_device.map(str::to_string);
         std::thread::spawn(move || {
             if let Err(e) = web::run_web(
                 &source_name,
@@ -967,6 +968,8 @@ fn run_capture(
                 capture_sync,
                 web_active_for_web,
                 native_active_for_web,
+                audio,
+                web_audio_device,
             ) {
                 log::error!("[web] pipeline failed: {e:#}");
             }

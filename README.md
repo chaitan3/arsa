@@ -146,8 +146,8 @@ http://SERVER:4792/
 ```
 
 It serves an H.264 all-intra stream over WebSocket to a WebCodecs/Canvas client.
-This phase has no audio, input forwarding, authentication, or lossless/PyroWave
-support. It is intended for local/LAN testing. A running browser or native
+This phase has browser input forwarding and optional PCM audio, but no
+authentication or lossless/PyroWave support. It is intended for local/LAN testing. A running browser or native
 session excludes the other display consumer; frames use a latest-wins mailbox
 so a slow browser cannot build a queue. WebTransport is deferred because it
 requires TLS even when application-level authentication is disabled.

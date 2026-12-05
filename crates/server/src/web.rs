@@ -12,6 +12,7 @@ use rdma_display_capture::{
     CaptureEvent, CaptureSource, CaptureSync, InputSink, QemuDbusInput, ScreenSize, UinputSink,
 };
 use rdma_display_codec::Codec;
+use rdma_display_audio::capture::AudioCapture;
 use rdma_display_proto::InputEvent;
 
 use crate::{build_source, gpu, FrameCodec};
@@ -64,6 +65,8 @@ pub fn run_web(
     capture_sync: CaptureSync,
     web_active: Arc<AtomicBool>,
     native_active: Arc<AtomicBool>,
+    audio: bool,
+    audio_device: Option<String>,
 ) -> Result<()> {
     let gpu = Arc::new(gpu::Gpu::new().context("web: shared Vulkan GPU")?);
     let staging: gpu::SharedStaging = Arc::new(std::sync::Mutex::new(None));
@@ -82,6 +85,15 @@ pub fn run_web(
         screen.clone(),
         rdma_display_proto::gamepad::RumbleHub::new(),
     )?;
+    let audio_capture: Option<AudioCapture> = if audio {
+        match crate::start_audio(true, audio_device.as_deref()) {
+            Some(a) => Some(a),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let audio_mailbox = audio_capture.as_ref().map(|a| a.mailbox.clone());
     let mut fc = FrameCodec::new();
     let mailbox = Mailbox::new();
     let mut server = None;
@@ -126,6 +138,7 @@ pub fn run_web(
                     web_active.clone(),
                     native_active.clone(),
                     input_tx.clone(),
+                    audio_mailbox.clone(),
                 )?);
             }
             geom = Some(key);
@@ -175,6 +188,7 @@ fn spawn_server(
     web_active: Arc<AtomicBool>,
     native_active: Arc<AtomicBool>,
     input_tx: mpsc::Sender<InputEvent>,
+    audio: Option<rdma_display_audio::capture::Mailbox>,
 ) -> Result<std::thread::JoinHandle<()>> {
     let listener = TcpListener::bind(&listen).with_context(|| format!("bind web {listen}"))?;
     log::info!("[web] HTTP/WebSocket listening on {listen}");
@@ -188,6 +202,7 @@ fn spawn_server(
                 &web_active,
                 &native_active,
                 &input_tx,
+                audio.as_ref(),
             ) {
                 log::debug!("[web] connection ended: {e:#}");
             }
@@ -202,6 +217,7 @@ fn handle_http(
     web_active: &AtomicBool,
     native_active: &AtomicBool,
     input_tx: &mpsc::Sender<InputEvent>,
+    audio: Option<&rdma_display_audio::capture::Mailbox>,
 ) -> Result<()> {
     let mut buf = Vec::with_capacity(8192);
     let mut chunk = [0u8; 2048];
@@ -260,13 +276,21 @@ fn handle_http(
         "width": config.width,
         "height": config.height,
         "description": base64(&config.description),
+        "audio": if audio.is_some() { serde_json::json!({"rate": rdma_display_audio::wire::RATE, "channels": rdma_display_audio::wire::CHANNELS}) } else { serde_json::Value::Null },
     }).to_string().as_bytes())?;
     loop {
-        if let Some(packet) = mailbox.take(Duration::from_millis(500)) {
+        if let Some(pkt) = audio.and_then(|a| a.take_wait(Duration::from_millis(5))) {
+            let mut frame = Vec::with_capacity(1 + pkt.data.len());
+            frame.push(1);
+            frame.extend_from_slice(&pkt.data);
+            if send_ws(stream, 2, &frame).is_err() { return Ok(()); }
+        }
+        if let Some(packet) = mailbox.take(Duration::from_millis(5)) {
             let avcc = annexb_to_avcc(&packet);
-            if send_ws(stream, 2, &avcc).is_err() {
-                return Ok(());
-            }
+            let mut frame = Vec::with_capacity(1 + avcc.len());
+            frame.push(0);
+            frame.extend_from_slice(&avcc);
+            if send_ws(stream, 2, &frame).is_err() { return Ok(()); }
         }
     }
 }
@@ -484,11 +508,11 @@ const INDEX_HTML: &str = r#"<!doctype html><html><head><meta charset="utf-8"><ti
 <script>
 const c=document.getElementById('c'),x=c.getContext('2d'),s=document.getElementById('s');
 const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
-ws.binaryType='arraybuffer';let dec=null,ts=0,cfg=null;
+ws.binaryType='arraybuffer';let dec=null,ts=0,cfg=null,ac=null,audioAt=0;
 const b64=v=>Uint8Array.from(atob(v),b=>b.charCodeAt(0));
 const send=o=>{if(ws.readyState===1)ws.send(JSON.stringify(o))};
 const abs=e=>{if(!cfg)return;const r=c.getBoundingClientRect();const sc=Math.min(r.width/cfg.width,r.height/cfg.height);const ox=(r.width-cfg.width*sc)/2,oy=(r.height-cfg.height*sc)/2;const px=(e.clientX-r.left-ox)/sc,py=(e.clientY-r.top-oy)/sc;send({t:'abs',x:Math.max(0,Math.min(cfg.width-1,Math.round(px))),y:Math.max(0,Math.min(cfg.height-1,Math.round(py)))})};
-c.addEventListener('click',()=>{c.focus();c.requestPointerLock?.()});
+c.addEventListener('click',()=>{c.focus();c.requestPointerLock?.();ac?.resume()});
 c.addEventListener('pointermove',e=>{if(document.pointerLockElement===c)send({t:'rel',dx:e.movementX,dy:e.movementY});else abs(e)});
 c.addEventListener('pointerdown',e=>{e.preventDefault();send({t:'btn',button:e.button,down:true})});
 c.addEventListener('pointerup',e=>{e.preventDefault();send({t:'btn',button:e.button,down:false})});
@@ -503,8 +527,11 @@ ws.onmessage=async e=>{
   try{dec=new VideoDecoder({output:f=>{if(c.width!==f.displayWidth){c.width=f.displayWidth;c.height=f.displayHeight}x.drawImage(f,0,0);f.close();s.textContent='arsa web '+cfg.width+'x'+cfg.height},error:err=>{s.textContent='decoder: '+err}});
    dec.configure({codec:cfg.codec,description:b64(cfg.description),codedWidth:cfg.width,codedHeight:cfg.height,optimizeForLatency:true,hardwareAcceleration:'prefer-hardware'});s.textContent='connected '+cfg.codec;
   }catch(err){s.textContent='WebCodecs: '+err}
+  if(cfg.audio&&!ac){try{ac=new AudioContext({sampleRate:cfg.audio.rate})}catch(err){s.textContent='audio: '+err}}
  }else{
-  if(!dec)return;const data=new Uint8Array(e.data);dec.decode(new EncodedVideoChunk({type:'key',timestamp:++ts,data}));
+  const all=new Uint8Array(e.data);if(!all.length)return;const kind=all[0],data=all.subarray(1);
+  if(kind===0){if(!dec)return;dec.decode(new EncodedVideoChunk({type:'key',timestamp:++ts,data}))}
+  else if(kind===1&&ac){try{const f=new Float32Array(data.buffer,data.byteOffset,data.byteLength>>2);const frames=f.length>>1;const b=ac.createBuffer(2,frames,ac.sampleRate);const l=b.getChannelData(0),r=b.getChannelData(1);for(let i=0;i<frames;i++){l[i]=f[i*2];r[i]=f[i*2+1]}const src=ac.createBufferSource();src.buffer=b;src.connect(ac.destination);if(audioAt<ac.currentTime)audioAt=ac.currentTime+0.005;src.start(audioAt);audioAt+=frames/ac.sampleRate}catch(err){s.textContent='audio: '+err}}
  }
 };
 ws.onclose=()=>s.textContent='disconnected';
@@ -569,7 +596,7 @@ mod tests {
         let (input_tx, _input_rx) = mpsc::channel();
         let h = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let _ = handle_http(&mut s, &config, &mailbox_for_server, &web_active, &native_active, &input_tx);
+            let _ = handle_http(&mut s, &config, &mailbox_for_server, &web_active, &native_active, &input_tx, None);
         });
         let mut c = TcpStream::connect(addr).unwrap();
         c.write_all(b"GET /ws HTTP/1.1\r\nHost: x\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").unwrap();
@@ -588,7 +615,8 @@ mod tests {
         assert!(String::from_utf8_lossy(&cfg).contains("\"width\":320"));
         mailbox.put(header.to_vec());
         let frame = read_frame(&mut c);
-        assert_eq!(frame[..4], [0, 0, 0, 5]);
+        assert_eq!(frame[0], 0);
+        assert_eq!(frame[1..5], [0, 0, 0, 5]);
         drop(c);
         mailbox.put(header.to_vec());
         h.join().unwrap();
