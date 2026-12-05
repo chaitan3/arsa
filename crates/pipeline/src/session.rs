@@ -59,8 +59,8 @@ impl VideoSession {
             if self.stop.stopped() {
                 return Ok(None);
             }
-            let d = match self.rx.recv_timeout(Duration::from_millis(20)) {
-                Ok(CaptureEvent::Scanout(d, _)) => d,
+            let (d, t0_unix_us) = match self.rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(CaptureEvent::Scanout(d, t0)) => (d, t0),
                 Ok(CaptureEvent::Disabled) => continue,
                 Ok(_) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
@@ -92,7 +92,11 @@ impl VideoSession {
                 data: self.out[..n].to_vec(),
                 parameter_sets: self.fc.video_parameter_sets().unwrap_or_default(),
                 keyframe: true,
-                timestamp_us: rdma_display_proto::unix_now_us(),
+                timestamp_us: if t0_unix_us == 0 {
+                    rdma_display_proto::unix_now_us()
+                } else {
+                    t0_unix_us
+                },
                 width: f.width,
                 height: f.height,
             }));

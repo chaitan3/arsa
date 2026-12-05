@@ -277,8 +277,9 @@ fn send_video(
     packet: &rdma_display_pipeline::EncodedVideo,
 ) -> std::io::Result<()> {
     let avcc = annexb_to_avcc(&packet.data);
-    let mut frame = Vec::with_capacity(1 + avcc.len());
+    let mut frame = Vec::with_capacity(9 + avcc.len());
     frame.push(0);
+    frame.extend_from_slice(&packet.timestamp_us.to_le_bytes());
     frame.extend_from_slice(&avcc);
     send_ws(stream, 2, &frame)
 }
@@ -737,7 +738,7 @@ const INDEX_HTML: &str = r#"<!doctype html><html><head><meta charset="utf-8"><ti
 <script>
 const c=document.getElementById('c'),x=c.getContext('2d'),s=document.getElementById('s');
 const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
-ws.binaryType='arraybuffer';let dec=null,ts=0,cfg=null,ac=null,audioAt=0;
+ws.binaryType='arraybuffer';let dec=null,ts=0,cfg=null,audioCtx=null,audio=null;
 const b64=v=>Uint8Array.from(atob(v),b=>b.charCodeAt(0));
 const send=o=>{if(ws.readyState===1)ws.send(JSON.stringify(o))};
 const keysDown=new Set();
@@ -753,7 +754,7 @@ const keyCode=e=>e.code||(e.key&&e.key.length===1?'Key'+e.key.toUpperCase():e.ke
 const releaseKeys=()=>{for(const code of keysDown)send({t:'key',code,down:false});keysDown.clear();releaseGamepads()};
 const abs=e=>{if(!cfg)return;const r=c.getBoundingClientRect();const sc=Math.min(r.width/cfg.width,r.height/cfg.height);const ox=(r.width-cfg.width*sc)/2,oy=(r.height-cfg.height*sc)/2;const px=(e.clientX-r.left-ox)/sc,py=(e.clientY-r.top-oy)/sc;send({t:'abs',x:Math.max(0,Math.min(cfg.width-1,Math.round(px))),y:Math.max(0,Math.min(cfg.height-1,Math.round(py)))})};
 const lockKeyboard=async()=>{try{await navigator.keyboard?.lock()}catch(_){}};
-c.addEventListener('click',()=>{c.focus();c.requestPointerLock?.();lockKeyboard();ac?.resume()});
+c.addEventListener('click',()=>{c.focus();c.requestPointerLock?.();lockKeyboard();audioCtx?.resume()});
 c.addEventListener('pointermove',e=>{if(document.pointerLockElement===c)send({t:'rel',dx:e.movementX,dy:e.movementY});else abs(e)});
 c.addEventListener('pointerdown',e=>{e.preventDefault();send({t:'btn',button:e.button,down:true})});
 c.addEventListener('pointerup',e=>{e.preventDefault();send({t:'btn',button:e.button,down:false})});
@@ -765,6 +766,45 @@ window.addEventListener('blur',releaseKeys);
 window.addEventListener('pagehide',releaseKeys);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)releaseKeys()});
 document.addEventListener('pointerlockchange',()=>{if(!document.pointerLockElement)releaseKeys()});
+function startAudio(rate){
+ try{
+  audioCtx=new AudioContext({sampleRate:rate});
+  audio={rate,next:0,target:0.020,lo:Infinity,hi:-Infinity,n:0,sources:new Set()};
+ }catch(err){s.textContent='audio: '+err}
+}
+function resetAudio(){
+ if(!audio)return;
+ for(const src of audio.sources){try{src.stop()}catch(_){}}
+ audio.sources.clear(); audio.next=0;
+}
+function playAudio(data,stamp){
+ if(!audioCtx||!audio)return;
+ if(audioCtx.state==='suspended')audioCtx.resume();
+ const a=(data.byteOffset&3)===0?data:data.slice();
+ const f=new Float32Array(a.buffer,a.byteOffset,a.byteLength>>2);
+ const frames=f.length>>1; if(!frames)return;
+ const transit=Date.now()*1000-stamp;
+ if(audio.n===0){audio.lo=transit;audio.hi=transit}
+ audio.lo=Math.min(audio.lo,transit); audio.hi=Math.max(audio.hi,transit); audio.n++;
+ if(audio.n>=512){
+  const p2p_ms=(audio.hi-audio.lo)/1000;
+  audio.target=Math.max(0.010,Math.min(0.050,(p2p_ms+5)/1000));
+  audio.lo=Infinity; audio.hi=-Infinity; audio.n=0;
+ }
+ const now=audioCtx.currentTime;
+ if(audio.next===0||audio.next<now+0.003||audio.next>now+0.250){
+  if(audio.next>now+0.250)resetAudio();
+  audio.next=now+audio.target;
+ }
+ const b=audioCtx.createBuffer(2,frames,audio.rate);
+ const l=b.getChannelData(0),r=b.getChannelData(1);
+ for(let i=0;i<frames;i++){l[i]=f[i*2];r[i]=f[i*2+1]}
+ const src=audioCtx.createBufferSource();
+ src.buffer=b; src.connect(audioCtx.destination);
+ src.onended=()=>audio.sources.delete(src);
+ src.start(audio.next); audio.sources.add(src);
+ audio.next+=frames/audio.rate;
+}
 const GP_BTN={0:0x130,1:0x131,2:0x134,3:0x133,4:0x136,5:0x137,6:0x138,7:0x139,8:0x13a,9:0x13b,10:0x13d,11:0x13e,12:0x220,13:0x221,14:0x222,15:0x223,16:0x13c};
 const GP_AXIS={0:0x00,1:0x01,2:0x03,3:0x04};
 const gpPrev=new Map();
@@ -814,14 +854,17 @@ ws.onmessage=async e=>{
   try{try{dec?.close()}catch(_){}dec=new VideoDecoder({output:f=>{if(c.width!==f.displayWidth){c.width=f.displayWidth;c.height=f.displayHeight}x.drawImage(f,0,0);f.close();s.textContent='arsa web '+cfg.width+'x'+cfg.height},error:err=>{s.textContent='decoder: '+err}});
    dec.configure({codec:cfg.codec,description:b64(cfg.description),codedWidth:cfg.width,codedHeight:cfg.height,optimizeForLatency:true,hardwareAcceleration:'prefer-hardware'});s.textContent='connected '+cfg.codec;
   }catch(err){s.textContent='WebCodecs: '+err}
-  if(cfg.audio&&!ac){try{ac=new AudioContext({sampleRate:cfg.audio.rate})}catch(err){s.textContent='audio: '+err}}
+  if(cfg.audio&&!audioCtx){startAudio(cfg.audio.rate)}
  }else{
-  const all=new Uint8Array(e.data);if(!all.length)return;const kind=all[0],data=all.subarray(1);
+  const all=new Uint8Array(e.data);if(all.length<9)return;
+  const kind=all[0];
+  const stamp=Number(new DataView(all.buffer,all.byteOffset+1,8).getBigUint64(0,true));
+  const data=all.subarray(9);
   if(kind===0){if(!dec)return;dec.decode(new EncodedVideoChunk({type:'key',timestamp:++ts,data}))}
-  else if(kind===1&&ac){try{const a=(data.byteOffset&3)===0?data:data.slice();const f=new Float32Array(a.buffer,a.byteOffset,a.byteLength>>2);const frames=f.length>>1;const b=ac.createBuffer(2,frames,ac.sampleRate);const l=b.getChannelData(0),r=b.getChannelData(1);for(let i=0;i<frames;i++){l[i]=f[i*2];r[i]=f[i*2+1]}const src=ac.createBufferSource();src.buffer=b;src.connect(ac.destination);if(audioAt<ac.currentTime)audioAt=ac.currentTime+0.005;src.start(audioAt);audioAt+=frames/ac.sampleRate}catch(err){s.textContent='audio: '+err}}
+  else if(kind===1){try{playAudio(data,stamp)}catch(err){s.textContent='audio: '+err}}
  }
 };
-ws.onclose=()=>{clearInterval(gpTimer);releaseKeys();s.textContent='disconnected'};
+ws.onclose=()=>{clearInterval(gpTimer);releaseKeys();resetAudio();try{audioCtx?.close()}catch(_){}s.textContent='disconnected'};
 </script></body></html>"#;
 
 #[cfg(test)]
