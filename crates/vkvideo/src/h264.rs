@@ -11,7 +11,7 @@ use crate::device::{align_up, Buffer, ImageResource, VideoContext, VideoQueue};
 use rdma_display_vkcore::VkCore;
 use crate::frame::EncodedFrame;
 use crate::surface::PlaneViews;
-use crate::nal::{nal_units, vcl_slice_offsets};
+use crate::nal::nal_units;
 use crate::nv12::Nv12Frame;
 use crate::surface::DecodedSurface;
 use crate::video::{
@@ -281,6 +281,11 @@ impl H264Params {
         let sps_id = br.ue()?;
         let cabac = br.bit()?;
         let bottom = br.bit()?;
+        let slice_groups = br.ue()?;
+        ensure!(
+            slice_groups == 0,
+            "PPS slice groups are not supported (num_slice_groups_minus1={slice_groups})"
+        );
         let ref_l0 = br.ue()?.saturating_sub(1);
         let ref_l1 = br.ue()?.saturating_sub(1);
         let weighted_pred = br.bit()?;
@@ -291,7 +296,17 @@ impl H264Params {
         let deblock = br.bit()?;
         let constrained = br.bit()?;
         let redundant = br.bit()?;
-        ensure!(br.bit()? == 0, "PPS 8x8 scaling lists are not supported");
+        let mut transform_8x8 = 0;
+        let mut second_chroma_qp = 0;
+        if br.more_rbsp_data() {
+            transform_8x8 = br.bit()?;
+            let scaling_present = br.bit()?;
+            ensure!(
+                scaling_present == 0,
+                "PPS 8x8 scaling lists are not supported"
+            );
+            second_chroma_qp = br.se()?;
+        }
         self.pps.seq_parameter_set_id = sps_id as u8;
         self.pps.pic_parameter_set_id = pps_id as u8;
         self.pps.num_ref_idx_l0_default_active_minus1 = ref_l0 as u8;
@@ -299,10 +314,14 @@ impl H264Params {
         self.pps.pic_init_qp_minus26 = qp as i8;
         self.pps.pic_init_qs_minus26 = qs as i8;
         self.pps.chroma_qp_index_offset = chroma_qp as i8;
+        self.pps.second_chroma_qp_index_offset = second_chroma_qp as i8;
         self.pps.flags.set_entropy_coding_mode_flag(cabac);
         self.pps.flags.set_bottom_field_pic_order_in_frame_present_flag(bottom);
         self.pps.flags.set_weighted_pred_flag(weighted_pred);
-        self.pps.flags.set_deblocking_filter_control_present_flag(deblock);
+        self.pps.flags.set_transform_8x8_mode_flag(transform_8x8);
+        self.pps
+            .flags
+            .set_deblocking_filter_control_present_flag(deblock);
         self.pps.flags.set_constrained_intra_pred_flag(constrained);
         self.pps.flags.set_redundant_pic_cnt_present_flag(redundant);
         self.pps.weighted_bipred_idc = match weighted_bipred {
@@ -317,6 +336,18 @@ impl H264Params {
 struct BitReader<'a> { data: &'a [u8], bit: usize }
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8]) -> Self { Self { data, bit: 0 } }
+    /// True while at least one RBSP bit remains before the trailing
+    /// `rbsp_stop_one_bit` and its byte-alignment zeros.
+    fn more_rbsp_data(&self) -> bool {
+        for i in (0..self.data.len()).rev() {
+            let byte = self.data[i];
+            if byte != 0 {
+                let last_one = i * 8 + byte.leading_zeros() as usize;
+                return self.bit < last_one;
+            }
+        }
+        false
+    }
     fn bit(&mut self) -> Result<u32> {
         ensure!(self.bit < self.data.len() * 8, "truncated PPS");
         let v = (self.data[self.bit / 8] >> (7 - (self.bit % 8))) & 1;
@@ -930,6 +961,36 @@ impl H264Encoder {
     }
 }
 
+/// Build the decoder's Annex-B bitstream from the VCL NAL units of `packet`.
+///
+/// Only slice NAL units are copied, each with a three-byte start code.
+/// SPS/PPS travel through the video session parameters. Intel ANV assumes the
+/// start code at every `pSliceOffsets` entry is three bytes long; a four-byte
+/// prefix (or parameter sets ahead of the slice) makes it parse the slice
+/// header at the wrong byte and produce a corrupt picture.
+fn vcl_bitstream(packet: &[u8]) -> Result<(Vec<u8>, Vec<u32>)> {
+    let units = nal_units(packet);
+    ensure!(
+        units.iter().any(|u| u.is_idr(packet)),
+        "decoder expects an all-intra IDR packet"
+    );
+
+    let mut bitstream = Vec::with_capacity(packet.len());
+    let mut slice_offsets = Vec::new();
+    for unit in &units {
+        if !unit.is_vcl(packet) {
+            continue;
+        }
+        let offset = u32::try_from(bitstream.len())
+            .map_err(|_| anyhow::anyhow!("H.264 slice offset does not fit in u32"))?;
+        slice_offsets.push(offset);
+        bitstream.extend_from_slice(&[0, 0, 1]);
+        bitstream.extend_from_slice(&packet[unit.header..unit.end]);
+    }
+    ensure!(!slice_offsets.is_empty(), "no H.264 VCL slice NAL unit found");
+    Ok((bitstream, slice_offsets))
+}
+
 /// Hardware H.264 all-intra decoder.
 pub struct H264Decoder {
     config: H264Config,
@@ -1007,7 +1068,7 @@ impl H264Decoder {
             queue.family,
             extent,
             2,
-            0,
+            1,
             &caps.std_header_version,
             std::ptr::null(),
         )?;
@@ -1075,32 +1136,22 @@ impl H264Decoder {
             );
         }
         ensure!(!packet.is_empty(), "empty H.264 packet");
+        let (bitstream, slice_offsets) = vcl_bitstream(packet)?;
         ensure!(
-            packet.len() as u64 <= self.src.size,
+            bitstream.len() as u64 <= self.src.size,
             "H.264 packet {} bytes exceeds decoder input buffer {}",
-            packet.len(),
+            bitstream.len(),
             self.src.size
         );
-        let src_range = align_up(packet.len() as u64, self.min_size_align);
+        let src_range = align_up(bitstream.len() as u64, self.min_size_align);
         ensure!(
             src_range <= self.src.size,
             "aligned H.264 packet range {src_range} exceeds decoder input buffer {}",
             self.src.size
         );
-        let slice_offsets = vcl_slice_offsets(packet)?;
-        ensure!(
-            slice_offsets.len() <= u32::MAX as usize,
-            "too many H.264 slices"
-        );
-
-        let units = nal_units(packet);
-        ensure!(
-            units.iter().any(|u| u.is_idr(packet)),
-            "decoder expects an all-intra IDR packet"
-        );
 
         self.src.as_mut_slice().fill(0);
-        self.src.write(packet)?;
+        self.src.write(&bitstream)?;
 
         if let Some(pps) = nal_units(packet)
             .into_iter()
@@ -1514,5 +1565,46 @@ mod tests {
         // offset, size, status, with no padding in the C layout.
         assert_eq!(std::mem::size_of::<EncodeResult>(), 12);
         assert_eq!(std::mem::align_of::<EncodeResult>(), 4);
+    }
+
+    #[test]
+    fn parses_stream_pps_without_slice_group_shift() {
+        // NVIDIA encoder PPS from arsa-stream.h264: cabac, no slice groups,
+        // one default ref per list, no weighted prediction, all QP offsets 0,
+        // deblocking control present.
+        let nal = [0x68, 0xee, 0x3c, 0x80];
+        let mut p = H264Params::new(1920, 1080, 60).unwrap();
+        p.apply_pps(&nal).unwrap();
+        assert_eq!(p.pps.pic_init_qp_minus26, 0);
+        assert_eq!(p.pps.pic_init_qs_minus26, 0);
+        assert_eq!(p.pps.chroma_qp_index_offset, 0);
+        assert_eq!(p.pps.second_chroma_qp_index_offset, 0);
+        assert_eq!(p.pps.flags.entropy_coding_mode_flag(), 1);
+        assert_eq!(
+            p.pps.flags.bottom_field_pic_order_in_frame_present_flag(),
+            0
+        );
+        assert_eq!(p.pps.flags.weighted_pred_flag(), 0);
+        assert_eq!(p.pps.flags.deblocking_filter_control_present_flag(), 1);
+        assert_eq!(p.pps.flags.constrained_intra_pred_flag(), 0);
+        assert_eq!(p.pps.flags.redundant_pic_cnt_present_flag(), 0);
+        assert_eq!(p.pps.flags.transform_8x8_mode_flag(), 0);
+    }
+
+    #[test]
+    fn vcl_bitstream_strips_parameter_sets_and_uses_three_byte_start_codes() {
+        let packet = [
+            0, 0, 0, 1, 0x67, 0xAA, // SPS
+            0, 0, 0, 1, 0x68, 0xBB, // PPS
+            0, 0, 0, 1, 0x65, 0xCC, 0xDD, // IDR
+        ];
+        let (bitstream, offsets) = vcl_bitstream(&packet).unwrap();
+        assert_eq!(bitstream, vec![0, 0, 1, 0x65, 0xCC, 0xDD]);
+        assert_eq!(offsets, vec![0]);
+
+        let two_slices = [0, 0, 1, 0x65, 0x11, 0, 0, 1, 0x65, 0x22];
+        let (bitstream, offsets) = vcl_bitstream(&two_slices).unwrap();
+        assert_eq!(bitstream, two_slices);
+        assert_eq!(offsets, vec![0, 5]);
     }
 }
