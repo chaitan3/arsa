@@ -99,7 +99,7 @@ fn handle_http(stream: &mut TcpStream, backend: &Arc<MediaBackend>) -> Result<()
         let body = INDEX_HTML.as_bytes();
         write!(
             stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         )?;
         stream.write_all(body)?;
@@ -152,6 +152,11 @@ fn handle_http(stream: &mut TcpStream, backend: &Arc<MediaBackend>) -> Result<()
     // Detect a closed tab even when the display is static and no video or
     // audio frame needs to be written. The read side sees the WebSocket close
     // frame / TCP FIN; the writer loop polls this flag.
+    // The HTTP request phase used a read timeout so a silent client could not
+    // stall the listener. The WebSocket read thread must block normally until
+    // the browser sends input or closes the socket; keeping the 10 s timeout
+    // here made an idle but healthy tab look disconnected every 10 seconds.
+    stream.set_read_timeout(None)?;
     let closed = Arc::new(AtomicBool::new(false));
     if let Ok(mut reader) = stream.try_clone() {
         let input = lease.input_sender();
@@ -287,7 +292,7 @@ fn read_client_frames(
             match parse_input_json(&p) {
                 Ok(Some(ev)) => state.apply(ev),
                 Ok(None) => {}
-                Err(_) => return,
+                Err(e) => log::debug!("[web] ignoring malformed input message: {e:#}"),
             }
         }
     }
@@ -346,14 +351,16 @@ fn parse_input_json(data: &[u8]) -> Result<Option<InputEvent>> {
     let t = v.get("t").and_then(|v| v.as_str()).unwrap_or("");
     let ev = match t {
         "key" => {
-            let code = v
-                .get("code")
-                .and_then(|v| v.as_str())
-                .and_then(js_key_to_linux);
+            let raw_code = v.get("code").and_then(|v| v.as_str()).unwrap_or("");
             let down = v.get("down").and_then(|v| v.as_bool()).unwrap_or(false);
+            log::debug!("[web] key {raw_code:?} down={down}");
+            let code = js_key_to_linux(raw_code);
             match code {
                 Some(c) => InputEvent::Key { code: c, down },
-                None => return Ok(None),
+                None => {
+                    log::debug!("[web] no keymap for {raw_code:?}");
+                    return Ok(None);
+                }
             }
         }
         "btn" => InputEvent::Btn {
@@ -404,6 +411,7 @@ fn js_key_to_linux(code: &str) -> Option<u32> {
         "BracketRight" => 27,
         "Enter" => 28,
         "ControlLeft" => 29,
+        "ControlRight" => 97,
         "KeyA" => 30,
         "KeyS" => 31,
         "KeyD" => 32,
@@ -431,6 +439,7 @@ fn js_key_to_linux(code: &str) -> Option<u32> {
         "ShiftRight" => 54,
         "NumpadMultiply" => 55,
         "AltLeft" => 56,
+        "AltRight" => 100,
         "Space" => 57,
         "CapsLock" => 58,
         "F1" => 59,
@@ -628,18 +637,26 @@ ws.binaryType='arraybuffer';let dec=null,ts=0,cfg=null,ac=null,audioAt=0;
 const b64=v=>Uint8Array.from(atob(v),b=>b.charCodeAt(0));
 const send=o=>{if(ws.readyState===1)ws.send(JSON.stringify(o))};
 const keysDown=new Set();
-const key=(code,down)=>{if(down)keysDown.add(code);else keysDown.delete(code);send({t:'key',code,down})};
+const key=(code,down,e)=>{
+ if(e){
+  if(!e.shiftKey){send({t:'key',code:'ShiftLeft',down:false});send({t:'key',code:'ShiftRight',down:false})}
+  if(!e.ctrlKey){send({t:'key',code:'ControlLeft',down:false});send({t:'key',code:'ControlRight',down:false})}
+  if(!e.altKey){send({t:'key',code:'AltLeft',down:false});send({t:'key',code:'AltRight',down:false})}
+  if(!e.metaKey){send({t:'key',code:'MetaLeft',down:false});send({t:'key',code:'MetaRight',down:false})}
+ }
+ if(down)keysDown.add(code);else keysDown.delete(code);send({t:'key',code,down})};
 const keyCode=e=>e.code||(e.key&&e.key.length===1?'Key'+e.key.toUpperCase():e.key);
 const releaseKeys=()=>{for(const code of keysDown)send({t:'key',code,down:false});keysDown.clear()};
 const abs=e=>{if(!cfg)return;const r=c.getBoundingClientRect();const sc=Math.min(r.width/cfg.width,r.height/cfg.height);const ox=(r.width-cfg.width*sc)/2,oy=(r.height-cfg.height*sc)/2;const px=(e.clientX-r.left-ox)/sc,py=(e.clientY-r.top-oy)/sc;send({t:'abs',x:Math.max(0,Math.min(cfg.width-1,Math.round(px))),y:Math.max(0,Math.min(cfg.height-1,Math.round(py)))})};
-c.addEventListener('click',()=>{c.focus();c.requestPointerLock?.();ac?.resume()});
+const lockKeyboard=async()=>{try{await navigator.keyboard?.lock()}catch(_){}};
+c.addEventListener('click',()=>{c.focus();c.requestPointerLock?.();lockKeyboard();ac?.resume()});
 c.addEventListener('pointermove',e=>{if(document.pointerLockElement===c)send({t:'rel',dx:e.movementX,dy:e.movementY});else abs(e)});
 c.addEventListener('pointerdown',e=>{e.preventDefault();send({t:'btn',button:e.button,down:true})});
 c.addEventListener('pointerup',e=>{e.preventDefault();send({t:'btn',button:e.button,down:false})});
 c.addEventListener('contextmenu',e=>e.preventDefault());
 c.addEventListener('wheel',e=>{e.preventDefault();const b=e.deltaY<0?3:4;send({t:'btn',button:b,down:true});send({t:'btn',button:b,down:false})},{passive:false});
-document.addEventListener('keydown',e=>{if(!cfg)return;e.preventDefault();key(keyCode(e),true)},{capture:true});
-document.addEventListener('keyup',e=>{if(!cfg)return;e.preventDefault();key(keyCode(e),false)},{capture:true});
+document.addEventListener('keydown',e=>{if(!cfg)return;e.preventDefault();key(keyCode(e),true,e)},{capture:true});
+document.addEventListener('keyup',e=>{if(!cfg)return;e.preventDefault();key(keyCode(e),false,e)},{capture:true});
 window.addEventListener('blur',releaseKeys);
 window.addEventListener('pagehide',releaseKeys);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)releaseKeys()});
@@ -655,7 +672,7 @@ ws.onmessage=async e=>{
  }else{
   const all=new Uint8Array(e.data);if(!all.length)return;const kind=all[0],data=all.subarray(1);
   if(kind===0){if(!dec)return;dec.decode(new EncodedVideoChunk({type:'key',timestamp:++ts,data}))}
-  else if(kind===1&&ac){try{const f=new Float32Array(data.buffer,data.byteOffset,data.byteLength>>2);const frames=f.length>>1;const b=ac.createBuffer(2,frames,ac.sampleRate);const l=b.getChannelData(0),r=b.getChannelData(1);for(let i=0;i<frames;i++){l[i]=f[i*2];r[i]=f[i*2+1]}const src=ac.createBufferSource();src.buffer=b;src.connect(ac.destination);if(audioAt<ac.currentTime)audioAt=ac.currentTime+0.005;src.start(audioAt);audioAt+=frames/ac.sampleRate}catch(err){s.textContent='audio: '+err}}
+  else if(kind===1&&ac){try{const a=(data.byteOffset&3)===0?data:data.slice();const f=new Float32Array(a.buffer,a.byteOffset,a.byteLength>>2);const frames=f.length>>1;const b=ac.createBuffer(2,frames,ac.sampleRate);const l=b.getChannelData(0),r=b.getChannelData(1);for(let i=0;i<frames;i++){l[i]=f[i*2];r[i]=f[i*2+1]}const src=ac.createBufferSource();src.buffer=b;src.connect(ac.destination);if(audioAt<ac.currentTime)audioAt=ac.currentTime+0.005;src.start(audioAt);audioAt+=frames/ac.sampleRate}catch(err){s.textContent='audio: '+err}}
  }
 };
 ws.onclose=()=>{releaseKeys();s.textContent='disconnected'};

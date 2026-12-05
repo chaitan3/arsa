@@ -272,6 +272,17 @@ fn main() -> Result<()> {
         slots,
     );
     log::info!("[client] handshake done t={} ms", t0.elapsed().as_millis());
+    if codec_pref != rdma_display_proto::CODEC_ANY {
+        if let Some(requested) = rdma_display_codec::Codec::from_id(codec_pref) {
+            if requested != link.codec {
+                log::warn!(
+                    "[client] server chose {} but {} was requested; the server's --codec overrides clients (use --codec auto to honour the client request)",
+                    link.codec.name(),
+                    requested.name()
+                );
+            }
+        }
+    }
 
     // Wayland/Vulkan presentation: raw/lossless frames enter through a
     // host-visible Vulkan buffer/image; lossy samples PyroWave's Vulkan planes.
