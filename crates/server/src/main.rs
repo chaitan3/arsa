@@ -1253,39 +1253,6 @@ fn run_capture(
             }
         }
 
-        // Encoded video sessions drain the shared backend's latest-frame
-        // mailbox. The native adapter owns only the RDMA slot/pacing path.
-        if session.is_some() && native_lease.is_some() {
-            let link = session.as_mut().unwrap();
-            let lease = native_lease.as_ref().unwrap();
-            if let Some((seq, packet)) = lease.wait_video(native_last_seq, std::time::Duration::from_millis(20)) {
-                native_last_seq = seq;
-                let data = &packet.data;
-                let t = rdma_display_proto::unix_now_us();
-                if let Err(e) = link.send_frame_checked(
-                    |_slot, mem| {
-                        let rdma_display_rdma::SlotMem::Host(dst) = mem else {
-                            anyhow::bail!("encoded video requires host staging")
-                        };
-                        ensure!(data.len() <= dst.len(), "video packet exceeds slot");
-                        dst[..data.len()].copy_from_slice(data);
-                        Ok(rdma_display_rdma::FrameFill::host(
-                            true,
-                            data.len(),
-                            rdma_display_proto::MatTimes::ZERO,
-                        ))
-                    },
-                    t,
-                    t,
-                    t,
-                ) {
-                    log::warn!("[server] video session send failed: {e:#}");
-                    session = None;
-                }
-            }
-            continue;
-        }
-
         // a session that ended (hangup, send failure, Disabled) stops its
         // per-session workers and frees the geometry-sized GPU resources, so
         // an idle server holds none of the heavy pipeline
@@ -1389,6 +1356,11 @@ fn run_capture(
         // arrive on their own threads and wake nothing here.
         let wait: Option<std::time::Duration> = if session.is_none() {
             Some(std::time::Duration::from_millis(20))
+        } else if native_lease.is_some() {
+            // The encoded-video branch below blocks for its frame; do not add
+            // an extra idle wait here or secondary sockets (video/input/audio)
+            // would be accepted too slowly.
+            Some(std::time::Duration::ZERO)
         } else if frame_dirty {
             if pipelined && gate_open && !session.as_ref().unwrap().has_free_slot() {
                 // frame ready but no staging slot free yet: wait for a client
@@ -2124,6 +2096,39 @@ fn run_capture(
                     "[server] control connection while a session is active: dropped ({addr})"
                 );
             }
+        }
+
+        // Encoded video sessions drain the shared backend's latest-frame
+        // mailbox. The native adapter owns only the RDMA slot/pacing path.
+        if session.is_some() && native_lease.is_some() {
+            let link = session.as_mut().unwrap();
+            let lease = native_lease.as_ref().unwrap();
+            if let Some((seq, packet)) = lease.wait_video(native_last_seq, std::time::Duration::from_millis(20)) {
+                native_last_seq = seq;
+                let data = &packet.data;
+                let t = rdma_display_proto::unix_now_us();
+                if let Err(e) = link.send_frame_checked(
+                    |_slot, mem| {
+                        let rdma_display_rdma::SlotMem::Host(dst) = mem else {
+                            anyhow::bail!("encoded video requires host staging")
+                        };
+                        ensure!(data.len() <= dst.len(), "video packet exceeds slot");
+                        dst[..data.len()].copy_from_slice(data);
+                        Ok(rdma_display_rdma::FrameFill::host(
+                            true,
+                            data.len(),
+                            rdma_display_proto::MatTimes::ZERO,
+                        ))
+                    },
+                    t,
+                    t,
+                    t,
+                ) {
+                    log::warn!("[server] video session send failed: {e:#}");
+                    session = None;
+                }
+            }
+            continue;
         }
 
         // 4. send the newest frame if dirty and the (optional) cap allows.

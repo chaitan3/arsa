@@ -214,6 +214,7 @@ impl MediaBackend {
         }
         st.worker = Some(worker);
         drop(st);
+        log::info!("[media] acquired by {:?}", consumer);
         Ok(MediaLease {
             backend: self.clone(),
             consumer,
@@ -221,6 +222,7 @@ impl MediaBackend {
     }
 
     fn release(&self, consumer: ActiveConsumer) {
+        log::info!("[media] release requested by {:?}", consumer);
         let worker = {
             let mut st = self.state.lock().unwrap();
             if st.active != consumer {
@@ -237,6 +239,7 @@ impl MediaBackend {
             worker.stop.stop();
             let _ = worker.join.join();
         }
+        log::info!("[media] released by {:?}", consumer);
     }
 
     /// Wait for a frame newer than `after_seq`. Returns `None` on timeout or

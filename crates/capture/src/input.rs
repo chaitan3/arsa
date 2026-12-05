@@ -911,6 +911,10 @@ fn uinput_loop(
     // buttons route to whichever mouse saw the last motion, pinned across
     // each press/release pair (see ButtonRouter)
     let mut router = ButtonRouter::default();
+    // Keys currently down on the virtual keyboard. Release everything when
+    // the control channel closes so a lost keyup cannot leave Ctrl/Shift/Alt
+    // stuck in the host.
+    let mut keys_down: std::collections::HashSet<u16> = std::collections::HashSet::new();
     // rel diagnostics: per-2s aggregate (event rate + total counts) to
     // locate motion attenuation between client and injection
     let mut agg_n: u64 = 0;
@@ -935,6 +939,11 @@ fn uinput_loop(
                     log::debug!("[input] no evdev mapping for qnum {code:#x}");
                     continue;
                 };
+                if down {
+                    keys_down.insert(k as u16);
+                } else {
+                    keys_down.remove(&(k as u16));
+                }
                 let d = &kb;
                 d.emit(EV_KEY, k as u16, down as i32);
                 d.syn();
@@ -1024,6 +1033,10 @@ fn uinput_loop(
             }
         }
     }
+    for k in keys_down.drain() {
+        kb.emit(EV_KEY, k, 0);
+    }
+    kb.syn();
     log::debug!("[input] control channel closed; uinput sink stopped");
     Ok(())
 }

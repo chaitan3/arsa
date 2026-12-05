@@ -6,6 +6,8 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -147,10 +149,23 @@ fn handle_http(stream: &mut TcpStream, backend: &Arc<MediaBackend>) -> Result<()
             return Ok(());
         }
     };
+    // Detect a closed tab even when the display is static and no video or
+    // audio frame needs to be written. The read side sees the WebSocket close
+    // frame / TCP FIN; the writer loop polls this flag.
+    let closed = Arc::new(AtomicBool::new(false));
+    if let Ok(mut reader) = stream.try_clone() {
+        let input = lease.input_sender();
+        let closed = closed.clone();
+        std::thread::spawn(move || read_client_frames(&mut reader, input, closed));
+    }
+
     // The backend starts encoding immediately on acquire; wait for the first
     // access unit so the WebCodecs description is available.
     let deadline = Instant::now() + Duration::from_secs(10);
     let (mut last_seq, packet) = loop {
+        if closed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         if let Some(frame) = lease.wait_video(0, Duration::from_millis(100)) {
             break frame;
         }
@@ -171,11 +186,6 @@ fn handle_http(stream: &mut TcpStream, backend: &Arc<MediaBackend>) -> Result<()
         config.description.len()
     );
     let audio = lease.audio_mailbox();
-    if let Some(input_tx) = lease.input_sender() {
-        if let Ok(mut reader) = stream.try_clone() {
-            std::thread::spawn(move || read_client_frames(&mut reader, &input_tx));
-        }
-    }
     send_ws(stream, 1, serde_json::json!({
         "type": "config",
         "codec": config.codec,
@@ -188,6 +198,9 @@ fn handle_http(stream: &mut TcpStream, backend: &Arc<MediaBackend>) -> Result<()
     // Send the frame used to build the config, then only newer frames.
     send_video(stream, &packet)?;
     loop {
+        if closed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         if let Some(pkt) = audio
             .as_ref()
             .and_then(|a| a.take_wait(Duration::from_millis(5)))
@@ -219,7 +232,17 @@ fn send_video(
     send_ws(stream, 2, &frame)
 }
 
-fn read_client_frames(stream: &mut TcpStream, input: &mpsc::Sender<InputEvent>) {
+fn read_client_frames(
+    stream: &mut TcpStream,
+    input: Option<mpsc::Sender<InputEvent>>,
+    closed: Arc<AtomicBool>,
+) {
+    let mut state = WebInputState {
+        input,
+        keys: HashSet::new(),
+        buttons: HashSet::new(),
+        closed,
+    };
     loop {
         let mut h = [0u8; 2];
         if stream.read_exact(&mut h).is_err() {
@@ -260,13 +283,65 @@ fn read_client_frames(stream: &mut TcpStream, input: &mpsc::Sender<InputEvent>) 
         if opcode == 8 {
             return;
         }
-        if opcode == 1 && handle_input_json(&p, input).is_err() {
-            return;
+        if opcode == 1 {
+            match parse_input_json(&p) {
+                Ok(Some(ev)) => state.apply(ev),
+                Ok(None) => {}
+                Err(_) => return,
+            }
         }
     }
 }
 
-fn handle_input_json(data: &[u8], input: &mpsc::Sender<InputEvent>) -> Result<()> {
+struct WebInputState {
+    input: Option<mpsc::Sender<InputEvent>>,
+    keys: HashSet<u32>,
+    buttons: HashSet<u32>,
+    closed: Arc<AtomicBool>,
+}
+
+impl WebInputState {
+    fn apply(&mut self, ev: InputEvent) {
+        match &ev {
+            InputEvent::Key { code, down } => {
+                if *down {
+                    self.keys.insert(*code);
+                } else {
+                    self.keys.remove(code);
+                }
+            }
+            InputEvent::Btn { button, down } => {
+                if *down {
+                    self.buttons.insert(*button);
+                } else {
+                    self.buttons.remove(button);
+                }
+            }
+            _ => {}
+        }
+        if let Some(tx) = self.input.as_ref() {
+            let _ = tx.send(ev);
+        }
+    }
+}
+
+impl Drop for WebInputState {
+    fn drop(&mut self) {
+        // Browser disconnects (tab close, network loss) must not leave a key
+        // or mouse button stuck in the injected uinput device.
+        if let Some(tx) = self.input.as_ref() {
+            for code in self.keys.drain() {
+                let _ = tx.send(InputEvent::Key { code, down: false });
+            }
+            for button in self.buttons.drain() {
+                let _ = tx.send(InputEvent::Btn { button, down: false });
+            }
+        }
+        self.closed.store(true, Ordering::SeqCst);
+    }
+}
+
+fn parse_input_json(data: &[u8]) -> Result<Option<InputEvent>> {
     let v: serde_json::Value = serde_json::from_slice(data)?;
     let t = v.get("t").and_then(|v| v.as_str()).unwrap_or("");
     let ev = match t {
@@ -278,7 +353,7 @@ fn handle_input_json(data: &[u8], input: &mpsc::Sender<InputEvent>) -> Result<()
             let down = v.get("down").and_then(|v| v.as_bool()).unwrap_or(false);
             match code {
                 Some(c) => InputEvent::Key { code: c, down },
-                None => return Ok(()),
+                None => return Ok(None),
             }
         }
         "btn" => InputEvent::Btn {
@@ -293,10 +368,9 @@ fn handle_input_json(data: &[u8], input: &mpsc::Sender<InputEvent>) -> Result<()
             dx: v.get("dx").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
             dy: v.get("dy").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
         },
-        _ => return Ok(()),
+        _ => return Ok(None),
     };
-    let _ = input.send(ev);
-    Ok(())
+    Ok(Some(ev))
 }
 
 fn js_key_to_linux(code: &str) -> Option<u32> {
@@ -553,6 +627,10 @@ const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.
 ws.binaryType='arraybuffer';let dec=null,ts=0,cfg=null,ac=null,audioAt=0;
 const b64=v=>Uint8Array.from(atob(v),b=>b.charCodeAt(0));
 const send=o=>{if(ws.readyState===1)ws.send(JSON.stringify(o))};
+const keysDown=new Set();
+const key=(code,down)=>{if(down)keysDown.add(code);else keysDown.delete(code);send({t:'key',code,down})};
+const keyCode=e=>e.code||(e.key&&e.key.length===1?'Key'+e.key.toUpperCase():e.key);
+const releaseKeys=()=>{for(const code of keysDown)send({t:'key',code,down:false});keysDown.clear()};
 const abs=e=>{if(!cfg)return;const r=c.getBoundingClientRect();const sc=Math.min(r.width/cfg.width,r.height/cfg.height);const ox=(r.width-cfg.width*sc)/2,oy=(r.height-cfg.height*sc)/2;const px=(e.clientX-r.left-ox)/sc,py=(e.clientY-r.top-oy)/sc;send({t:'abs',x:Math.max(0,Math.min(cfg.width-1,Math.round(px))),y:Math.max(0,Math.min(cfg.height-1,Math.round(py)))})};
 c.addEventListener('click',()=>{c.focus();c.requestPointerLock?.();ac?.resume()});
 c.addEventListener('pointermove',e=>{if(document.pointerLockElement===c)send({t:'rel',dx:e.movementX,dy:e.movementY});else abs(e)});
@@ -560,8 +638,12 @@ c.addEventListener('pointerdown',e=>{e.preventDefault();send({t:'btn',button:e.b
 c.addEventListener('pointerup',e=>{e.preventDefault();send({t:'btn',button:e.button,down:false})});
 c.addEventListener('contextmenu',e=>e.preventDefault());
 c.addEventListener('wheel',e=>{e.preventDefault();const b=e.deltaY<0?3:4;send({t:'btn',button:b,down:true});send({t:'btn',button:b,down:false})},{passive:false});
-document.addEventListener('keydown',e=>{if(!cfg)return;e.preventDefault();send({t:'key',code:e.code,down:true})});
-document.addEventListener('keyup',e=>{if(!cfg)return;e.preventDefault();send({t:'key',code:e.code,down:false})});
+document.addEventListener('keydown',e=>{if(!cfg)return;e.preventDefault();key(keyCode(e),true)},{capture:true});
+document.addEventListener('keyup',e=>{if(!cfg)return;e.preventDefault();key(keyCode(e),false)},{capture:true});
+window.addEventListener('blur',releaseKeys);
+window.addEventListener('pagehide',releaseKeys);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)releaseKeys()});
+document.addEventListener('pointerlockchange',()=>{if(!document.pointerLockElement)releaseKeys()});
 ws.onmessage=async e=>{
  if(typeof e.data==='string'){
   cfg=JSON.parse(e.data); if(cfg.type==='error'){s.textContent=cfg.message;return}
@@ -576,7 +658,7 @@ ws.onmessage=async e=>{
   else if(kind===1&&ac){try{const f=new Float32Array(data.buffer,data.byteOffset,data.byteLength>>2);const frames=f.length>>1;const b=ac.createBuffer(2,frames,ac.sampleRate);const l=b.getChannelData(0),r=b.getChannelData(1);for(let i=0;i<frames;i++){l[i]=f[i*2];r[i]=f[i*2+1]}const src=ac.createBufferSource();src.buffer=b;src.connect(ac.destination);if(audioAt<ac.currentTime)audioAt=ac.currentTime+0.005;src.start(audioAt);audioAt+=frames/ac.sampleRate}catch(err){s.textContent='audio: '+err}}
  }
 };
-ws.onclose=()=>s.textContent='disconnected';
+ws.onclose=()=>{releaseKeys();s.textContent='disconnected'};
 </script></body></html>"#;
 
 #[cfg(test)]
@@ -597,6 +679,48 @@ mod tests {
     #[test]
     fn base64_known_vector() {
         assert_eq!(base64(b"hello"), "aGVsbG8=");
+    }
+
+    #[test]
+    fn letter_keydowns_map_to_wire_codes() {
+        for (js, wire) in [("KeyL", 0x26u32), ("KeyP", 0x19)] {
+            let msg = format!(r#"{{"t":"key","code":"{js}","down":true}}"#);
+            match parse_input_json(msg.as_bytes()).unwrap().unwrap() {
+                InputEvent::Key { code, down } => {
+                    assert_eq!(code, wire, "{js}");
+                    assert!(down, "{js}");
+                }
+                other => panic!("unexpected input event {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn dropping_web_input_releases_pressed_keys() {
+        let (tx, rx) = mpsc::channel();
+        let closed = Arc::new(AtomicBool::new(false));
+        {
+            let mut state = WebInputState {
+                input: Some(tx),
+                keys: HashSet::new(),
+                buttons: HashSet::new(),
+                closed: closed.clone(),
+            };
+            state.apply(InputEvent::Key { code: 0x1d, down: true });
+            state.apply(InputEvent::Btn { button: 0, down: true });
+        }
+        let mut released_key = false;
+        let mut released_btn = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                InputEvent::Key { code: 0x1d, down: false } => released_key = true,
+                InputEvent::Btn { button: 0, down: false } => released_btn = true,
+                _ => {}
+            }
+        }
+        assert!(released_key);
+        assert!(released_btn);
+        assert!(closed.load(Ordering::SeqCst));
     }
 
     #[test]
