@@ -172,6 +172,23 @@ impl Session {
         self.params.unwrap_or_default()
     }
 
+    pub(crate) fn replace_params(
+        &mut self,
+        create: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(p) = self.params.take() {
+            unsafe {
+                let fp = self.loader.fp();
+                (fp.destroy_video_session_parameters_khr)(
+                    self.device.handle(),
+                    p,
+                    std::ptr::null(),
+                );
+            }
+        }
+        create(self)
+    }
+
     pub(crate) fn create_params(
         &mut self,
         ci: &vk::VideoSessionParametersCreateInfoKHR<'_>,

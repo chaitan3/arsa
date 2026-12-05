@@ -260,6 +260,88 @@ impl H264Params {
     }
 }
 
+impl H264Params {
+    fn apply_pps(&mut self, nal: &[u8]) -> Result<()> {
+        ensure!(nal.len() >= 2 && nal[0] & 0x1f == 8, "not a PPS NAL");
+        let payload = &nal[1..];
+        let mut raw = Vec::with_capacity(payload.len());
+        let mut i = 0;
+        while i < payload.len() {
+            if i + 2 < payload.len() && payload[i] == 0 && payload[i + 1] == 0 && payload[i + 2] == 3 {
+                raw.push(0);
+                raw.push(0);
+                i += 3;
+            } else {
+                raw.push(payload[i]);
+                i += 1;
+            }
+        }
+        let mut br = BitReader::new(&raw);
+        let pps_id = br.ue()?;
+        let sps_id = br.ue()?;
+        let cabac = br.bit()?;
+        let bottom = br.bit()?;
+        let ref_l0 = br.ue()?.saturating_sub(1);
+        let ref_l1 = br.ue()?.saturating_sub(1);
+        let weighted_pred = br.bit()?;
+        let weighted_bipred = br.bits(2)?;
+        let qp = br.se()?;
+        let qs = br.se()?;
+        let chroma_qp = br.se()?;
+        let deblock = br.bit()?;
+        let constrained = br.bit()?;
+        let redundant = br.bit()?;
+        ensure!(br.bit()? == 0, "PPS 8x8 scaling lists are not supported");
+        self.pps.seq_parameter_set_id = sps_id as u8;
+        self.pps.pic_parameter_set_id = pps_id as u8;
+        self.pps.num_ref_idx_l0_default_active_minus1 = ref_l0 as u8;
+        self.pps.num_ref_idx_l1_default_active_minus1 = ref_l1 as u8;
+        self.pps.pic_init_qp_minus26 = qp as i8;
+        self.pps.pic_init_qs_minus26 = qs as i8;
+        self.pps.chroma_qp_index_offset = chroma_qp as i8;
+        self.pps.flags.set_entropy_coding_mode_flag(cabac);
+        self.pps.flags.set_bottom_field_pic_order_in_frame_present_flag(bottom);
+        self.pps.flags.set_weighted_pred_flag(weighted_pred);
+        self.pps.flags.set_deblocking_filter_control_present_flag(deblock);
+        self.pps.flags.set_constrained_intra_pred_flag(constrained);
+        self.pps.flags.set_redundant_pic_cnt_present_flag(redundant);
+        self.pps.weighted_bipred_idc = match weighted_bipred {
+            0 => WEIGHTED_BIPRED_DEFAULT,
+            1 => StdVideoH264WeightedBipredIdc_STD_VIDEO_H264_WEIGHTED_BIPRED_IDC_EXPLICIT,
+            _ => StdVideoH264WeightedBipredIdc_STD_VIDEO_H264_WEIGHTED_BIPRED_IDC_IMPLICIT,
+        };
+        Ok(())
+    }
+}
+
+struct BitReader<'a> { data: &'a [u8], bit: usize }
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self { Self { data, bit: 0 } }
+    fn bit(&mut self) -> Result<u32> {
+        ensure!(self.bit < self.data.len() * 8, "truncated PPS");
+        let v = (self.data[self.bit / 8] >> (7 - (self.bit % 8))) & 1;
+        self.bit += 1;
+        Ok(v as u32)
+    }
+    fn bits(&mut self, n: u32) -> Result<u32> {
+        let mut v = 0;
+        for _ in 0..n { v = (v << 1) | self.bit()?; }
+        Ok(v)
+    }
+    fn ue(&mut self) -> Result<u32> {
+        let mut zeros = 0;
+        while self.bit()? == 0 {
+            zeros += 1;
+            ensure!(zeros < 32, "invalid Exp-Golomb code");
+        }
+        Ok((1u32 << zeros) - 1 + self.bits(zeros)?)
+    }
+    fn se(&mut self) -> Result<i32> {
+        let v = self.ue()? as i64;
+        Ok(if v & 1 != 0 { ((v + 1) / 2) as i32 } else { (-(v / 2)) as i32 })
+    }
+}
+
 impl Session {
     fn create_encode_params(&mut self, p: &H264Params) -> Result<()> {
         let add = vk::VideoEncodeH264SessionParametersAddInfoKHR {
@@ -851,6 +933,8 @@ impl H264Encoder {
 /// Hardware H.264 all-intra decoder.
 pub struct H264Decoder {
     config: H264Config,
+    params: H264Params,
+    last_pps: Option<Vec<u8>>,
     queue: VideoQueue,
     session: Session,
     output: [Arc<ImageResource>; 2],
@@ -965,6 +1049,8 @@ impl H264Decoder {
 
         Ok(Self {
             config,
+            params,
+            last_pps: None,
             queue,
             session,
             output: [output0, output1],
@@ -1015,6 +1101,24 @@ impl H264Decoder {
 
         self.src.as_mut_slice().fill(0);
         self.src.write(packet)?;
+
+        if let Some(pps) = nal_units(packet)
+            .into_iter()
+            .find(|u| u.nal_unit_type(packet) == 8)
+        {
+            let pps = &packet[pps.header..pps.end];
+            if self.last_pps.as_deref() != Some(pps) {
+                let mut params = H264Params::new(
+                    self.config.width,
+                    self.config.height,
+                    self.config.fps,
+                )?;
+                params.apply_pps(pps)?;
+                self.session.replace_params(|s| s.create_decode_params(&params))?;
+                self.params = params;
+                self.last_pps = Some(pps.to_vec());
+            }
+        }
 
         let slot = (self.frame_index % 2) as usize;
         let old_layout = self.output_layout[slot];
