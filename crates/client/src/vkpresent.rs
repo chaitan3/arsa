@@ -57,7 +57,6 @@ struct VideoTarget {
     /// copy the two decoded planes into ordinary R8/R8G8 images first.
     images: [Image; 2],
     views: [vk::ImageView; 2],
-    uv_staging: HostBuffer,
     layouts: [vk::ImageLayout; 2],
     width: u32,
     height: u32,
@@ -104,13 +103,11 @@ impl VideoTarget {
             )?;
             images.push(image);
         }
-        let uv_staging = core.host_buffer((w as u64 / 2) * (h as u64 / 2) * 2)?;
         Ok(Self {
             core,
             decoder,
             images: [images.remove(0), images.remove(0)],
             views,
-            uv_staging,
             layouts: [vk::ImageLayout::UNDEFINED; 2],
             width: w,
             height: h,
@@ -186,95 +183,33 @@ impl VideoTarget {
                 &[],
                 &bars,
             );
-            // Plane 0 copies directly. Plane 1 goes through a staging buffer:
-            // image-to-image copies from a multi-planar video plane are not
-            // reliable on all drivers.
-            let y = &dst[0];
-            let ycopy = vk::ImageCopy {
-                src_subresource: vk::ImageSubresourceLayers {
-                    aspect_mask: y.1,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                dst_subresource: vk::ImageSubresourceLayers {
-                    aspect_mask: y.2,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                extent: vk::Extent3D { width: y.3, height: y.4, depth: 1 },
-                ..Default::default()
-            };
-            core.device.cmd_copy_image(
-                cb,
-                surface.image(),
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                y.0,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[ycopy],
-            );
-            let uv = &dst[1];
-            let uv_dim = vk::Extent3D { width: uv.3, height: uv.4, depth: 1 };
-            let to_stage = vk::BufferImageCopy {
-                buffer_offset: 0,
-                buffer_row_length: uv.3,
-                buffer_image_height: 0,
-                image_subresource: vk::ImageSubresourceLayers {
-                    aspect_mask: uv.1,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                image_extent: uv_dim,
-                ..Default::default()
-            };
-            core.device.cmd_copy_image_to_buffer(
-                cb,
-                surface.image(),
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                self.uv_staging.buffer,
-                &[to_stage],
-            );
-            let stage_bar = vk::BufferMemoryBarrier {
-                src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
-                dst_access_mask: vk::AccessFlags::TRANSFER_READ,
-                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                buffer: self.uv_staging.buffer,
-                offset: 0,
-                size: vk::WHOLE_SIZE,
-                ..Default::default()
-            };
-            core.device.cmd_pipeline_barrier(
-                cb,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[stage_bar],
-                &[],
-            );
-            let from_stage = vk::BufferImageCopy {
-                buffer_offset: 0,
-                buffer_row_length: uv.3,
-                buffer_image_height: 0,
-                image_subresource: vk::ImageSubresourceLayers {
-                    aspect_mask: uv.2,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                image_extent: uv_dim,
-                ..Default::default()
-            };
-            core.device.cmd_copy_buffer_to_image(
-                cb,
-                self.uv_staging.buffer,
-                uv.0,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[from_stage],
-            );
+            // Copy each decoded plane into its ordinary sample image.
+            for &(image, src_aspect, dst_aspect, ew, eh) in &dst {
+                let copy = vk::ImageCopy {
+                    src_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: src_aspect,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    dst_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: dst_aspect,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    extent: vk::Extent3D { width: ew, height: eh, depth: 1 },
+                    ..Default::default()
+                };
+                core.device.cmd_copy_image(
+                    cb,
+                    surface.image(),
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[copy],
+                );
+            }
             let to_read: Vec<vk::ImageMemoryBarrier> = dst
                 .iter()
                 .map(|&(image, _, _, _, _)| vk::ImageMemoryBarrier {
@@ -317,9 +252,6 @@ impl Drop for VideoTarget {
                 let im = std::ptr::read(im);
                 self.core.destroy_image(im);
             }
-            self.core.device.unmap_memory(self.uv_staging.memory);
-            self.core.device.destroy_buffer(self.uv_staging.buffer, None);
-            self.core.device.free_memory(self.uv_staging.memory, None);
         }
     }
 }
