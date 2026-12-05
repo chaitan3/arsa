@@ -317,6 +317,7 @@ const b64=v=>Uint8Array.from(atob(v),b=>b.charCodeAt(0));
 ws.onmessage=async e=>{
  if(typeof e.data==='string'){
   const cfg=JSON.parse(e.data); if(cfg.type==='error'){s.textContent=cfg.message;return}
+  if(!('VideoDecoder' in window)){s.textContent='WebCodecs is unavailable. Use HTTPS or localhost (or Chrome --unsafely-treat-insecure-origin-as-secure), and a WebCodecs-capable browser.';return}
   try{dec=new VideoDecoder({output:f=>{if(c.width!==f.displayWidth){c.width=f.displayWidth;c.height=f.displayHeight}x.drawImage(f,0,0);f.close();s.textContent='arsa web '+cfg.width+'x'+cfg.height},error:err=>{s.textContent='decoder: '+err}});
    dec.configure({codec:cfg.codec,description:b64(cfg.description),codedWidth:cfg.width,codedHeight:cfg.height,optimizeForLatency:true,hardwareAcceleration:'prefer-hardware'});s.textContent='connected '+cfg.codec;
   }catch(err){s.textContent='WebCodecs: '+err}
