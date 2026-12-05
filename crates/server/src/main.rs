@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
 use rdma_display_proto::{Conn, DisplayMeta};
-use rdma_display_pipeline::{bgra_to_nv12, gpu, FrameCodec};
+use rdma_display_pipeline::{bgra_to_nv12, gpu, FrameCodec, VideoSession};
 use rdma_display_capture::{
     CaptureEvent, CaptureSource, CaptureSync, DrmKmsSource, FrameFormat, FrameMaterializer,
     InputSink, QemuDbusInput, QemuDbusSource, ScreenSize,
@@ -1228,6 +1228,7 @@ fn run_capture(
     // codec resolved for the active session (from --codec + the client's
     // preference); the startup `codec` is the fallback used for gl/mat/preflight
     let mut session_codec = codec;
+    let mut video_session: Option<VideoSession> = None;
 
     loop {
         // 0. reap a hung-up client: the control-reader thread signals EOF
@@ -1242,12 +1243,55 @@ fn run_capture(
             }
         }
 
+        // Video sessions use one shared VideoSession owner. This branch keeps
+        // the native transport (slots/credits) but not a second capture or
+        // FrameCodec instance.
+        if session.is_some() && video_session.is_some() {
+            let link = session.as_mut().unwrap();
+            let vs = video_session.as_mut().unwrap();
+            let mut out = vec![0u8; link.frame_bytes()];
+            match vs.next(&mut out) {
+                Ok(Some(packet)) => {
+                    let mut data = Some(packet.data);
+                    let t = rdma_display_proto::unix_now_us();
+                    if let Err(e) = link.send_frame_checked(
+                        |_slot, mem| {
+                            let rdma_display_rdma::SlotMem::Host(dst) = mem else {
+                                anyhow::bail!("video requires host staging")
+                            };
+                            let data = data.take().context("video packet")?;
+                            ensure!(data.len() <= dst.len(), "video packet exceeds slot");
+                            dst[..data.len()].copy_from_slice(&data);
+                            Ok(rdma_display_rdma::FrameFill::host(
+                                true,
+                                data.len(),
+                                rdma_display_proto::MatTimes::ZERO,
+                            ))
+                        },
+                        t,
+                        t,
+                        t,
+                    ) {
+                        log::warn!("[server] video session send failed: {e:#}");
+                        session = None;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    log::warn!("[server] video session failed: {e:#}");
+                    session = None;
+                }
+            }
+            continue;
+        }
+
         // a session that ended (hangup, send failure, Disabled) stops its
         // per-session workers and frees the geometry-sized GPU resources, so
         // an idle server holds none of the heavy pipeline
         if session.is_none() {
             if let Some(w) = workers.take() {
                 w.stop();
+                video_session = None;
                 fc.clear_gpu_staging();
                 let _ = gpu_direct.take();
                 let _ = raw_direct.take();
@@ -1773,7 +1817,28 @@ fn run_capture(
                     let input =
                         InputSink::spawn(sink, input_rx, screen.clone(), rumble_hub.clone())?;
                     log::info!("[server] input sink: {input_name}");
-                    let source = if eager_source.is_some() {
+                    let is_video = matches!(
+                        session_codec,
+                        rdma_display_codec::Codec::H264
+                            | rdma_display_codec::Codec::H265
+                            | rdma_display_codec::Codec::Av1
+                    );
+                    let source = if is_video {
+                        let source = build_source(
+                            source_name,
+                            dbus_socket,
+                            console,
+                            drm_card,
+                            &capture_connector,
+                            capture_sync,
+                        )?;
+                        video_session = Some(VideoSession::start(
+                            source,
+                            gpu.clone(),
+                            session_codec,
+                        )?);
+                        None
+                    } else if eager_source.is_some() {
                         None
                     } else {
                         let source = build_source(
