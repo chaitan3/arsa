@@ -31,7 +31,9 @@ fn check_psnr(frame: &rdma_display_vkvideo::Nv12Frame, _w: u32, _h: u32) {
     eprintln!("decoded luma: {l:.1}");
     assert!((l - 76.0).abs() < 20.0, "luma {l}");
     let uv = frame.uv_plane();
-    assert!(uv.iter().any(|&v| v != 128), "chroma was not written");
+    eprintln!("decoded chroma first: U={} V={}", uv[0], uv[1]);
+    assert!((uv[0] as i32 - 108).abs() < 40, "U {}", uv[0]);
+    assert!((uv[1] as i32 - 219).abs() < 40, "V {}", uv[1]);
 }
 
 fn bgra_image(core: &VkCore, w: u32, h: u32) -> Result<(vk::Image, vk::ImageView, vk::DeviceMemory, vk::Buffer, vk::DeviceMemory)> {

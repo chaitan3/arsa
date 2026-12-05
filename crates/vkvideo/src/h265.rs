@@ -753,7 +753,7 @@ impl H265Encoder {
         self.encode_impl(None, Some(images))
     }
 
-    fn encode_impl(&mut self, frame: Option<&Nv12Frame>, upload_images: Option<(vk::Image, vk::Image)>) -> Result<EncodedFrame> {
+    fn encode_impl(&mut self, frame: Option<&Nv12Frame>, upload_images: Option<(vk::Image, vk::Buffer)>) -> Result<EncodedFrame> {
         let staging_buf = if let Some(frame) = frame {
             ensure!(
                 frame.width() == self.config.width && frame.height() == self.config.height,
@@ -999,7 +999,7 @@ impl H265Encoder {
                     vk::PipelineStageFlags2::TRANSFER,
                     vk::AccessFlags2::TRANSFER_WRITE,
                 );
-                crate::video::copy_r8_images_to_nv12(
+                crate::video::copy_y_image_uv_buffer_to_nv12(
                     dev, cb, storage_y, storage_uv, input_image, width, height,
                 );
                 image_barrier(

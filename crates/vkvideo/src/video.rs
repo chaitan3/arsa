@@ -360,11 +360,11 @@ pub(crate) fn decode_image_source(
 /// Copy one R8 and one R8G8 image into the two planes of an NV12 image. The
 /// source images must be in TRANSFER_SRC_OPTIMAL and the destination in
 /// TRANSFER_DST_OPTIMAL.
-pub(crate) unsafe fn copy_r8_images_to_nv12(
+pub(crate) unsafe fn copy_y_image_uv_buffer_to_nv12(
     device: &ash::Device,
     cb: vk::CommandBuffer,
     y: vk::Image,
-    uv: vk::Image,
+    uv: vk::Buffer,
     dst: vk::Image,
     width: u32,
     height: u32,
@@ -393,30 +393,26 @@ pub(crate) unsafe fn copy_r8_images_to_nv12(
         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
         &[y_copy],
     );
-    let uv_copy = vk::ImageCopy {
-        src_subresource: vk::ImageSubresourceLayers {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            mip_level: 0,
-            base_array_layer: 0,
-            layer_count: 1,
-        },
-        dst_subresource: vk::ImageSubresourceLayers {
+    let uv_copy = vk::BufferImageCopy {
+        buffer_offset: 0,
+        buffer_row_length: width / 2,
+        buffer_image_height: 0,
+        image_subresource: vk::ImageSubresourceLayers {
             aspect_mask: vk::ImageAspectFlags::PLANE_1,
             mip_level: 0,
             base_array_layer: 0,
             layer_count: 1,
         },
-        extent: vk::Extent3D {
+        image_extent: vk::Extent3D {
             width: width / 2,
             height: height / 2,
             depth: 1,
         },
         ..Default::default()
     };
-    device.cmd_copy_image(
+    device.cmd_copy_buffer_to_image(
         cb,
         uv,
-        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
         dst,
         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
         &[uv_copy],

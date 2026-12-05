@@ -25,9 +25,9 @@ pub(crate) struct BgraNv12Converter {
     y_image: vk::Image,
     y_memory: vk::DeviceMemory,
     y_view: vk::ImageView,
-    uv_image: vk::Image,
+    uv_buffer: vk::Buffer,
     uv_memory: vk::DeviceMemory,
-    uv_view: vk::ImageView,
+    uv_size: u64,
     layout: vk::ImageLayout,
 }
 
@@ -48,13 +48,8 @@ impl BgraNv12Converter {
         }
         let (y_image, y_memory, y_view) =
             create_storage(core, vk::Format::R8_UNORM, width, height, &families)?;
-        let (uv_image, uv_memory, uv_view) = match create_storage(
-            core,
-            vk::Format::R8G8_UNORM,
-            width / 2,
-            height / 2,
-            &families,
-        ) {
+        let uv_size = u64::from(width / 2) * u64::from(height / 2) * 4;
+        let (uv_buffer, uv_memory) = match create_uv_buffer(core, uv_size, &families) {
             Ok(v) => v,
             Err(e) => {
                 unsafe {
@@ -98,7 +93,7 @@ impl BgraNv12Converter {
                 },
                 vk::DescriptorSetLayoutBinding {
                     binding: 2,
-                    descriptor_type: vk::DescriptorType::STORAGE_IMAGE,
+                    descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
                     descriptor_count: 1,
                     stage_flags: vk::ShaderStageFlags::COMPUTE,
                     ..Default::default()
@@ -149,7 +144,7 @@ impl BgraNv12Converter {
                     core.device.destroy_descriptor_set_layout(set_layout, None);
                     core.device.destroy_shader_module(module, None);
                     destroy_storage(core, y_image, y_memory, y_view);
-                    destroy_storage(core, uv_image, uv_memory, uv_view);
+                    destroy_uv_buffer(core, uv_buffer, uv_memory);
                     return Err(e.into());
                 }
             };
@@ -162,7 +157,11 @@ impl BgraNv12Converter {
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_IMAGE,
-                    descriptor_count: 2,
+                    descriptor_count: 1,
+                },
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::STORAGE_BUFFER,
+                    descriptor_count: 1,
                 },
             ];
             let pool = core.device.create_descriptor_pool(
@@ -195,33 +194,31 @@ impl BgraNv12Converter {
                 },
                 None,
             )?;
-            let infos = [
-                vk::DescriptorImageInfo {
-                    image_view: y_view,
-                    image_layout: vk::ImageLayout::GENERAL,
-                    ..Default::default()
-                },
-                vk::DescriptorImageInfo {
-                    image_view: uv_view,
-                    image_layout: vk::ImageLayout::GENERAL,
-                    ..Default::default()
-                },
-            ];
+            let y_info = vk::DescriptorImageInfo {
+                image_view: y_view,
+                image_layout: vk::ImageLayout::GENERAL,
+                ..Default::default()
+            };
+            let uv_info = vk::DescriptorBufferInfo {
+                buffer: uv_buffer,
+                offset: 0,
+                range: uv_size,
+            };
             let writes = [
                 vk::WriteDescriptorSet {
                     dst_set: set,
                     dst_binding: 1,
                     descriptor_count: 1,
                     descriptor_type: vk::DescriptorType::STORAGE_IMAGE,
-                    p_image_info: &infos[0],
+                    p_image_info: &y_info,
                     ..Default::default()
                 },
                 vk::WriteDescriptorSet {
                     dst_set: set,
                     dst_binding: 2,
                     descriptor_count: 1,
-                    descriptor_type: vk::DescriptorType::STORAGE_IMAGE,
-                    p_image_info: &infos[1],
+                    descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+                    p_buffer_info: &uv_info,
                     ..Default::default()
                 },
             ];
@@ -238,9 +235,9 @@ impl BgraNv12Converter {
                 y_image,
                 y_memory,
                 y_view,
-                uv_image,
+                uv_buffer,
                 uv_memory,
-                uv_view,
+                uv_size,
                 layout: vk::ImageLayout::UNDEFINED,
             })
         }
@@ -254,7 +251,7 @@ impl BgraNv12Converter {
         scanout: vk::ImageView,
         width: u32,
         height: u32,
-    ) -> Result<(vk::Image, vk::Image)> {
+    ) -> Result<(vk::Image, vk::Buffer)> {
         let sampler_info = vk::DescriptorImageInfo {
             sampler: self.sampler,
             image_view: scanout,
@@ -293,11 +290,7 @@ impl BgraNv12Converter {
                 dst_access_mask: vk::AccessFlags::SHADER_WRITE,
                 ..Default::default()
             };
-            let to_uv = vk::ImageMemoryBarrier {
-                image: self.uv_image,
-                ..to_general
-            };
-            let barriers = [to_general, to_uv];
+            let barriers = [to_general];
             core.device.cmd_pipeline_barrier(
                 cb,
                 vk::PipelineStageFlags::ALL_COMMANDS,
@@ -325,34 +318,43 @@ impl BgraNv12Converter {
                 std::slice::from_raw_parts(pc.as_ptr() as *const u8, 16),
             );
             core.device.cmd_dispatch(cb, (width + 15) / 16, (height + 15) / 16, 1);
-            let to_src = vk::ImageMemoryBarrier {
+            let to_src2 = vk::ImageMemoryBarrier2 {
+                src_stage_mask: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                src_access_mask: vk::AccessFlags2::SHADER_WRITE,
+                dst_stage_mask: vk::PipelineStageFlags2::TRANSFER,
+                dst_access_mask: vk::AccessFlags2::TRANSFER_READ,
                 old_layout: vk::ImageLayout::GENERAL,
                 new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
                 dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
                 image: self.y_image,
                 subresource_range: range,
-                src_access_mask: vk::AccessFlags::SHADER_WRITE,
-                dst_access_mask: vk::AccessFlags::TRANSFER_READ,
                 ..Default::default()
             };
-            let to_src_uv = vk::ImageMemoryBarrier {
-                image: self.uv_image,
-                ..to_src
+            let uv_barrier = vk::BufferMemoryBarrier2 {
+                src_stage_mask: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                src_access_mask: vk::AccessFlags2::SHADER_WRITE,
+                dst_stage_mask: vk::PipelineStageFlags2::TRANSFER,
+                dst_access_mask: vk::AccessFlags2::TRANSFER_READ,
+                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                buffer: self.uv_buffer,
+                offset: 0,
+                size: self.uv_size,
+                ..Default::default()
             };
-            core.device.cmd_pipeline_barrier(
-                cb,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[to_src, to_src_uv],
-            );
+            let dep = vk::DependencyInfo {
+                image_memory_barrier_count: 1,
+                p_image_memory_barriers: &to_src2,
+                buffer_memory_barrier_count: 1,
+                p_buffer_memory_barriers: &uv_barrier,
+                ..Default::default()
+            };
+            core.device.cmd_pipeline_barrier2(cb, &dep);
             Ok(())
         })?;
         self.layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
-        Ok((self.y_image, self.uv_image))
+        Ok((self.y_image, self.uv_buffer))
     }
 }
 
@@ -366,12 +368,55 @@ impl Drop for BgraNv12Converter {
             self.device
                 .destroy_descriptor_set_layout(self.set_layout, None);
             self.device.destroy_image_view(self.y_view, None);
-            self.device.destroy_image_view(self.uv_view, None);
             self.device.destroy_image(self.y_image, None);
-            self.device.destroy_image(self.uv_image, None);
             self.device.free_memory(self.y_memory, None);
+            self.device.destroy_buffer(self.uv_buffer, None);
             self.device.free_memory(self.uv_memory, None);
         }
+    }
+}
+
+fn create_uv_buffer(
+    core: &VkCore,
+    size: u64,
+    families: &[u32],
+) -> Result<(vk::Buffer, vk::DeviceMemory)> {
+    unsafe {
+        let (sharing, count, ptr) = if families.len() > 1 {
+            (vk::SharingMode::CONCURRENT, families.len() as u32, families.as_ptr())
+        } else {
+            (vk::SharingMode::EXCLUSIVE, 0, std::ptr::null())
+        };
+        let buffer = core.device.create_buffer(
+            &vk::BufferCreateInfo {
+                size,
+                usage: vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+                sharing_mode: sharing,
+                queue_family_index_count: count,
+                p_queue_family_indices: ptr,
+                ..Default::default()
+            },
+            None,
+        )?;
+        let req = core.device.get_buffer_memory_requirements(buffer);
+        let mt = core.find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        let memory = core.device.allocate_memory(
+            &vk::MemoryAllocateInfo {
+                allocation_size: req.size,
+                memory_type_index: mt,
+                ..Default::default()
+            },
+            None,
+        )?;
+        core.device.bind_buffer_memory(buffer, memory, 0)?;
+        Ok((buffer, memory))
+    }
+}
+
+fn destroy_uv_buffer(core: &VkCore, buffer: vk::Buffer, memory: vk::DeviceMemory) {
+    unsafe {
+        core.device.destroy_buffer(buffer, None);
+        core.device.free_memory(memory, None);
     }
 }
 
