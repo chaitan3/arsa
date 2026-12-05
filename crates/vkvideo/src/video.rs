@@ -301,31 +301,36 @@ pub(crate) unsafe fn image_barrier(
     dst_stage: vk::PipelineStageFlags2,
     dst_access: vk::AccessFlags2,
 ) {
-    let barrier = vk::ImageMemoryBarrier2 {
-        src_stage_mask: src_stage,
-        src_access_mask: src_access,
-        dst_stage_mask: dst_stage,
-        dst_access_mask: dst_access,
-        old_layout,
-        new_layout,
-        src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-        dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-        image,
-        subresource_range: vk::ImageSubresourceRange {
-            // All images passed through this helper are NV12 video images.
-            // Intel's video driver requires the plane aspects rather than the
-            // generic COLOR aspect on a multi-planar image.
-            aspect_mask: vk::ImageAspectFlags::PLANE_0 | vk::ImageAspectFlags::PLANE_1,
-            base_mip_level: 0,
-            level_count: 1,
-            base_array_layer: 0,
-            layer_count: 1,
-        },
-        ..Default::default()
-    };
+    // Emit one barrier per plane. A single barrier with PLANE_0|PLANE_1 is
+    // accepted by NVIDIA but is insufficient on Intel ANV: the chroma plane can
+    // remain in the decode layout, so the decoded UV image reads as neutral 128
+    // (grey output). FFmpeg's Vulkan decoder has the same fix.
+    let barriers: Vec<vk::ImageMemoryBarrier2> =
+        [vk::ImageAspectFlags::PLANE_0, vk::ImageAspectFlags::PLANE_1]
+            .into_iter()
+            .map(|aspect| vk::ImageMemoryBarrier2 {
+                src_stage_mask: src_stage,
+                src_access_mask: src_access,
+                dst_stage_mask: dst_stage,
+                dst_access_mask: dst_access,
+                old_layout,
+                new_layout,
+                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                image,
+                subresource_range: vk::ImageSubresourceRange {
+                    aspect_mask: aspect,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                ..Default::default()
+            })
+            .collect();
     let dep = vk::DependencyInfo {
-        image_memory_barrier_count: 1,
-        p_image_memory_barriers: &barrier,
+        image_memory_barrier_count: barriers.len() as u32,
+        p_image_memory_barriers: barriers.as_ptr(),
         ..Default::default()
     };
     device.cmd_pipeline_barrier2(cb, &dep);
