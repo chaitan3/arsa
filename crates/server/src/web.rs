@@ -4,9 +4,10 @@
 //! single `MediaBackend` owned by the server; a browser WebSocket acquires a
 //! `MediaLease`, drains the latest encoded frame, and releases it on close.
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::collections::HashSet;
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -33,6 +34,7 @@ pub fn run_web(listen: &str, backend: Arc<MediaBackend>) -> Result<()> {
     log::info!("[web] HTTP/WebSocket listening on {listen}");
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
+        let _ = stream.set_nodelay(true);
         let backend = backend.clone();
         if let Err(e) = std::thread::Builder::new()
             .name("web-conn".into())
@@ -125,6 +127,8 @@ fn handle_http(stream: &mut TcpStream, backend: &Arc<MediaBackend>) -> Result<()
         stream,
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
     )?;
+    stream.set_nodelay(true)?;
+    stream.set_write_timeout(Some(Duration::from_millis(250)))?;
 
     let lease = match backend.acquire(
         ActiveConsumer::Browser,
@@ -183,7 +187,8 @@ fn handle_http(stream: &mut TcpStream, backend: &Arc<MediaBackend>) -> Result<()
             return Ok(());
         }
     };
-    let config = WebConfig::from_h264(&packet.parameter_sets, packet.width, packet.height)?;
+    let mut config = WebConfig::from_h264(&packet.parameter_sets, packet.width, packet.height)?;
+    let mut parameter_sets = packet.parameter_sets.clone();
     log::info!(
         "[web] H.264 {}x{} description {} bytes",
         packet.width,
@@ -191,39 +196,80 @@ fn handle_http(stream: &mut TcpStream, backend: &Arc<MediaBackend>) -> Result<()
         config.description.len()
     );
     let audio = lease.audio_mailbox();
-    send_ws(stream, 1, serde_json::json!({
+    send_config(stream, &config, audio.is_some())?;
+
+    // Send the frame used to build the config, then only newer frames.
+    if websocket_writable(stream) {
+        send_video(stream, &packet)?;
+    }
+    loop {
+        if closed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let writable = websocket_writable(stream);
+        if writable {
+            if let Some(pkt) = audio
+                .as_ref()
+                .and_then(|a| a.take_wait(Duration::from_millis(5)))
+            {
+                let mut frame = Vec::with_capacity(1 + pkt.data.len());
+                frame.push(1);
+                frame.extend_from_slice(&pkt.data);
+                if send_ws(stream, 2, &frame).is_err() {
+                    return Ok(());
+                }
+            }
+        }
+        if let Some((seq, packet)) = lease.wait_video(last_seq, Duration::from_millis(20)) {
+            // Always advance: a frame skipped because the socket is not
+            // writable is stale and must be dropped, not queued.
+            last_seq = seq;
+            if packet.parameter_sets != parameter_sets
+                || packet.width != config.width
+                || packet.height != config.height
+            {
+                let next = WebConfig::from_h264(
+                    &packet.parameter_sets,
+                    packet.width,
+                    packet.height,
+                )?;
+                parameter_sets = packet.parameter_sets.clone();
+                config = next;
+                log::info!(
+                    "[web] reconfig H.264 {}x{} description {} bytes",
+                    config.width,
+                    config.height,
+                    config.description.len()
+                );
+                send_config(stream, &config, audio.is_some())?;
+            }
+            if writable && send_video(stream, &packet).is_err() {
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn send_config(stream: &mut TcpStream, config: &WebConfig, audio: bool) -> std::io::Result<()> {
+    let json = serde_json::json!({
         "type": "config",
         "codec": config.codec,
         "width": config.width,
         "height": config.height,
         "description": base64(&config.description),
-        "audio": if audio.is_some() { serde_json::json!({"rate": rdma_display_audio::wire::RATE, "channels": rdma_display_audio::wire::CHANNELS}) } else { serde_json::Value::Null },
-    }).to_string().as_bytes())?;
+        "audio": if audio { serde_json::json!({"rate": rdma_display_audio::wire::RATE, "channels": rdma_display_audio::wire::CHANNELS}) } else { serde_json::Value::Null },
+    });
+    send_ws(stream, 1, json.to_string().as_bytes())
+}
 
-    // Send the frame used to build the config, then only newer frames.
-    send_video(stream, &packet)?;
-    loop {
-        if closed.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        if let Some(pkt) = audio
-            .as_ref()
-            .and_then(|a| a.take_wait(Duration::from_millis(5)))
-        {
-            let mut frame = Vec::with_capacity(1 + pkt.data.len());
-            frame.push(1);
-            frame.extend_from_slice(&pkt.data);
-            if send_ws(stream, 2, &frame).is_err() {
-                return Ok(());
-            }
-        }
-        if let Some((seq, packet)) = lease.wait_video(last_seq, Duration::from_millis(20)) {
-            last_seq = seq;
-            if send_video(stream, &packet).is_err() {
-                return Ok(());
-            }
-        }
-    }
+fn websocket_writable(stream: &TcpStream) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    let n = unsafe { libc::poll(&mut pfd, 1, 0) };
+    n > 0 && (pfd.revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) != 0
 }
 
 fn send_video(
@@ -246,6 +292,8 @@ fn read_client_frames(
         input,
         keys: HashSet::new(),
         buttons: HashSet::new(),
+        gp_buttons: HashSet::new(),
+        gp_axes: HashSet::new(),
         closed,
     };
     loop {
@@ -302,6 +350,8 @@ struct WebInputState {
     input: Option<mpsc::Sender<InputEvent>>,
     keys: HashSet<u32>,
     buttons: HashSet<u32>,
+    gp_buttons: HashSet<(u32, u32)>,
+    gp_axes: HashSet<(u32, u32)>,
     closed: Arc<AtomicBool>,
 }
 
@@ -322,6 +372,16 @@ impl WebInputState {
                     self.buttons.remove(button);
                 }
             }
+            InputEvent::GamepadBtn { slot, code, down } => {
+                if *down {
+                    self.gp_buttons.insert((*slot, *code));
+                } else {
+                    self.gp_buttons.remove(&(*slot, *code));
+                }
+            }
+            InputEvent::GamepadAxis { slot, code, .. } => {
+                self.gp_axes.insert((*slot, *code));
+            }
             _ => {}
         }
         if let Some(tx) = self.input.as_ref() {
@@ -340,6 +400,20 @@ impl Drop for WebInputState {
             }
             for button in self.buttons.drain() {
                 let _ = tx.send(InputEvent::Btn { button, down: false });
+            }
+            for (slot, code) in self.gp_buttons.drain() {
+                let _ = tx.send(InputEvent::GamepadBtn {
+                    slot,
+                    code,
+                    down: false,
+                });
+            }
+            for (slot, code) in self.gp_axes.drain() {
+                let _ = tx.send(InputEvent::GamepadAxis {
+                    slot,
+                    code,
+                    value: 0,
+                });
             }
         }
         self.closed.store(true, Ordering::SeqCst);
@@ -367,6 +441,37 @@ fn parse_input_json(data: &[u8]) -> Result<Option<InputEvent>> {
             button: v.get("button").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
             down: v.get("down").and_then(|v| v.as_bool()).unwrap_or(false),
         },
+        "gpbtn" => {
+            let slot = v.get("slot").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            if slot > 7 {
+                return Ok(None);
+            }
+            let code = v.get("code").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            if !rdma_display_proto::gamepad::is_button(code) {
+                return Ok(None);
+            }
+            InputEvent::GamepadBtn {
+                slot,
+                code,
+                down: v.get("down").and_then(|v| v.as_bool()).unwrap_or(false),
+            }
+        }
+        "gpaxis" => {
+            let slot = v.get("slot").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            if slot > 7 {
+                return Ok(None);
+            }
+            let code = v.get("code").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            if !rdma_display_proto::gamepad::is_axis(code) {
+                return Ok(None);
+            }
+            let value = v.get("value").and_then(|v| v.as_i64()).unwrap_or(0);
+            InputEvent::GamepadAxis {
+                slot,
+                code,
+                value: value.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            }
+        }
         "abs" => InputEvent::Abs {
             x: v.get("x").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
             y: v.get("y").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
@@ -491,22 +596,21 @@ fn js_key_to_linux(code: &str) -> Option<u32> {
 }
 
 fn send_ws(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
-    let mut h = Vec::with_capacity(10);
-    h.push(0x80 | opcode);
+    let mut frame = Vec::with_capacity(10 + payload.len());
+    frame.push(0x80 | opcode);
     match payload.len() {
-        0..=125 => h.push(payload.len() as u8),
+        0..=125 => frame.push(payload.len() as u8),
         126..=65535 => {
-            h.push(126);
-            h.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            frame.push(126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
         }
         _ => {
-            h.push(127);
-            h.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+            frame.push(127);
+            frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
         }
     }
-    stream.write_all(&h)?;
-    stream.write_all(payload)?;
-    stream.flush()
+    frame.extend_from_slice(payload);
+    stream.write_all(&frame)
 }
 
 fn annexb_nals(data: &[u8]) -> Vec<&[u8]> {
@@ -646,7 +750,7 @@ const key=(code,down,e)=>{
  }
  if(down)keysDown.add(code);else keysDown.delete(code);send({t:'key',code,down})};
 const keyCode=e=>e.code||(e.key&&e.key.length===1?'Key'+e.key.toUpperCase():e.key);
-const releaseKeys=()=>{for(const code of keysDown)send({t:'key',code,down:false});keysDown.clear()};
+const releaseKeys=()=>{for(const code of keysDown)send({t:'key',code,down:false});keysDown.clear();releaseGamepads()};
 const abs=e=>{if(!cfg)return;const r=c.getBoundingClientRect();const sc=Math.min(r.width/cfg.width,r.height/cfg.height);const ox=(r.width-cfg.width*sc)/2,oy=(r.height-cfg.height*sc)/2;const px=(e.clientX-r.left-ox)/sc,py=(e.clientY-r.top-oy)/sc;send({t:'abs',x:Math.max(0,Math.min(cfg.width-1,Math.round(px))),y:Math.max(0,Math.min(cfg.height-1,Math.round(py)))})};
 const lockKeyboard=async()=>{try{await navigator.keyboard?.lock()}catch(_){}};
 c.addEventListener('click',()=>{c.focus();c.requestPointerLock?.();lockKeyboard();ac?.resume()});
@@ -661,11 +765,53 @@ window.addEventListener('blur',releaseKeys);
 window.addEventListener('pagehide',releaseKeys);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)releaseKeys()});
 document.addEventListener('pointerlockchange',()=>{if(!document.pointerLockElement)releaseKeys()});
+const GP_BTN={0:0x130,1:0x131,2:0x134,3:0x133,4:0x136,5:0x137,6:0x138,7:0x139,8:0x13a,9:0x13b,10:0x13d,11:0x13e,12:0x220,13:0x221,14:0x222,15:0x223,16:0x13c};
+const GP_AXIS={0:0x00,1:0x01,2:0x03,3:0x04};
+const gpPrev=new Map();
+function releaseGamepads(){
+ for(const [slot,st] of gpPrev){
+  for(const [code,down] of st.b){if(down)send({t:'gpbtn',slot,code,down:false})}
+  for(const [code,val] of st.a){if(val!==0)send({t:'gpaxis',slot,code,value:0})}
+ }
+ gpPrev.clear();
+}
+function pollGamepads(){
+ if(ws.readyState!==1)return;
+ const pads=navigator.getGamepads?navigator.getGamepads():[];
+ const live=new Set();
+ for(const gp of pads){
+  if(!gp||!gp.connected)continue;
+  const slot=gp.index&7; live.add(slot);
+  let st=gpPrev.get(slot); if(!st){st={b:new Map(),a:new Map()};gpPrev.set(slot,st)}
+  for(let i=0;i<gp.buttons.length;i++){
+   const code=GP_BTN[i]; if(code===undefined)continue;
+   const b=gp.buttons[i]; const down=!!(b&&(b.pressed||b.value>0.5));
+   if(st.b.get(code)!==down){st.b.set(code,down);send({t:'gpbtn',slot,code,down})}
+  }
+  for(const i of Object.keys(GP_AXIS)){
+   const code=GP_AXIS[i]; const v=gp.axes[i]||0;
+   const val=Math.max(-32768,Math.min(32767,Math.round(v*(v<0?32768:32767))));
+   const old=st.a.get(code)||0;
+   if(Math.abs(val-old)>=256||(val===0&&old!==0)){st.a.set(code,val);send({t:'gpaxis',slot,code,value:val})}
+  }
+  for(const [i,code] of [[6,0x02],[7,0x05]]){
+   const b=gp.buttons[i]; const val=Math.round((b?b.value:0)*255); const old=st.a.get(code)||0;
+   if(Math.abs(val-old)>=4){st.a.set(code,val);send({t:'gpaxis',slot,code,value:val})}
+  }
+ }
+ for(const [slot,st] of gpPrev){
+  if(live.has(slot))continue;
+  for(const [code,down] of st.b){if(down)send({t:'gpbtn',slot,code,down:false})}
+  for(const [code,val] of st.a){if(val!==0)send({t:'gpaxis',slot,code,value:0})}
+  gpPrev.delete(slot);
+ }
+}
+const gpTimer=setInterval(pollGamepads,16);
 ws.onmessage=async e=>{
  if(typeof e.data==='string'){
   cfg=JSON.parse(e.data); if(cfg.type==='error'){s.textContent=cfg.message;return}
   if(!('VideoDecoder' in window)){s.textContent='WebCodecs is unavailable. Use HTTPS or localhost (or Chrome --unsafely-treat-insecure-origin-as-secure), and a WebCodecs-capable browser.';return}
-  try{dec=new VideoDecoder({output:f=>{if(c.width!==f.displayWidth){c.width=f.displayWidth;c.height=f.displayHeight}x.drawImage(f,0,0);f.close();s.textContent='arsa web '+cfg.width+'x'+cfg.height},error:err=>{s.textContent='decoder: '+err}});
+  try{try{dec?.close()}catch(_){}dec=new VideoDecoder({output:f=>{if(c.width!==f.displayWidth){c.width=f.displayWidth;c.height=f.displayHeight}x.drawImage(f,0,0);f.close();s.textContent='arsa web '+cfg.width+'x'+cfg.height},error:err=>{s.textContent='decoder: '+err}});
    dec.configure({codec:cfg.codec,description:b64(cfg.description),codedWidth:cfg.width,codedHeight:cfg.height,optimizeForLatency:true,hardwareAcceleration:'prefer-hardware'});s.textContent='connected '+cfg.codec;
   }catch(err){s.textContent='WebCodecs: '+err}
   if(cfg.audio&&!ac){try{ac=new AudioContext({sampleRate:cfg.audio.rate})}catch(err){s.textContent='audio: '+err}}
@@ -675,7 +821,7 @@ ws.onmessage=async e=>{
   else if(kind===1&&ac){try{const a=(data.byteOffset&3)===0?data:data.slice();const f=new Float32Array(a.buffer,a.byteOffset,a.byteLength>>2);const frames=f.length>>1;const b=ac.createBuffer(2,frames,ac.sampleRate);const l=b.getChannelData(0),r=b.getChannelData(1);for(let i=0;i<frames;i++){l[i]=f[i*2];r[i]=f[i*2+1]}const src=ac.createBufferSource();src.buffer=b;src.connect(ac.destination);if(audioAt<ac.currentTime)audioAt=ac.currentTime+0.005;src.start(audioAt);audioAt+=frames/ac.sampleRate}catch(err){s.textContent='audio: '+err}}
  }
 };
-ws.onclose=()=>{releaseKeys();s.textContent='disconnected'};
+ws.onclose=()=>{clearInterval(gpTimer);releaseKeys();s.textContent='disconnected'};
 </script></body></html>"#;
 
 #[cfg(test)]
@@ -713,6 +859,39 @@ mod tests {
     }
 
     #[test]
+    fn gamepad_messages_validate_codes() {
+        match parse_input_json(
+            br#"{"t":"gpbtn","slot":0,"code":304,"down":true}"#,
+        )
+        .unwrap()
+        .unwrap()
+        {
+            InputEvent::GamepadBtn { slot: 0, code, down: true } => {
+                assert_eq!(code, rdma_display_proto::gamepad::BTN_SOUTH);
+            }
+            other => panic!("unexpected gamepad event {other:?}"),
+        }
+        match parse_input_json(
+            br#"{"t":"gpaxis","slot":1,"code":0,"value":-32768}"#,
+        )
+        .unwrap()
+        .unwrap()
+        {
+            InputEvent::GamepadAxis { slot: 1, code, value } => {
+                assert_eq!(code, rdma_display_proto::gamepad::ABS_X);
+                assert_eq!(value, -32768);
+            }
+            other => panic!("unexpected gamepad event {other:?}"),
+        }
+        assert!(parse_input_json(br#"{"t":"gpbtn","slot":0,"code":999,"down":true}"#)
+            .unwrap()
+            .is_none());
+        assert!(parse_input_json(br#"{"t":"gpaxis","slot":8,"code":0,"value":0}"#)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
     fn dropping_web_input_releases_pressed_keys() {
         let (tx, rx) = mpsc::channel();
         let closed = Arc::new(AtomicBool::new(false));
@@ -721,22 +900,48 @@ mod tests {
                 input: Some(tx),
                 keys: HashSet::new(),
                 buttons: HashSet::new(),
+                gp_buttons: HashSet::new(),
+                gp_axes: HashSet::new(),
                 closed: closed.clone(),
             };
             state.apply(InputEvent::Key { code: 0x1d, down: true });
             state.apply(InputEvent::Btn { button: 0, down: true });
+            state.apply(InputEvent::GamepadBtn {
+                slot: 0,
+                code: rdma_display_proto::gamepad::BTN_SOUTH,
+                down: true,
+            });
+            state.apply(InputEvent::GamepadAxis {
+                slot: 0,
+                code: rdma_display_proto::gamepad::ABS_X,
+                value: -1234,
+            });
         }
         let mut released_key = false;
         let mut released_btn = false;
+        let mut released_gp_btn = false;
+        let mut released_gp_axis = false;
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 InputEvent::Key { code: 0x1d, down: false } => released_key = true,
                 InputEvent::Btn { button: 0, down: false } => released_btn = true,
+                InputEvent::GamepadBtn {
+                    code: rdma_display_proto::gamepad::BTN_SOUTH,
+                    down: false,
+                    ..
+                } => released_gp_btn = true,
+                InputEvent::GamepadAxis {
+                    code: rdma_display_proto::gamepad::ABS_X,
+                    value: 0,
+                    ..
+                } => released_gp_axis = true,
                 _ => {}
             }
         }
         assert!(released_key);
         assert!(released_btn);
+        assert!(released_gp_btn);
+        assert!(released_gp_axis);
         assert!(closed.load(Ordering::SeqCst));
     }
 
