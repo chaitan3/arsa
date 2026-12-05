@@ -208,14 +208,8 @@ fn handle_http(stream: &mut TcpStream, backend: &Arc<MediaBackend>) -> Result<()
         }
         let writable = websocket_writable(stream);
         if writable {
-            if let Some(pkt) = audio
-                .as_ref()
-                .and_then(|a| a.take_wait(Duration::from_millis(5)))
-            {
-                let mut frame = Vec::with_capacity(1 + pkt.data.len());
-                frame.push(1);
-                frame.extend_from_slice(&pkt.data);
-                if send_ws(stream, 2, &frame).is_err() {
+            if let Some(pcm) = audio.as_ref().and_then(drain_audio) {
+                if send_audio(stream, &pcm).is_err() {
                     return Ok(());
                 }
             }
@@ -282,6 +276,44 @@ fn send_video(
     frame.extend_from_slice(&packet.timestamp_us.to_le_bytes());
     frame.extend_from_slice(&avcc);
     send_ws(stream, 2, &frame)
+}
+
+/// Drain everything the capture side has queued, up to an 8-packet (40 ms)
+/// batch. Draining one packet per video frame was not enough: capture produces
+/// 200 packets/s while the video loop runs at ~60 Hz, so most audio was
+/// dropped and the browser received a stuttering subset. A bounded batch also
+/// caps the work done between video frames.
+fn drain_audio(mailbox: &rdma_display_audio::capture::Mailbox) -> Option<(u64, Vec<u8>)> {
+    const MAX_BATCH: usize = 8;
+    let cap = MAX_BATCH * rdma_display_audio::wire::PACKET_BYTES;
+    let mut stamp_us = 0u64;
+    let mut pcm = Vec::with_capacity(cap);
+    while pcm.len() < cap {
+        let Some(pkt) = mailbox.take_wait(Duration::ZERO) else {
+            break;
+        };
+        if pcm.is_empty() {
+            stamp_us = pkt.host_unix_us;
+        }
+        pcm.extend_from_slice(&pkt.data);
+    }
+    if pcm.is_empty() {
+        None
+    } else {
+        Some((stamp_us, pcm))
+    }
+}
+
+fn audio_frame(stamp_us: u64, pcm: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(9 + pcm.len());
+    frame.push(1);
+    frame.extend_from_slice(&stamp_us.to_le_bytes());
+    frame.extend_from_slice(pcm);
+    frame
+}
+
+fn send_audio(stream: &mut TcpStream, audio: &(u64, Vec<u8>)) -> std::io::Result<()> {
+    send_ws(stream, 2, &audio_frame(audio.0, &audio.1))
 }
 
 fn read_client_frames(
@@ -738,7 +770,7 @@ const INDEX_HTML: &str = r#"<!doctype html><html><head><meta charset="utf-8"><ti
 <script>
 const c=document.getElementById('c'),x=c.getContext('2d'),s=document.getElementById('s');
 const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
-ws.binaryType='arraybuffer';let dec=null,ts=0,cfg=null,audioCtx=null,audio=null;
+ws.binaryType='arraybuffer';let dec=null,ts=0,cfg=null,audioCtx=null,audioNode=null,audioPending=[];
 const b64=v=>Uint8Array.from(atob(v),b=>b.charCodeAt(0));
 const send=o=>{if(ws.readyState===1)ws.send(JSON.stringify(o))};
 const keysDown=new Set();
@@ -754,56 +786,72 @@ const keyCode=e=>e.code||(e.key&&e.key.length===1?'Key'+e.key.toUpperCase():e.ke
 const releaseKeys=()=>{for(const code of keysDown)send({t:'key',code,down:false});keysDown.clear();releaseGamepads()};
 const abs=e=>{if(!cfg)return;const r=c.getBoundingClientRect();const sc=Math.min(r.width/cfg.width,r.height/cfg.height);const ox=(r.width-cfg.width*sc)/2,oy=(r.height-cfg.height*sc)/2;const px=(e.clientX-r.left-ox)/sc,py=(e.clientY-r.top-oy)/sc;send({t:'abs',x:Math.max(0,Math.min(cfg.width-1,Math.round(px))),y:Math.max(0,Math.min(cfg.height-1,Math.round(py)))})};
 const lockKeyboard=async()=>{try{await navigator.keyboard?.lock()}catch(_){}};
-c.addEventListener('click',()=>{c.focus();c.requestPointerLock?.();lockKeyboard();audioCtx?.resume()});
+c.addEventListener('click',()=>{c.focus();c.requestPointerLock?.();lockKeyboard();resumeAudio()});
 c.addEventListener('pointermove',e=>{if(document.pointerLockElement===c)send({t:'rel',dx:e.movementX,dy:e.movementY});else abs(e)});
-c.addEventListener('pointerdown',e=>{e.preventDefault();send({t:'btn',button:e.button,down:true})});
+c.addEventListener('pointerdown',e=>{e.preventDefault();resumeAudio();send({t:'btn',button:e.button,down:true})});
 c.addEventListener('pointerup',e=>{e.preventDefault();send({t:'btn',button:e.button,down:false})});
 c.addEventListener('contextmenu',e=>e.preventDefault());
 c.addEventListener('wheel',e=>{e.preventDefault();const b=e.deltaY<0?3:4;send({t:'btn',button:b,down:true});send({t:'btn',button:b,down:false})},{passive:false});
-document.addEventListener('keydown',e=>{if(!cfg)return;e.preventDefault();key(keyCode(e),true,e)},{capture:true});
+document.addEventListener('keydown',e=>{resumeAudio();if(!cfg)return;e.preventDefault();key(keyCode(e),true,e)},{capture:true});
 document.addEventListener('keyup',e=>{if(!cfg)return;e.preventDefault();key(keyCode(e),false,e)},{capture:true});
 window.addEventListener('blur',releaseKeys);
 window.addEventListener('pagehide',releaseKeys);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)releaseKeys()});
 document.addEventListener('pointerlockchange',()=>{if(!document.pointerLockElement)releaseKeys()});
-function startAudio(rate){
+function workletProcessor(){
+ class ArsaPcm extends AudioWorkletProcessor{
+  constructor(){
+   super();
+   const rate=sampleRate||48000;
+   this.cap=Math.round(rate*2*2); this.max=Math.round(rate*2*0.25); this.target=Math.round(rate*2*0.025);
+   this.cap+=this.cap&1; this.max+=this.max&1; this.target+=this.target&1;
+   this.buf=new Float32Array(this.cap); this.r=0; this.w=0; this.n=0;
+   this.port.onmessage=e=>{
+    const d=e.data; if(!d||!d.length)return;
+    const len=d.length&~1; if(!len)return;
+    if(len>=this.cap){const s=len-this.cap;for(let i=0;i<this.cap;i++)this.buf[i]=d[s+i];this.r=0;this.w=0;this.n=this.cap;return}
+    if(this.n+len>this.cap){const drop=this.n+len-this.cap;this.r=(this.r+drop)%this.cap;this.n-=drop}
+    for(let i=0;i<len;i++){this.buf[this.w]=d[i];this.w=(this.w+1)%this.cap}
+    this.n+=len;
+    if(this.n>this.max){let drop=this.n-this.target;drop-=drop&1;if(drop>0){this.r=(this.r+drop)%this.cap;this.n-=drop}}
+   };
+  }
+  process(inputs,outputs){
+   const out=outputs[0],l=out[0],r=out[1]||out[0];
+   for(let i=0;i<l.length;i++){
+    if(this.n>=2){l[i]=this.buf[this.r];r[i]=this.buf[(this.r+1)%this.cap];this.r=(this.r+2)%this.cap;this.n-=2}
+    else{l[i]=0;r[i]=0}
+   }
+   return true;
+  }
+ }
+ registerProcessor('arsa-pcm',ArsaPcm);
+}
+const resumeAudio=()=>{if(audioCtx&&audioCtx.state!=='running')audioCtx.resume().catch(()=>{})};
+async function startAudio(rate){
  try{
   audioCtx=new AudioContext({sampleRate:rate});
-  audio={rate,next:0,target:0.020,lo:Infinity,hi:-Infinity,n:0,sources:new Set()};
- }catch(err){s.textContent='audio: '+err}
-}
-function resetAudio(){
- if(!audio)return;
- for(const src of audio.sources){try{src.stop()}catch(_){}}
- audio.sources.clear(); audio.next=0;
+  const url=URL.createObjectURL(new Blob(['('+workletProcessor.toString()+')()'],{type:'application/javascript'}));
+  try{await audioCtx.audioWorklet.addModule(url)}finally{URL.revokeObjectURL(url)}
+  audioNode=new AudioWorkletNode(audioCtx,'arsa-pcm',{numberOfInputs:0,numberOfOutputs:1,outputChannelCount:[2]});
+  audioNode.connect(audioCtx.destination);
+  for(const f of audioPending)audioNode.port.postMessage(f,[f.buffer]);
+  audioPending.length=0;
+ }catch(err){
+  s.textContent='audio: '+err;
+  try{audioCtx?.close()}catch(_){}
+  audioCtx=null; audioNode=null; audioPending.length=0;
+ }
 }
 function playAudio(data,stamp){
- if(!audioCtx||!audio)return;
- if(audioCtx.state==='suspended')audioCtx.resume();
+ if(!audioCtx)return;
+ if(audioCtx.state==='suspended')resumeAudio();
  const a=(data.byteOffset&3)===0?data:data.slice();
+ if(a.byteLength<4)return;
  const f=new Float32Array(a.buffer,a.byteOffset,a.byteLength>>2);
- const frames=f.length>>1; if(!frames)return;
- const transit=Date.now()*1000-stamp;
- if(audio.n===0){audio.lo=transit;audio.hi=transit}
- audio.lo=Math.min(audio.lo,transit); audio.hi=Math.max(audio.hi,transit); audio.n++;
- if(audio.n>=512){
-  const p2p_ms=(audio.hi-audio.lo)/1000;
-  audio.target=Math.max(0.010,Math.min(0.050,(p2p_ms+5)/1000));
-  audio.lo=Infinity; audio.hi=-Infinity; audio.n=0;
- }
- const now=audioCtx.currentTime;
- if(audio.next===0||audio.next<now+0.003||audio.next>now+0.250){
-  if(audio.next>now+0.250)resetAudio();
-  audio.next=now+audio.target;
- }
- const b=audioCtx.createBuffer(2,frames,audio.rate);
- const l=b.getChannelData(0),r=b.getChannelData(1);
- for(let i=0;i<frames;i++){l[i]=f[i*2];r[i]=f[i*2+1]}
- const src=audioCtx.createBufferSource();
- src.buffer=b; src.connect(audioCtx.destination);
- src.onended=()=>audio.sources.delete(src);
- src.start(audio.next); audio.sources.add(src);
- audio.next+=frames/audio.rate;
+ if(!f.length)return;
+ if(audioNode)audioNode.port.postMessage(f,[f.buffer]);
+ else if(audioPending.length<64)audioPending.push(f.slice());
 }
 const GP_BTN={0:0x130,1:0x131,2:0x134,3:0x133,4:0x136,5:0x137,6:0x138,7:0x139,8:0x13a,9:0x13b,10:0x13d,11:0x13e,12:0x220,13:0x221,14:0x222,15:0x223,16:0x13c};
 const GP_AXIS={0:0x00,1:0x01,2:0x03,3:0x04};
@@ -864,7 +912,7 @@ ws.onmessage=async e=>{
   else if(kind===1){try{playAudio(data,stamp)}catch(err){s.textContent='audio: '+err}}
  }
 };
-ws.onclose=()=>{clearInterval(gpTimer);releaseKeys();resetAudio();try{audioCtx?.close()}catch(_){}s.textContent='disconnected'};
+ws.onclose=()=>{clearInterval(gpTimer);releaseKeys();try{audioNode?.disconnect()}catch(_){}try{audioCtx?.close()}catch(_){}s.textContent='disconnected'};
 </script></body></html>"#;
 
 #[cfg(test)]
@@ -986,6 +1034,15 @@ mod tests {
         assert!(released_gp_btn);
         assert!(released_gp_axis);
         assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn audio_frame_carries_kind_and_timestamp() {
+        let stamp = 0x1122_3344_5566_7788u64;
+        let frame = audio_frame(stamp, &[0xaa, 0xbb]);
+        assert_eq!(frame[0], 1);
+        assert_eq!(&frame[1..9], &stamp.to_le_bytes());
+        assert_eq!(&frame[9..], &[0xaa, 0xbb]);
     }
 
     #[test]

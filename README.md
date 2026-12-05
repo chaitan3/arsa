@@ -152,10 +152,11 @@ Capture, encode, audio, and input are owned by one shared media backend; a
 browser acquires it on WebSocket connect and releases it on close. A running
 browser or native display session excludes the other display consumer, and
 frames use a latest-wins mailbox so a slow browser cannot build a queue.
-Binary WebSocket frames carry `[type][unix_us timestamp][payload]`; audio uses
-an adaptive browser jitter buffer and video/web connections are polled for
-writability so a slow link drops stale frames. WebTransport is deferred because
-it requires TLS even when application-level authentication is disabled.
+Binary WebSocket frames carry `[type][unix_us timestamp][payload]`; audio is
+batched from the capture mailbox and played through a single AudioWorklet PCM
+ring buffer, and video/web connections are polled for writability so a slow
+link drops stale frames. WebTransport is deferred because it requires TLS even
+when application-level authentication is disabled.
 
 ```bash
 ./target/release/arsa-server --source drm --web --web-listen 0.0.0.0:4792
