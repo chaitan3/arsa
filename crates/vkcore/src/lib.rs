@@ -381,7 +381,7 @@ impl VkCore {
                     log::info!("[vkcore] skip {name}: missing {missing:?}");
                     continue;
                 }
-                let video_info = match video::select_device(&instance, *pd)? {
+                let video_info = match video::select_device_client(&instance, *pd)? {
                     Some(info) => info,
                     None => {
                         let props = instance.get_physical_device_properties(*pd);

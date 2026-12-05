@@ -312,7 +312,10 @@ pub(crate) unsafe fn image_barrier(
         dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
         image,
         subresource_range: vk::ImageSubresourceRange {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
+            // All images passed through this helper are NV12 video images.
+            // Intel's video driver requires the plane aspects rather than the
+            // generic COLOR aspect on a multi-planar image.
+            aspect_mask: vk::ImageAspectFlags::PLANE_0 | vk::ImageAspectFlags::PLANE_1,
             base_mip_level: 0,
             level_count: 1,
             base_array_layer: 0,

@@ -173,6 +173,24 @@ pub(crate) fn select_device(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
 ) -> Result<Option<VideoDeviceInfo>> {
+    select_device_with_transfer(instance, physical_device, true)
+}
+
+/// Client variant: a video decode queue does not need `TRANSFER` because the
+/// window path decodes directly into a sampleable surface (`decode_surface`).
+/// The server encoder still requires transfer-capable video queues.
+pub(crate) fn select_device_client(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+) -> Result<Option<VideoDeviceInfo>> {
+    select_device_with_transfer(instance, physical_device, false)
+}
+
+fn select_device_with_transfer(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    require_transfer: bool,
+) -> Result<Option<VideoDeviceInfo>> {
     unsafe {
         let exts = instance.enumerate_device_extension_properties(physical_device)?;
         let has = |name: &str| has_ext(&exts, name);
@@ -200,7 +218,7 @@ pub(crate) fn select_device(
             let mut best: Option<(u32, (u32, bool, bool, bool))> = None;
             for (i, family) in families.iter().enumerate() {
                 if !family.flags.contains(queue_flag)
-                    || !family.flags.contains(vk::QueueFlags::TRANSFER)
+                    || (require_transfer && !family.flags.contains(vk::QueueFlags::TRANSFER))
                 {
                     continue;
                 }

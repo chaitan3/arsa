@@ -465,6 +465,17 @@ impl VideoContext {
             .context("device has no video encode queue")
     }
 
+    /// Whether `family` supports transfer commands (needed by the CPU
+    /// readback `decode()` path, but not by `decode_surface()`).
+    pub(crate) fn queue_family_supports_transfer(&self, family: u32) -> bool {
+        unsafe {
+            self.instance
+                .get_physical_device_queue_family_properties(self.physical_device)
+                .get(family as usize)
+                .map_or(false, |q| q.queue_flags.contains(vk::QueueFlags::TRANSFER))
+        }
+    }
+
     /// Queue families an NV12 image must be shared with.
     ///
     /// The image is always used by the video queue, and on a shared `VkCore`

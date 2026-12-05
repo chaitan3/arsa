@@ -982,6 +982,12 @@ impl H264Decoder {
     }
 
     fn submit_decode(&mut self, packet: &[u8], to_surface: bool) -> Result<usize> {
+        if !to_surface {
+            ensure!(
+                self.context.queue_family_supports_transfer(self.queue.family),
+                "this decoder's video queue family has no TRANSFER support; use decode_surface() instead of decode()"
+            );
+        }
         ensure!(!packet.is_empty(), "empty H.264 packet");
         ensure!(
             packet.len() as u64 <= self.src.size,
