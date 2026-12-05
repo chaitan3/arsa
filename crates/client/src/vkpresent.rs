@@ -220,7 +220,7 @@ impl VideoTarget {
                     &[copy],
                 );
             }
-            let to_read: Vec<vk::ImageMemoryBarrier> = dst
+            let mut to_read: Vec<vk::ImageMemoryBarrier> = dst
                 .iter()
                 .map(|&(image, _, _, _, _)| vk::ImageMemoryBarrier {
                     old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -234,6 +234,32 @@ impl VideoTarget {
                     ..Default::default()
                 })
                 .collect();
+            // Restore the decoded image to the layout the decoder records in
+            // `output_layout`. Without this, the next reuse of this DPB slot
+            // starts from a stale SHADER_READ_ONLY layout while the image is
+            // actually still TRANSFER_SRC. NVIDIA tolerates the mismatch;
+            // Intel can decode into an undefined chroma plane.
+            to_read.extend(
+                [vk::ImageAspectFlags::PLANE_0, vk::ImageAspectFlags::PLANE_1].map(|aspect| {
+                    vk::ImageMemoryBarrier {
+                        old_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                        dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                        image: surface.image(),
+                        subresource_range: vk::ImageSubresourceRange {
+                            aspect_mask: aspect,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        },
+                        src_access_mask: vk::AccessFlags::TRANSFER_READ,
+                        dst_access_mask: vk::AccessFlags::SHADER_READ,
+                        ..Default::default()
+                    }
+                }),
+            );
             core.device.cmd_pipeline_barrier(
                 cb,
                 vk::PipelineStageFlags::TRANSFER,
