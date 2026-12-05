@@ -74,6 +74,7 @@ pub struct VideoContext {
     pub(crate) video_decode_queue_device: Option<ash::khr::video_decode_queue::Device>,
     pub(crate) video_encode_queue_device: Option<ash::khr::video_encode_queue::Device>,
     pub(crate) non_coherent_atom_size: u64,
+    pub(crate) video_maintenance2: bool,
     /// Identity YCbCr conversion attached to multi-planar video image views.
     ycbcr_conversion: vk::SamplerYcbcrConversion,
     support: VideoSupport,
@@ -257,6 +258,10 @@ impl VideoContext {
                 .create_device(choice.physical_device, &device_ci, None)
                 .context("vkCreateDevice with video extensions/queues")?;
             let ycbcr_conversion = create_ycbcr_conversion(&device)?;
+            let video_maintenance2 = unsafe {
+                let props = instance.enumerate_device_extension_properties(choice.physical_device)?;
+                has_ext(&props, "VK_KHR_video_maintenance2")
+            };
 
             let decode = match choice.decode_family {
                 Some(family) => Some(VideoQueue {
@@ -320,6 +325,7 @@ impl VideoContext {
                 video_decode_queue_device,
                 video_encode_queue_device,
                 non_coherent_atom_size,
+                video_maintenance2,
                 ycbcr_conversion,
                 support,
             }))
@@ -397,6 +403,7 @@ impl VideoContext {
             };
 
             let ycbcr_conversion = create_ycbcr_conversion(&core.device)?;
+            let video_maintenance2 = core.has_device_ext("VK_KHR_video_maintenance2");
             let video_queue_instance =
                 ash::khr::video_queue::Instance::new(&core.entry, &core.instance);
             let video_queue_device =
@@ -449,6 +456,7 @@ impl VideoContext {
                 video_decode_queue_device,
                 video_encode_queue_device,
                 non_coherent_atom_size: properties.limits.non_coherent_atom_size.max(1),
+                video_maintenance2,
                 ycbcr_conversion,
                 support,
             }))
@@ -457,6 +465,10 @@ impl VideoContext {
 
     pub fn support(&self) -> &VideoSupport {
         &self.support
+    }
+
+    pub(crate) fn video_maintenance2(&self) -> bool {
+        self.video_maintenance2
     }
 
     pub(crate) fn decode_queue(&self) -> Result<&VideoQueue> {

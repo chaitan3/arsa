@@ -501,13 +501,19 @@ impl VkCore {
             if video_info.caps.av1_encode {
                 av1_features.video_encode_av1 = vk::TRUE;
             }
+            let maint2: &'static mut video::PhysicalDeviceVideoMaintenance2FeaturesKHR =
+                Box::leak(Box::new(video::PhysicalDeviceVideoMaintenance2FeaturesKHR {
+                    video_maintenance2: vk::TRUE,
+                    ..Default::default()
+                }));
             feat13.p_next = feat12 as *mut _ as *mut c_void;
             feat12.p_next = feat11 as *mut _ as *mut c_void;
+            maint2.p_next = feat13 as *mut _ as *mut c_void;
             if video_info.caps.av1_encode {
-                av1_features.p_next = feat13 as *mut _ as *mut c_void;
+                av1_features.p_next = maint2 as *mut _ as *mut c_void;
                 feat2.p_next = av1_features as *mut _ as *mut c_void;
             } else {
-                feat2.p_next = feat13 as *mut _ as *mut c_void;
+                feat2.p_next = maint2 as *mut _ as *mut c_void;
             }
 
             let dev_exts = instance.enumerate_device_extension_properties(physical_device)?;
@@ -528,7 +534,7 @@ impl VkCore {
             for n in want_exts {
                 if has_ext(&dev_exts, n) {
                     ext_names.push(leak_cstr(n));
-                } else if n.starts_with("VK_KHR_video") {
+                } else if n.starts_with("VK_KHR_video") && !n.contains("maintenance") {
                     bail!("device advertised {n} but it is missing from the extension list");
                 }
             }
@@ -992,13 +998,19 @@ impl VkCore {
             if video_info.caps.av1_encode {
                 av1_features.video_encode_av1 = vk::TRUE;
             }
+            let maint2: &'static mut video::PhysicalDeviceVideoMaintenance2FeaturesKHR =
+                Box::leak(Box::new(video::PhysicalDeviceVideoMaintenance2FeaturesKHR {
+                    video_maintenance2: vk::TRUE,
+                    ..Default::default()
+                }));
             feat13.p_next = feat12 as *mut _ as *mut c_void;
             feat12.p_next = feat11 as *mut _ as *mut c_void;
+            maint2.p_next = feat13 as *mut _ as *mut c_void;
             if video_info.caps.av1_encode {
-                av1_features.p_next = feat13 as *mut _ as *mut c_void;
+                av1_features.p_next = maint2 as *mut _ as *mut c_void;
                 feat2.p_next = av1_features as *mut _ as *mut c_void;
             } else {
-                feat2.p_next = feat13 as *mut _ as *mut c_void;
+                feat2.p_next = maint2 as *mut _ as *mut c_void;
             }
 
             // ---- device extensions ----
@@ -1019,7 +1031,7 @@ impl VkCore {
             for n in want_exts {
                 if has_ext(&dev_exts, n) {
                     ext_names.push(leak_cstr(n));
-                } else if n.starts_with("VK_KHR_video") {
+                } else if n.starts_with("VK_KHR_video") && !n.contains("maintenance") {
                     bail!("device advertised {n} but it is missing from the extension list");
                 }
             }

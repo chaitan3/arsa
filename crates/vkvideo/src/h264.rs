@@ -314,6 +314,14 @@ impl H264Params {
     }
 }
 
+#[repr(C)]
+struct VideoDecodeH264InlineSessionParametersInfoKHR {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    p_std_sps: *const StdVideoH264SequenceParameterSet,
+    p_std_pps: *const StdVideoH264PictureParameterSet,
+}
+
 struct BitReader<'a> { data: &'a [u8], bit: usize }
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8]) -> Self { Self { data, bit: 0 } }
@@ -1149,7 +1157,18 @@ impl H264Decoder {
             idr_pic_id: 0,
             PicOrderCnt: [0, 0],
         };
+        let inline = VideoDecodeH264InlineSessionParametersInfoKHR {
+            s_type: 1_000_586_001,
+            p_next: std::ptr::null(),
+            p_std_sps: &self.params.sps,
+            p_std_pps: &self.params.pps,
+        };
         let h264_picture = vk::VideoDecodeH264PictureInfoKHR {
+            p_next: if self.context.video_maintenance2() {
+                &inline as *const _ as *const std::ffi::c_void
+            } else {
+                std::ptr::null()
+            },
             p_std_picture_info: &std_picture,
             slice_count: slice_offsets.len() as u32,
             p_slice_offsets: slice_offsets.as_ptr(),
