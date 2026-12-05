@@ -672,7 +672,15 @@ impl H264Encoder {
         let bitstream = self.bitstream.buffer;
         let bitstream_range = self.bitstream_range;
         let session = self.session.handle();
-        let session_params = self.session.params();
+        // With video_maintenance2, FFmpeg passes the actual SPS/PPS inline and
+        // leaves videoSessionParameters null. Intel ANV follows this path;
+        // supplying stale session parameters as well can make it ignore the
+        // inline header and produce an invalid output surface.
+        let session_params = if self.context.video_maintenance2() {
+            vk::VideoSessionParametersKHR::null()
+        } else {
+            self.session.params()
+        };
         let queue = self.queue;
         let width = self.config.width;
         let height = self.config.height;
