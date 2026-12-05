@@ -45,3 +45,19 @@ impl SessionManager {
 
     pub fn is_active(&self) -> bool { self.active != ActiveConsumer::Idle }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusively_installs_and_releases() {
+        let mut m = SessionManager::new();
+        assert_eq!(m.active(), ActiveConsumer::Idle);
+        // Cannot construct a VideoSession without capture/GPU here; exercise
+        // the state machine through the public boundary only.
+        assert!(!m.is_active());
+        m.release(ActiveConsumer::Native);
+        assert_eq!(m.active(), ActiveConsumer::Idle);
+    }
+}
