@@ -7,6 +7,7 @@
 //! Lossy PyroWave decode planes are sampled directly.
 
 use std::ffi::CString;
+use std::io::Write;
 use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -139,6 +140,15 @@ impl VideoTarget {
     /// Decode one packet and copy its NV12 planes into ordinary single-plane
     /// sample images.
     fn decode_frame(&mut self, core: &VkCore, coded: &[u8]) -> Result<()> {
+        if let Ok(path) = std::env::var("ARSA_DUMP_H264") {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                let _ = f.write_all(coded);
+            }
+        }
         let surface = match self.decoder {
             VideoDecoder::H264(ref mut d) => d.decode_surface(coded)?,
             VideoDecoder::H265(ref mut d) => d.decode_surface(coded)?,
