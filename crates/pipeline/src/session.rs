@@ -1,11 +1,15 @@
-//! Minimal shared video session: one capture source feeding one FrameCodec.
+//! Internal capture + encode producer used by [`MediaBackend`].
+//!
+//! This is not a transport adapter. It owns exactly one capture source and one
+//! `FrameCodec`, and returns encoded access units to the backend thread.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{Context, Result};
-use rdma_display_capture::{CaptureEvent, CaptureSource, DmabufScanout, FrameFormat};
+use anyhow::Result;
+use rdma_display_capture::{CaptureEvent, CaptureSource, ScreenSize};
 use rdma_display_codec::Codec;
-use rdma_display_lifecycle::Running;
+use rdma_display_lifecycle::{Running, Stop};
 
 use crate::backend::EncodedVideo;
 use crate::gpu::{Gpu, SharedStaging};
@@ -19,9 +23,19 @@ pub struct VideoSession {
     rx: std::sync::mpsc::Receiver<CaptureEvent>,
     codec: Codec,
     geometry: Option<(u32, u32, u32, usize)>,
+    screen: Arc<ScreenSize>,
+    stop: Stop,
+    out: Vec<u8>,
 }
+
 impl VideoSession {
-    pub fn start(source: Box<dyn CaptureSource>, gpu: Arc<Gpu>, codec: Codec) -> Result<Self> {
+    pub fn start(
+        source: Box<dyn CaptureSource>,
+        gpu: Arc<Gpu>,
+        codec: Codec,
+        screen: Arc<ScreenSize>,
+        stop: Stop,
+    ) -> Result<Self> {
         let (tx, rx) = std::sync::mpsc::channel();
         let source = CaptureSource::spawn(source, tx)?;
         Ok(Self {
@@ -32,33 +46,50 @@ impl VideoSession {
             rx,
             codec,
             geometry: None,
+            screen,
+            stop,
+            out: Vec::new(),
         })
     }
 
-    pub fn next(&mut self, out: &mut [u8]) -> Result<Option<EncodedVideo>> {
+    /// Produce the next encoded access unit. Returns `None` only when the
+    /// source ends or the owning session is being stopped.
+    pub fn next(&mut self) -> Result<Option<EncodedVideo>> {
         loop {
-            let d = match self.rx.recv().context("capture source ended")? {
-                CaptureEvent::Scanout(d, _) => d,
-                CaptureEvent::Disabled => continue,
-                _ => continue,
+            if self.stop.stopped() {
+                return Ok(None);
+            }
+            let d = match self.rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(CaptureEvent::Scanout(d, _)) => d,
+                Ok(CaptureEvent::Disabled) => continue,
+                Ok(_) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
             };
             let f = &d.format;
             let key = (f.width, f.height, f.stride, f.frame_bytes() as usize);
             if self.geometry != Some(key) {
-                if key.3 > out.len() {
-                    anyhow::bail!("web/video frame {} exceeds output {}", key.3, out.len());
-                }
-                self.fc.configure(&self.gpu, &self.staging, self.codec, f.width, f.height, f.stride, key.3)?;
+                self.out.resize(key.3, 0);
+                self.fc.configure(
+                    &self.gpu,
+                    &self.staging,
+                    self.codec,
+                    f.width,
+                    f.height,
+                    f.stride,
+                    key.3,
+                )?;
                 self.geometry = Some(key);
             }
             self.fc.set_scanout(&d)?;
-            let (_, n, _) = self.fc.encode_scanout(0, out)?;
+            let (_, n, _) = self.fc.encode_scanout(0, &mut self.out)?;
             if n == 0 {
                 continue;
             }
+            self.screen.set(f.width, f.height);
             return Ok(Some(EncodedVideo {
                 codec: self.codec.id(),
-                data: out[..n].to_vec(),
+                data: self.out[..n].to_vec(),
                 parameter_sets: self.fc.video_parameter_sets().unwrap_or_default(),
                 keyframe: true,
                 timestamp_us: rdma_display_proto::unix_now_us(),
@@ -74,6 +105,3 @@ impl Drop for VideoSession {
         self.source.stop();
     }
 }
-
-#[allow(dead_code)]
-fn _keep(_: DmabufScanout, _: FrameFormat) {}

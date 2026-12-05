@@ -1,24 +1,19 @@
 //! Phase-2 browser video endpoint: H.264 all-intra over WebSocket + WebCodecs.
+//!
+//! This is a transport adapter only. Capture/encode/audio/input live in the
+//! single `MediaBackend` owned by the server; a browser WebSocket acquires a
+//! `MediaLease`, drains the latest encoded frame, and releases it on close.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use rdma_display_capture::{
-    CaptureEvent, CaptureSource, CaptureSync, InputSink, QemuDbusInput, ScreenSize, UinputSink,
-};
 use rdma_display_codec::Codec;
-use rdma_display_audio::capture::AudioCapture;
+use rdma_display_pipeline::{ActiveConsumer, MediaBackend, MediaConfig};
 use rdma_display_proto::InputEvent;
-
-use crate::build_source;
-use rdma_display_pipeline::{gpu, FrameCodec};
-
-const H264_FRAME_MAX: usize = 64 << 20;
 
 struct WebConfig {
     codec: String,
@@ -27,100 +22,27 @@ struct WebConfig {
     description: Vec<u8>,
 }
 
-struct Mailbox {
-    slot: Mutex<Option<Vec<u8>>>,
-    cv: Condvar,
-}
-
-impl Mailbox {
-    fn new() -> Arc<Self> {
-        Arc::new(Self { slot: Mutex::new(None), cv: Condvar::new() })
-    }
-    fn put(&self, packet: Vec<u8>) {
-        *self.slot.lock().unwrap() = Some(packet);
-        self.cv.notify_one();
-    }
-    fn take(&self, timeout: Duration) -> Option<Vec<u8>> {
-        let mut g = self.slot.lock().unwrap();
-        if g.is_none() {
-            let (ng, _) = self.cv.wait_timeout(g, timeout).unwrap();
-            g = ng;
+/// Bind the browser endpoint. No capture/encode is started here; a `/ws`
+/// connection acquires the shared backend. This keeps an idle `--web` server
+/// from holding the capture/encoder/audio resources and lets a native client
+/// use them while no browser is connected.
+pub fn run_web(listen: &str, backend: Arc<MediaBackend>) -> Result<()> {
+    let listener = TcpListener::bind(listen).with_context(|| format!("bind web {listen}"))?;
+    log::info!("[web] HTTP/WebSocket listening on {listen}");
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let backend = backend.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("web-conn".into())
+            .spawn(move || {
+                let mut stream = stream;
+                if let Err(e) = handle_http(&mut stream, &backend) {
+                    log::debug!("[web] connection ended: {e:#}");
+                }
+            })
+        {
+            log::warn!("[web] connection thread failed: {e}");
         }
-        g.take()
-    }
-}
-
-struct ActiveGuard<'a>(&'a AtomicBool);
-impl Drop for ActiveGuard<'_> {
-    fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); }
-}
-
-/// Run a browser-only capture/encode pipeline. The native server continues to
-/// own its own listener; the two are intentionally independent in phase 2.
-pub fn run_web(
-    source_name: &str,
-    dbus_socket: &Option<String>,
-    console: u32,
-    drm_card: &Option<String>,
-    listen: &str,
-    capture_sync: CaptureSync,
-    web_active: Arc<AtomicBool>,
-    native_active: Arc<AtomicBool>,
-    audio: bool,
-    audio_device: Option<String>,
-) -> Result<()> {
-    let gpu = gpu::Gpu::new().context("web: shared Vulkan GPU")?;
-    let source = build_source(source_name, dbus_socket, console, drm_card, &None, capture_sync)?;
-    let mut session = rdma_display_pipeline::VideoSession::start(source, gpu, Codec::H264)?;
-    let (input_tx, input_rx) = mpsc::channel();
-    let screen = ScreenSize::new();
-    let sink: Box<dyn InputSink> = match source_name {
-        "qemu" => Box::new(QemuDbusInput::new(dbus_socket.clone(), console)),
-        _ => Box::new(UinputSink),
-    };
-    let _input_running = InputSink::spawn(
-        sink,
-        input_rx,
-        screen.clone(),
-        rdma_display_proto::gamepad::RumbleHub::new(),
-    )?;
-    let audio_capture: Option<AudioCapture> = if audio {
-        match crate::start_audio(true, audio_device.as_deref()) {
-            Some(a) => Some(a),
-            None => None,
-        }
-    } else {
-        None
-    };
-    let audio_mailbox = audio_capture.as_ref().map(|a| a.mailbox.clone());
-    let mailbox = Mailbox::new();
-    let mut out = vec![0u8; H264_FRAME_MAX];
-    let mut server = None;
-    while let Some(packet) = session.next(&mut out)? {
-        if server.is_none() {
-            let config = WebConfig::from_h264(
-                &packet.parameter_sets,
-                packet.width,
-                packet.height,
-            )?;
-            log::info!(
-                "[web] H.264 {}x{} description {} bytes; serving {}",
-                packet.width,
-                packet.height,
-                config.description.len(),
-                listen
-            );
-            server = Some(spawn_server(
-                listen.to_string(),
-                config,
-                mailbox.clone(),
-                web_active.clone(),
-                native_active.clone(),
-                input_tx.clone(),
-                audio_mailbox.clone(),
-            )?);
-        }
-        mailbox.put(packet.data);
     }
     Ok(())
 }
@@ -152,44 +74,7 @@ impl WebConfig {
     }
 }
 
-fn spawn_server(
-    listen: String,
-    config: WebConfig,
-    mailbox: Arc<Mailbox>,
-    web_active: Arc<AtomicBool>,
-    native_active: Arc<AtomicBool>,
-    input_tx: mpsc::Sender<InputEvent>,
-    audio: Option<rdma_display_audio::capture::Mailbox>,
-) -> Result<std::thread::JoinHandle<()>> {
-    let listener = TcpListener::bind(&listen).with_context(|| format!("bind web {listen}"))?;
-    log::info!("[web] HTTP/WebSocket listening on {listen}");
-    Ok(std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            if let Err(e) = handle_http(
-                &mut stream,
-                &config,
-                &mailbox,
-                &web_active,
-                &native_active,
-                &input_tx,
-                audio.as_ref(),
-            ) {
-                log::debug!("[web] connection ended: {e:#}");
-            }
-        }
-    }))
-}
-
-fn handle_http(
-    stream: &mut TcpStream,
-    config: &WebConfig,
-    mailbox: &Mailbox,
-    web_active: &AtomicBool,
-    native_active: &AtomicBool,
-    input_tx: &mpsc::Sender<InputEvent>,
-    audio: Option<&rdma_display_audio::capture::Mailbox>,
-) -> Result<()> {
+fn handle_http(stream: &mut TcpStream, backend: &Arc<MediaBackend>) -> Result<()> {
     let mut buf = Vec::with_capacity(8192);
     let mut chunk = [0u8; 2048];
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -219,27 +104,77 @@ fn handle_http(
         return Ok(());
     }
     if path != "/ws" {
-        stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        stream.write_all(
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )?;
         return Ok(());
     }
     let key = lines
-        .find_map(|l| l.strip_prefix("Sec-WebSocket-Key:").or_else(|| l.strip_prefix("sec-websocket-key:")))
+        .find_map(|l| {
+            l.strip_prefix("Sec-WebSocket-Key:")
+                .or_else(|| l.strip_prefix("sec-websocket-key:"))
+        })
         .map(str::trim)
         .context("websocket key missing")?;
-    let accept = base64(&sha1(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes()));
+    let accept = base64(&sha1(
+        format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+    ));
     write!(
         stream,
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
     )?;
-    if native_active.load(Ordering::SeqCst) {
-        let _ = send_ws(stream, 1, br#"{"type":"error","message":"native client is active"}"#);
-        return Ok(());
-    }
-    let _active = ActiveGuard(web_active);
-    web_active.store(true, Ordering::SeqCst);
-    if let Ok(mut reader) = stream.try_clone() {
-        let input_tx = input_tx.clone();
-        std::thread::spawn(move || read_client_frames(&mut reader, &input_tx));
+
+    let lease = match backend.acquire(
+        ActiveConsumer::Browser,
+        MediaConfig {
+            codec: Codec::H264,
+            connector: None,
+            rumble: rdma_display_proto::gamepad::RumbleHub::new(),
+        },
+    ) {
+        Ok(lease) => lease,
+        Err(e) => {
+            let _ = send_ws(
+                stream,
+                1,
+                serde_json::json!({
+                    "type": "error",
+                    "message": format!("{e}"),
+                })
+                .to_string()
+                .as_bytes(),
+            );
+            return Ok(());
+        }
+    };
+    // The backend starts encoding immediately on acquire; wait for the first
+    // access unit so the WebCodecs description is available.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (mut last_seq, packet) = loop {
+        if let Some(frame) = lease.wait_video(0, Duration::from_millis(100)) {
+            break frame;
+        }
+        if Instant::now() >= deadline {
+            let _ = send_ws(
+                stream,
+                1,
+                br#"{"type":"error","message":"no captured frame"}"#,
+            );
+            return Ok(());
+        }
+    };
+    let config = WebConfig::from_h264(&packet.parameter_sets, packet.width, packet.height)?;
+    log::info!(
+        "[web] H.264 {}x{} description {} bytes",
+        packet.width,
+        packet.height,
+        config.description.len()
+    );
+    let audio = lease.audio_mailbox();
+    if let Some(input_tx) = lease.input_sender() {
+        if let Ok(mut reader) = stream.try_clone() {
+            std::thread::spawn(move || read_client_frames(&mut reader, &input_tx));
+        }
     }
     send_ws(stream, 1, serde_json::json!({
         "type": "config",
@@ -249,49 +184,85 @@ fn handle_http(
         "description": base64(&config.description),
         "audio": if audio.is_some() { serde_json::json!({"rate": rdma_display_audio::wire::RATE, "channels": rdma_display_audio::wire::CHANNELS}) } else { serde_json::Value::Null },
     }).to_string().as_bytes())?;
+
+    // Send the frame used to build the config, then only newer frames.
+    send_video(stream, &packet)?;
     loop {
-        if let Some(pkt) = audio.and_then(|a| a.take_wait(Duration::from_millis(5))) {
+        if let Some(pkt) = audio
+            .as_ref()
+            .and_then(|a| a.take_wait(Duration::from_millis(5)))
+        {
             let mut frame = Vec::with_capacity(1 + pkt.data.len());
             frame.push(1);
             frame.extend_from_slice(&pkt.data);
-            if send_ws(stream, 2, &frame).is_err() { return Ok(()); }
+            if send_ws(stream, 2, &frame).is_err() {
+                return Ok(());
+            }
         }
-        if let Some(packet) = mailbox.take(Duration::from_millis(5)) {
-            let avcc = annexb_to_avcc(&packet);
-            let mut frame = Vec::with_capacity(1 + avcc.len());
-            frame.push(0);
-            frame.extend_from_slice(&avcc);
-            if send_ws(stream, 2, &frame).is_err() { return Ok(()); }
+        if let Some((seq, packet)) = lease.wait_video(last_seq, Duration::from_millis(20)) {
+            last_seq = seq;
+            if send_video(stream, &packet).is_err() {
+                return Ok(());
+            }
         }
     }
+}
+
+fn send_video(
+    stream: &mut TcpStream,
+    packet: &rdma_display_pipeline::EncodedVideo,
+) -> std::io::Result<()> {
+    let avcc = annexb_to_avcc(&packet.data);
+    let mut frame = Vec::with_capacity(1 + avcc.len());
+    frame.push(0);
+    frame.extend_from_slice(&avcc);
+    send_ws(stream, 2, &frame)
 }
 
 fn read_client_frames(stream: &mut TcpStream, input: &mpsc::Sender<InputEvent>) {
     loop {
         let mut h = [0u8; 2];
-        if stream.read_exact(&mut h).is_err() { return; }
+        if stream.read_exact(&mut h).is_err() {
+            return;
+        }
         let opcode = h[0] & 0x0f;
         let masked = h[1] & 0x80 != 0;
         let mut len = (h[1] & 0x7f) as u64;
         if len == 126 {
             let mut b = [0u8; 2];
-            if stream.read_exact(&mut b).is_err() { return; }
+            if stream.read_exact(&mut b).is_err() {
+                return;
+            }
             len = u16::from_be_bytes(b) as u64;
         } else if len == 127 {
             let mut b = [0u8; 8];
-            if stream.read_exact(&mut b).is_err() { return; }
+            if stream.read_exact(&mut b).is_err() {
+                return;
+            }
             len = u64::from_be_bytes(b);
         }
-        if len > 64 * 1024 { return; }
-        let mut mask = [0u8; 4];
-        if masked && stream.read_exact(&mut mask).is_err() { return; }
-        let mut p = vec![0u8; len as usize];
-        if stream.read_exact(&mut p).is_err() { return; }
-        if masked {
-            for (i, b) in p.iter_mut().enumerate() { *b ^= mask[i % 4]; }
+        if len > 64 * 1024 {
+            return;
         }
-        if opcode == 8 { return; }
-        if opcode == 1 && handle_input_json(&p, input).is_err() { return; }
+        let mut mask = [0u8; 4];
+        if masked && stream.read_exact(&mut mask).is_err() {
+            return;
+        }
+        let mut p = vec![0u8; len as usize];
+        if stream.read_exact(&mut p).is_err() {
+            return;
+        }
+        if masked {
+            for (i, b) in p.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+        }
+        if opcode == 8 {
+            return;
+        }
+        if opcode == 1 && handle_input_json(&p, input).is_err() {
+            return;
+        }
     }
 }
 
@@ -300,7 +271,10 @@ fn handle_input_json(data: &[u8], input: &mpsc::Sender<InputEvent>) -> Result<()
     let t = v.get("t").and_then(|v| v.as_str()).unwrap_or("");
     let ev = match t {
         "key" => {
-            let code = v.get("code").and_then(|v| v.as_str()).and_then(js_key_to_linux);
+            let code = v
+                .get("code")
+                .and_then(|v| v.as_str())
+                .and_then(js_key_to_linux);
             let down = v.get("down").and_then(|v| v.as_bool()).unwrap_or(false);
             match code {
                 Some(c) => InputEvent::Key { code: c, down },
@@ -327,28 +301,106 @@ fn handle_input_json(data: &[u8], input: &mpsc::Sender<InputEvent>) -> Result<()
 
 fn js_key_to_linux(code: &str) -> Option<u32> {
     let c = match code {
-        "Escape" => 1, "Digit1" => 2, "Digit2" => 3, "Digit3" => 4, "Digit4" => 5,
-        "Digit5" => 6, "Digit6" => 7, "Digit7" => 8, "Digit8" => 9, "Digit9" => 10,
-        "Digit0" => 11, "Minus" => 12, "Equal" => 13, "Backspace" => 14, "Tab" => 15,
-        "KeyQ" => 16, "KeyW" => 17, "KeyE" => 18, "KeyR" => 19, "KeyT" => 20,
-        "KeyY" => 21, "KeyU" => 22, "KeyI" => 23, "KeyO" => 24, "KeyP" => 25,
-        "BracketLeft" => 26, "BracketRight" => 27, "Enter" => 28, "ControlLeft" => 29,
-        "KeyA" => 30, "KeyS" => 31, "KeyD" => 32, "KeyF" => 33, "KeyG" => 34,
-        "KeyH" => 35, "KeyJ" => 36, "KeyK" => 37, "KeyL" => 38, "Semicolon" => 39,
-        "Quote" => 40, "Backquote" => 41, "ShiftLeft" => 42, "Backslash" => 43,
-        "KeyZ" => 44, "KeyX" => 45, "KeyC" => 46, "KeyV" => 47, "KeyB" => 48,
-        "KeyN" => 49, "KeyM" => 50, "Comma" => 51, "Period" => 52, "Slash" => 53,
-        "ShiftRight" => 54, "NumpadMultiply" => 55, "AltLeft" => 56, "Space" => 57,
-        "CapsLock" => 58, "F1" => 59, "F2" => 60, "F3" => 61, "F4" => 62, "F5" => 63,
-        "F6" => 64, "F7" => 65, "F8" => 66, "F9" => 67, "F10" => 68, "F11" => 87,
-        "F12" => 88, "PrintScreen" => 99, "ScrollLock" => 70, "Pause" => 119,
-        "Insert" => 110, "Home" => 102, "PageUp" => 104, "Delete" => 111,
-        "End" => 107, "PageDown" => 109, "ArrowRight" => 106, "ArrowLeft" => 105,
-        "ArrowDown" => 108, "ArrowUp" => 103, "NumLock" => 69, "NumpadDivide" => 98,
-        "NumpadSubtract" => 74, "NumpadAdd" => 78, "NumpadEnter" => 96,
-        "NumpadDecimal" => 83, "Numpad0" => 82, "Numpad1" => 79, "Numpad2" => 80,
-        "Numpad3" => 81, "Numpad4" => 75, "Numpad5" => 76, "Numpad6" => 77,
-        "Numpad7" => 71, "Numpad8" => 72, "Numpad9" => 73, "MetaLeft" => 125,
+        "Escape" => 1,
+        "Digit1" => 2,
+        "Digit2" => 3,
+        "Digit3" => 4,
+        "Digit4" => 5,
+        "Digit5" => 6,
+        "Digit6" => 7,
+        "Digit7" => 8,
+        "Digit8" => 9,
+        "Digit9" => 10,
+        "Digit0" => 11,
+        "Minus" => 12,
+        "Equal" => 13,
+        "Backspace" => 14,
+        "Tab" => 15,
+        "KeyQ" => 16,
+        "KeyW" => 17,
+        "KeyE" => 18,
+        "KeyR" => 19,
+        "KeyT" => 20,
+        "KeyY" => 21,
+        "KeyU" => 22,
+        "KeyI" => 23,
+        "KeyO" => 24,
+        "KeyP" => 25,
+        "BracketLeft" => 26,
+        "BracketRight" => 27,
+        "Enter" => 28,
+        "ControlLeft" => 29,
+        "KeyA" => 30,
+        "KeyS" => 31,
+        "KeyD" => 32,
+        "KeyF" => 33,
+        "KeyG" => 34,
+        "KeyH" => 35,
+        "KeyJ" => 36,
+        "KeyK" => 37,
+        "KeyL" => 38,
+        "Semicolon" => 39,
+        "Quote" => 40,
+        "Backquote" => 41,
+        "ShiftLeft" => 42,
+        "Backslash" => 43,
+        "KeyZ" => 44,
+        "KeyX" => 45,
+        "KeyC" => 46,
+        "KeyV" => 47,
+        "KeyB" => 48,
+        "KeyN" => 49,
+        "KeyM" => 50,
+        "Comma" => 51,
+        "Period" => 52,
+        "Slash" => 53,
+        "ShiftRight" => 54,
+        "NumpadMultiply" => 55,
+        "AltLeft" => 56,
+        "Space" => 57,
+        "CapsLock" => 58,
+        "F1" => 59,
+        "F2" => 60,
+        "F3" => 61,
+        "F4" => 62,
+        "F5" => 63,
+        "F6" => 64,
+        "F7" => 65,
+        "F8" => 66,
+        "F9" => 67,
+        "F10" => 68,
+        "F11" => 87,
+        "F12" => 88,
+        "PrintScreen" => 99,
+        "ScrollLock" => 70,
+        "Pause" => 119,
+        "Insert" => 110,
+        "Home" => 102,
+        "PageUp" => 104,
+        "Delete" => 111,
+        "End" => 107,
+        "PageDown" => 109,
+        "ArrowRight" => 106,
+        "ArrowLeft" => 105,
+        "ArrowDown" => 108,
+        "ArrowUp" => 103,
+        "NumLock" => 69,
+        "NumpadDivide" => 98,
+        "NumpadSubtract" => 74,
+        "NumpadAdd" => 78,
+        "NumpadEnter" => 96,
+        "NumpadDecimal" => 83,
+        "Numpad0" => 82,
+        "Numpad1" => 79,
+        "Numpad2" => 80,
+        "Numpad3" => 81,
+        "Numpad4" => 75,
+        "Numpad5" => 76,
+        "Numpad6" => 77,
+        "Numpad7" => 71,
+        "Numpad8" => 72,
+        "Numpad9" => 73,
+        "MetaLeft" => 125,
         "MetaRight" => 126,
         _ => return None,
     };
@@ -390,7 +442,10 @@ fn annexb_nals(data: &[u8]) -> Vec<&[u8]> {
     }
     let mut out = Vec::new();
     for (k, &(s, _)) in starts.iter().enumerate() {
-        let e = starts.get(k + 1).map(|(_, code)| *code).unwrap_or(data.len());
+        let e = starts
+            .get(k + 1)
+            .map(|(_, code)| *code)
+            .unwrap_or(data.len());
         if e > s {
             out.push(&data[s..e]);
         }
@@ -411,7 +466,13 @@ fn annexb_to_avcc(data: &[u8]) -> Vec<u8> {
 }
 
 fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    let mut h = [
+        0x67452301u32,
+        0xefcdab89,
+        0x98badcfe,
+        0x10325476,
+        0xc3d2e1f0,
+    ];
     let mut msg = data.to_vec();
     let bits = (msg.len() as u64) * 8;
     msg.push(0x80);
@@ -464,11 +525,21 @@ fn base64(data: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
     for c in data.chunks(3) {
-        let n = ((c[0] as u32) << 16) | ((c.get(1).copied().unwrap_or(0) as u32) << 8) | c.get(2).copied().unwrap_or(0) as u32;
+        let n = ((c[0] as u32) << 16)
+            | ((c.get(1).copied().unwrap_or(0) as u32) << 8)
+            | c.get(2).copied().unwrap_or(0) as u32;
         out.push(A[((n >> 18) & 63) as usize] as char);
         out.push(A[((n >> 12) & 63) as usize] as char);
-        out.push(if c.len() > 1 { A[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if c.len() > 2 { A[(n & 63) as usize] as char } else { '=' });
+        out.push(if c.len() > 1 {
+            A[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if c.len() > 2 {
+            A[(n & 63) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -517,8 +588,8 @@ mod tests {
         assert_eq!(
             sha1(b"abc"),
             [
-                0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e,
-                0x25, 0x71, 0x78, 0x50, 0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d,
+                0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50,
+                0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d,
             ]
         );
     }
@@ -530,67 +601,17 @@ mod tests {
 
     #[test]
     fn h264_description_and_avcc() {
-        let header = [0, 0, 0, 1, 0x67, 0x4d, 0x40, 0x34, 0xaa, 0, 0, 1, 0x68, 0xee];
+        let header = [
+            0, 0, 0, 1, 0x67, 0x4d, 0x40, 0x34, 0xaa, 0, 0, 1, 0x68, 0xee,
+        ];
         let cfg = WebConfig::from_h264(&header, 1920, 1080).unwrap();
         assert_eq!(cfg.codec, "avc1.4D4034");
-        assert!(cfg.description.starts_with(&[1, 0x4d, 0x40, 0x34, 0xff, 0xe1, 0, 5, 0x67]));
-        assert_eq!(annexb_to_avcc(&header), vec![0, 0, 0, 5, 0x67, 0x4d, 0x40, 0x34, 0xaa, 0, 0, 0, 2, 0x68, 0xee]);
+        assert!(cfg
+            .description
+            .starts_with(&[1, 0x4d, 0x40, 0x34, 0xff, 0xe1, 0, 5, 0x67]));
+        assert_eq!(
+            annexb_to_avcc(&header),
+            vec![0, 0, 0, 5, 0x67, 0x4d, 0x40, 0x34, 0xaa, 0, 0, 0, 2, 0x68, 0xee]
+        );
     }
-    fn read_frame(stream: &mut TcpStream) -> Vec<u8> {
-        let mut h = [0u8; 2];
-        stream.read_exact(&mut h).unwrap();
-        let mut len = (h[1] & 0x7f) as usize;
-        if len == 126 {
-            let mut b = [0u8; 2];
-            stream.read_exact(&mut b).unwrap();
-            len = u16::from_be_bytes(b) as usize;
-        } else if len == 127 {
-            let mut b = [0u8; 8];
-            stream.read_exact(&mut b).unwrap();
-            len = u64::from_be_bytes(b) as usize;
-        }
-        let mut p = vec![0u8; len];
-        stream.read_exact(&mut p).unwrap();
-        p
-    }
-
-    #[test]
-    fn websocket_serves_config_and_frame() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let header = [0, 0, 0, 1, 0x67, 0x4d, 0x40, 0x34, 0xaa, 0, 0, 1, 0x68, 0xee];
-        let config = WebConfig::from_h264(&header, 320, 240).unwrap();
-        let mailbox = Mailbox::new();
-        let mailbox_for_server = mailbox.clone();
-        let web_active = Arc::new(AtomicBool::new(false));
-        let native_active = Arc::new(AtomicBool::new(false));
-        let (input_tx, _input_rx) = mpsc::channel();
-        let h = std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let _ = handle_http(&mut s, &config, &mailbox_for_server, &web_active, &native_active, &input_tx, None);
-        });
-        let mut c = TcpStream::connect(addr).unwrap();
-        c.write_all(b"GET /ws HTTP/1.1\r\nHost: x\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").unwrap();
-        let mut resp = Vec::new();
-        loop {
-            let mut b = [0u8; 1];
-            c.read_exact(&mut b).unwrap();
-            resp.push(b[0]);
-            if resp.ends_with(b"\r\n\r\n") {
-                break;
-            }
-        }
-        let resp = String::from_utf8_lossy(&resp);
-        assert!(resp.starts_with("HTTP/1.1 101"), "{resp}");
-        let cfg = read_frame(&mut c);
-        assert!(String::from_utf8_lossy(&cfg).contains("\"width\":320"));
-        mailbox.put(header.to_vec());
-        let frame = read_frame(&mut c);
-        assert_eq!(frame[0], 0);
-        assert_eq!(frame[1..5], [0, 0, 0, 5]);
-        drop(c);
-        mailbox.put(header.to_vec());
-        h.join().unwrap();
-    }
-
 }

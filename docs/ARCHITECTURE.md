@@ -67,6 +67,7 @@ arsa/
 │   ├── rdma/         # verbs setup, QP bring-up, slot MRs, WRITE loop, slots
 │   ├── audio/        # PipeWire/Pulse monitor capture + client playback, wire format
 │   ├── lifecycle/    # lazy per-session bring-up/teardown helpers
+│   ├── pipeline/     # shared GPU/FrameCodec + MediaBackend (capture/encode/audio/input owner)
 │   ├── client/       # binary: control handshake, presenter, input, metrics
 │   └── server/       # binary: wires capture → codec → transport + control channel
 ├── docs/             # ARCHITECTURE.md, DEBUG.md
@@ -348,6 +349,24 @@ on the server overrides the client's request (logged). Ids:
 | 3 | `h264` | Vulkan Video hardware all-intra H.264. |
 | 4 | `h265` | Vulkan Video hardware all-intra H.265. |
 | 5 | `av1` | Vulkan Video hardware all-intra AV1 where supported. |
+
+### Shared media backend (`crates/pipeline/src/backend.rs`)
+
+Native H.264/H.265/AV1 and the browser endpoint use one `MediaBackend` per
+server process. It owns the capture source, Vulkan `FrameCodec`, audio capture,
+input sink, geometry, and teardown. Transports are thin adapters:
+
+- native: acquires a lease on control-connect, drains the latest encoded frame,
+  and writes it into the RDMA/TCP slot with the existing slot/credit logic;
+- browser: acquires a lease on `/ws`, sends the latest frame over WebSocket,
+  and releases on close.
+
+The backend publishes a single latest frame (with a sequence number) rather
+than a queue, so a slow consumer drops stale frames instead of adding latency.
+`MediaLease` is exclusive: raw/lossless/PyroWave native sessions reserve the
+same backend without starting its producer, so browser and native display
+consumers can never run at the same time. Audio and input are created and
+stopped with the lease, not by each transport.
 
 ### Lossless (v2)
 

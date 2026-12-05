@@ -22,20 +22,6 @@ use rdma_display_pipeline::gpu::{CachedImage, Gpu};
 const PACKET_BOUNDARY: usize = 4096;
 const PACKET_PADDING: usize = 2000;
 
-/// Map a DRM fourcc to the matching Vulkan format for the scanout content.
-pub(crate) fn fourcc_to_vk(fourcc: u32) -> Option<vk::Format> {
-    Some(match fourcc {
-        // B,G,R,[A/X] in memory
-        0x3432_5258 | 0x3432_5241 | 0x3432_4142 | 0x3432_5842 => vk::Format::B8G8R8A8_UNORM,
-        // R,G,B,[A/X] in memory
-        0x3432_4258 | 0x3432_4241 | 0x3432_4152 | 0x3432_5852 => vk::Format::R8G8B8A8_UNORM,
-        // 10-bit 2101010/1010102
-        0x3033_5258 | 0x3033_5241 => vk::Format::A2R10G10B10_UNORM_PACK32,
-        0x3033_4258 | 0x3033_4241 => vk::Format::A2B10G10R10_UNORM_PACK32,
-        _ => return None,
-    })
-}
-
 pub struct LossyMaterializer {
     budget: usize,
     chroma444: bool,

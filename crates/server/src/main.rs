@@ -23,8 +23,12 @@ use std::sync::mpsc;
 use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
+use rdma_display_pipeline::{
+    gpu, ActiveConsumer, FrameCodec, MediaBackend, MediaConfig, MediaLease,
+};
+#[cfg(test)]
+use rdma_display_pipeline::bgra_to_nv12;
 use rdma_display_proto::{Conn, DisplayMeta};
-use rdma_display_pipeline::{bgra_to_nv12, gpu, FrameCodec, VideoSession};
 use rdma_display_capture::{
     CaptureEvent, CaptureSource, CaptureSync, DrmKmsSource, FrameFormat, FrameMaterializer,
     InputSink, QemuDbusInput, QemuDbusSource, ScreenSize,
@@ -34,10 +38,12 @@ mod direct;
 mod display;
 mod gpu_power;
 mod lossy;
+mod media;
 mod signals;
 mod web;
 
 use gpu_power::GpuPower;
+use media::ServerMediaFactory;
 
 /// Default bind address/port when the user gives only a host (or nothing).
 const DEFAULT_LISTEN: &str = "0.0.0.0:4791";
@@ -489,19 +495,22 @@ fn testcard_fill(bytes: &mut [u8], frame: u64) {
 /// follows the same lifecycle.
 struct SessionWorkers {
     /// None when a fallback eager source (preflight found no geometry) is
-    /// already running and owned by the server.
+    /// already running and owned by the server, or when the shared encoded
+    /// backend owns capture.
     source: Option<rdma_display_capture::Running>,
-    input: rdma_display_capture::Running,
+    /// None when the shared encoded backend owns input injection.
+    input: Option<rdma_display_capture::Running>,
     input_tx: mpsc::Sender<rdma_display_proto::InputEvent>,
 }
 
 impl SessionWorkers {
     fn stop(mut self) {
-        if let Some(s) = self.source.take() {
-            let mut s = s;
+        if let Some(mut s) = self.source.take() {
             s.stop();
         }
-        self.input.stop();
+        if let Some(mut input) = self.input.take() {
+            input.stop();
+        }
     }
 }
 
@@ -948,33 +957,7 @@ fn run_capture(
         // binary is non-dumpable, so shed the caps we don't need here
         drop_caps_for_portal()?;
     }
-    let web_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let session_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if web_enabled {
-        let source_name = source_name.to_string();
-        let dbus_socket = dbus_socket.clone();
-        let drm_card = drm_card.clone();
-        let web_listen = web_listen.to_string();
-        let web_active_for_web = web_active.clone();
-        let native_active_for_web = session_active.clone();
-        let web_audio_device = audio_device.map(str::to_string);
-        std::thread::spawn(move || {
-            if let Err(e) = web::run_web(
-                &source_name,
-                &dbus_socket,
-                console,
-                &drm_card,
-                &web_listen,
-                capture_sync,
-                web_active_for_web,
-                native_active_for_web,
-                audio,
-                web_audio_device,
-            ) {
-                log::error!("[web] pipeline failed: {e:#}");
-            }
-        });
-    }
     // idle/session resource logger (Phase 3 measurement)
     if idle_metrics > 0 {
         spawn_resource_metrics(idle_metrics, session_active.clone());
@@ -1013,6 +996,19 @@ fn run_capture(
     if input_name == "uinput" && source_name == "qemu" {
         bail!("--input uinput injects into the host compositor, but --source qemu captures the guest (use --input qemu)");
     }
+    // One media backend owns capture/encode/audio/input for the whole server.
+    // Native and browser are exclusive consumers of this instance.
+    let factory = ServerMediaFactory {
+        source_name: source_name.to_string(),
+        input_name: input_name.to_string(),
+        dbus_socket: dbus_socket.clone(),
+        console,
+        drm_card: drm_card.clone(),
+        capture_sync,
+        audio,
+        audio_device: audio_device.map(str::to_string),
+    };
+    let backend = MediaBackend::new(gpu.clone(), factory.into_factory());
 
     // compositor output control for the client's resolution request: detect a
     // backend once; the client's request is applied on connect, before capture
@@ -1117,7 +1113,7 @@ fn run_capture(
     // Fallback: if preflight could not read the geometry (rare), keep a source
     // running so the first frame can size the slots on connect; otherwise the
     // source is started lazily per session.
-    let eager_source: Option<rdma_display_capture::Running> = if geometry.is_none() {
+    let mut eager_source: Option<rdma_display_capture::Running> = if geometry.is_none() {
         log::info!("[server] no preflight geometry; capturing eagerly to learn it");
         let source = build_source(
             source_name,
@@ -1135,6 +1131,18 @@ fn run_capture(
 
     let listener = TcpListener::bind(listen)?;
     listener.set_nonblocking(true)?;
+
+    // Start the browser listener only after the startup preflight has finished,
+    // so a browser connection cannot race the probe for the DRM source.
+    if web_enabled {
+        let backend = backend.clone();
+        let listen = web_listen.to_string();
+        std::thread::spawn(move || {
+            if let Err(e) = web::run_web(&listen, backend) {
+                log::error!("[web] endpoint failed: {e:#}");
+            }
+        });
+    }
 
     // Per-session true-zero-copy staging (None = host Vulkan staging fallback).
     // Deliberately NOT cached across sessions: device-local coded buffers are
@@ -1228,7 +1236,9 @@ fn run_capture(
     // codec resolved for the active session (from --codec + the client's
     // preference); the startup `codec` is the fallback used for gl/mat/preflight
     let mut session_codec = codec;
-    let mut video_session: Option<VideoSession> = None;
+    let mut native_lease: Option<MediaLease> = None;
+    let mut legacy_lease: Option<MediaLease> = None;
+    let mut native_last_seq = 0u64;
 
     loop {
         // 0. reap a hung-up client: the control-reader thread signals EOF
@@ -1243,42 +1253,33 @@ fn run_capture(
             }
         }
 
-        // Video sessions use one shared VideoSession owner. This branch keeps
-        // the native transport (slots/credits) but not a second capture or
-        // FrameCodec instance.
-        if session.is_some() && video_session.is_some() {
+        // Encoded video sessions drain the shared backend's latest-frame
+        // mailbox. The native adapter owns only the RDMA slot/pacing path.
+        if session.is_some() && native_lease.is_some() {
             let link = session.as_mut().unwrap();
-            let vs = video_session.as_mut().unwrap();
-            let mut out = vec![0u8; link.frame_bytes()];
-            match vs.next(&mut out) {
-                Ok(Some(packet)) => {
-                    let mut data = Some(packet.data);
-                    let t = rdma_display_proto::unix_now_us();
-                    if let Err(e) = link.send_frame_checked(
-                        |_slot, mem| {
-                            let rdma_display_rdma::SlotMem::Host(dst) = mem else {
-                                anyhow::bail!("video requires host staging")
-                            };
-                            let data = data.take().context("video packet")?;
-                            ensure!(data.len() <= dst.len(), "video packet exceeds slot");
-                            dst[..data.len()].copy_from_slice(&data);
-                            Ok(rdma_display_rdma::FrameFill::host(
-                                true,
-                                data.len(),
-                                rdma_display_proto::MatTimes::ZERO,
-                            ))
-                        },
-                        t,
-                        t,
-                        t,
-                    ) {
-                        log::warn!("[server] video session send failed: {e:#}");
-                        session = None;
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    log::warn!("[server] video session failed: {e:#}");
+            let lease = native_lease.as_ref().unwrap();
+            if let Some((seq, packet)) = lease.wait_video(native_last_seq, std::time::Duration::from_millis(20)) {
+                native_last_seq = seq;
+                let data = &packet.data;
+                let t = rdma_display_proto::unix_now_us();
+                if let Err(e) = link.send_frame_checked(
+                    |_slot, mem| {
+                        let rdma_display_rdma::SlotMem::Host(dst) = mem else {
+                            anyhow::bail!("encoded video requires host staging")
+                        };
+                        ensure!(data.len() <= dst.len(), "video packet exceeds slot");
+                        dst[..data.len()].copy_from_slice(data);
+                        Ok(rdma_display_rdma::FrameFill::host(
+                            true,
+                            data.len(),
+                            rdma_display_proto::MatTimes::ZERO,
+                        ))
+                    },
+                    t,
+                    t,
+                    t,
+                ) {
+                    log::warn!("[server] video session send failed: {e:#}");
                     session = None;
                 }
             }
@@ -1291,7 +1292,6 @@ fn run_capture(
         if session.is_none() {
             if let Some(w) = workers.take() {
                 w.stop();
-                video_session = None;
                 fc.clear_gpu_staging();
                 let _ = gpu_direct.take();
                 let _ = raw_direct.take();
@@ -1323,6 +1323,9 @@ fn run_capture(
                 client_metrics = false;
                 log::info!("[server] session ended; pipeline idle");
             }
+            native_lease = None;
+            let _ = legacy_lease.take();
+            native_last_seq = 0;
             // put the display mode back if a session changed it (also covers a
             // client that requested a change and then never established a
             // session)
@@ -1336,7 +1339,10 @@ fn run_capture(
                 display::disarm_restore();
             }
         }
-        session_active.store(session.is_some(), std::sync::atomic::Ordering::Relaxed);
+        session_active.store(
+            session.is_some() || backend.active() != ActiveConsumer::Idle,
+            std::sync::atomic::Ordering::Relaxed,
+        );
 
         // frame pacing: size the flow-control window from the measured link.
         // Cheap, so recompute every iteration; log on change *and* every 2 s so
@@ -1492,7 +1498,7 @@ fn run_capture(
             let _ = stream.set_read_timeout(None);
             if !tag_ok {
                 log::warn!("[server] connection with no routing tag dropped ({addr})");
-            } else if web_active.load(std::sync::atomic::Ordering::SeqCst) {
+            } else if backend.active() == ActiveConsumer::Browser {
                 log::warn!("[server] native connection dropped while a browser session is active ({addr})");
             } else if tag[0] == rdma_display_audio::wire::TAG_AUDIO {
                 let authed = match *session_secret.lock().unwrap() {
@@ -1505,14 +1511,17 @@ fn run_capture(
                     log::warn!("[audio] unauthenticated connection dropped ({addr})");
                     continue;
                 }
-                match audio_capture.as_ref() {
+                let audio_mbox = native_lease
+                    .as_ref()
+                    .and_then(|l| l.audio_mailbox())
+                    .or_else(|| audio_capture.as_ref().map(|a| a.mailbox.clone()));
+                match audio_mbox {
                     Some(mbox) => {
                         if audio_busy
                             .compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
                             .is_ok()
                         {
                             log::info!("[audio] client stream connected ({addr})");
-                            let mbox = mbox.mailbox.clone();
                             let busy = audio_busy.clone();
                             let audio_seal = if no_encrypt {
                                 None
@@ -1807,55 +1816,88 @@ fn run_capture(
                 if let Some(meta) = geometry.clone().or_else(|| pending_meta.clone()) {
                     let t_connect = std::time::Instant::now();
                     log::info!("client connected: {peer}");
-                    // start the per-session pipeline (source, input, audio)
-                    let (input_tx, input_rx) = mpsc::channel::<rdma_display_proto::InputEvent>();
-                    let sink: Box<dyn InputSink> = match input_name {
-                        "qemu" => Box::new(QemuDbusInput::new(dbus_socket.clone(), console)),
-                        "uinput" => Box::new(rdma_display_capture::UinputSink),
-                        other => bail!("input sink {other:?} not implemented (qemu|uinput)"),
-                    };
-                    let input =
-                        InputSink::spawn(sink, input_rx, screen.clone(), rumble_hub.clone())?;
-                    log::info!("[server] input sink: {input_name}");
+                    // start the per-session pipeline (source, input, audio).
+                    // Encoded video uses the shared backend; raw/lossless keep
+                    // the legacy native pipeline.
                     let is_video = matches!(
                         session_codec,
                         rdma_display_codec::Codec::H264
                             | rdma_display_codec::Codec::H265
                             | rdma_display_codec::Codec::Av1
                     );
-                    let source = if is_video {
-                        let source = build_source(
-                            source_name,
-                            dbus_socket,
-                            console,
-                            drm_card,
-                            &capture_connector,
-                            capture_sync,
-                        )?;
-                        video_session = Some(VideoSession::start(
-                            source,
-                            gpu.clone(),
-                            session_codec,
-                        )?);
-                        None
-                    } else if eager_source.is_some() {
-                        None
+                    let (source, input, input_tx) = if is_video {
+                        // The shared backend owns its own source; stop the
+                        // preflight fallback source if it was left running.
+                        if let Some(mut s) = eager_source.take() {
+                            s.stop();
+                        }
+                        let lease = match backend.acquire(
+                            ActiveConsumer::Native,
+                            MediaConfig {
+                                codec: session_codec,
+                                connector: capture_connector.clone(),
+                                rumble: rumble_hub.clone(),
+                            },
+                        ) {
+                            Ok(lease) => lease,
+                            Err(e) => {
+                                log::warn!("[server] media session refused: {e:#}");
+                                continue;
+                            }
+                        };
+                        let input_tx = match lease.input_sender() {
+                            Some(tx) => tx,
+                            None => {
+                                log::warn!("[server] media backend has no input sink");
+                                continue;
+                            }
+                        };
+                        native_lease = Some(lease);
+                        native_last_seq = 0;
+                        log::info!("[server] encoded video: shared media backend acquired");
+                        (None, None, input_tx)
                     } else {
-                        let source = build_source(
-                            source_name,
-                            dbus_socket,
-                            console,
-                            drm_card,
-                            &capture_connector,
-                            capture_sync,
+                        legacy_lease = match backend.reserve(ActiveConsumer::Native) {
+                            Ok(lease) => Some(lease),
+                            Err(e) => {
+                                log::warn!("[server] media session refused: {e:#}");
+                                continue;
+                            }
+                        };
+                        let (input_tx, input_rx) =
+                            mpsc::channel::<rdma_display_proto::InputEvent>();
+                        let sink: Box<dyn InputSink> = match input_name {
+                            "qemu" => Box::new(QemuDbusInput::new(dbus_socket.clone(), console)),
+                            "uinput" => Box::new(rdma_display_capture::UinputSink),
+                            other => bail!("input sink {other:?} not implemented (qemu|uinput)"),
+                        };
+                        let input = InputSink::spawn(
+                            sink,
+                            input_rx,
+                            screen.clone(),
+                            rumble_hub.clone(),
                         )?;
-                        Some(CaptureSource::spawn(source, tx.clone())?)
+                        log::info!("[server] input sink: {input_name}");
+                        let source = if eager_source.is_some() {
+                            None
+                        } else {
+                            let source = build_source(
+                                source_name,
+                                dbus_socket,
+                                console,
+                                drm_card,
+                                &capture_connector,
+                                capture_sync,
+                            )?;
+                            Some(CaptureSource::spawn(source, tx.clone())?)
+                        };
+                        (source, Some(input), input_tx)
                     };
                     log::info!("[server] capture running");
                     if input_test {
                         spawn_input_test(input_tx.clone())?;
                     }
-                    if audio_capture.is_none() {
+                    if !is_video && audio_capture.is_none() {
                         audio_capture = start_audio(audio, audio_device);
                     }
                     workers = Some(SessionWorkers {
@@ -1979,56 +2021,65 @@ fn run_capture(
                     ) {
                         Ok(mut link) => {
                             log::info!("session up: {slots} slots, {} frame bytes", link.frame_bytes());
-                            // the new client starts with zeroed slots: make
-                            // the current scanout content sendable even
-                            // though the guest hasn't repainted since the
-                            // previous session's last frame
-                            mat.mark_dirty();
-                            // fresh codec reference: the new client's first
-                            // frame must be full (no delta against a frame it
-                            // never received)
-                            fc.configure(
-                                &gpu,
-                                &staging,
+                            // Encoded video is produced by the shared backend,
+                            // not by this legacy materializer/FrameCodec loop.
+                            if !matches!(
                                 session_codec,
-                                meta.width,
-                                meta.height,
-                                meta.stride,
-                                meta.frame_bytes as usize,
-                            )?;
-                            frame_dirty = true;
-                            if let Some(g) = gpu_direct.as_ref() {
-                                fc.set_gpu_staging(&g.buffers(), slot_len);
-                            }
-                            // Raw source dma-buf MRs are per-scanout and only
-                            // augment the host fallback.
-                            if link.transport() == rdma_display_rdma::Transport::Rdma
-                                && materialize == "vk"
-                                && session_codec == rdma_display_codec::Codec::Raw
-                            {
-                                if let Some(pd) = pd {
-                                    log::info!(
-                                        "[server] raw source: trying scanout dma-buf MRs (host copy fallback)"
-                                    );
-                                    raw_direct = Some(direct::RawDirect::new(
-                                        pd,
-                                        slots.saturating_add(2),
-                                    ));
+                                rdma_display_codec::Codec::H264
+                                    | rdma_display_codec::Codec::H265
+                                    | rdma_display_codec::Codec::Av1
+                            ) {
+                                // the new client starts with zeroed slots: make
+                                // the current scanout content sendable even
+                                // though the guest hasn't repainted since the
+                                // previous session's last frame
+                                mat.mark_dirty();
+                                // fresh codec reference: the new client's first
+                                // frame must be full (no delta against a frame it
+                                // never received)
+                                fc.configure(
+                                    &gpu,
+                                    &staging,
+                                    session_codec,
+                                    meta.width,
+                                    meta.height,
+                                    meta.stride,
+                                    meta.frame_bytes as usize,
+                                )?;
+                                frame_dirty = true;
+                                if let Some(g) = gpu_direct.as_ref() {
+                                    fc.set_gpu_staging(&g.buffers(), slot_len);
                                 }
-                            }
-                            // TCP with the Vulkan materializer: send GPU output
-                            // straight from a host staging buffer (the same one
-                            // the encoder writes), sealed in place.
-                            if link.transport() == rdma_display_rdma::Transport::Tcp
-                                && session_codec != rdma_display_codec::Codec::Lossy
-                                && materialize == "vk"
-                            {
-                                if let Some(pts) = mat.bind_staging(1, slot_len) {
-                                    if let Some((ptr, _)) = pts.first() {
-                                        if link.set_tcp_buffer(*ptr, slot_len + 16) {
-                                            log::debug!(
-                                                "[server] TCP video buffer: Vulkan host staging (zero-copy output)"
-                                            );
+                                // Raw source dma-buf MRs are per-scanout and only
+                                // augment the host fallback.
+                                if link.transport() == rdma_display_rdma::Transport::Rdma
+                                    && materialize == "vk"
+                                    && session_codec == rdma_display_codec::Codec::Raw
+                                {
+                                    if let Some(pd) = pd {
+                                        log::info!(
+                                            "[server] raw source: trying scanout dma-buf MRs (host copy fallback)"
+                                        );
+                                        raw_direct = Some(direct::RawDirect::new(
+                                            pd,
+                                            slots.saturating_add(2),
+                                        ));
+                                    }
+                                }
+                                // TCP with the Vulkan materializer: send GPU output
+                                // straight from a host staging buffer (the same one
+                                // the encoder writes), sealed in place.
+                                if link.transport() == rdma_display_rdma::Transport::Tcp
+                                    && session_codec != rdma_display_codec::Codec::Lossy
+                                    && materialize == "vk"
+                                {
+                                    if let Some(pts) = mat.bind_staging(1, slot_len) {
+                                        if let Some((ptr, _)) = pts.first() {
+                                            if link.set_tcp_buffer(*ptr, slot_len + 16) {
+                                                log::debug!(
+                                                    "[server] TCP video buffer: Vulkan host staging (zero-copy output)"
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -2052,6 +2103,12 @@ fn run_capture(
                         }
                         Err(e) => {
                             log::warn!("[server] session setup failed: {e:#}");
+                            native_lease = None;
+                            let _ = legacy_lease.take();
+                            native_last_seq = 0;
+                            if let Some(w) = workers.take() {
+                                w.stop();
+                            }
                             let _ = gpu_direct.take();
                             let _ = raw_direct.take();
                             fc.clear_gpu_staging();

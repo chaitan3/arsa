@@ -1,9 +1,6 @@
 use std::sync::Arc;
 use anyhow::{ensure, Context, Result};
-use rdma_display_capture::DmabufScanout;
-use rdma_display_codec::Geometry;
 use rdma_display_vkcore::ash::vk;
-use rdma_display_vkvideo::{Av1Config, Av1Encoder, H264Config, H264Encoder, H265Config, H265Encoder};
 
 use crate::gpu;
 
@@ -268,7 +265,6 @@ impl FrameCodec {
     }
 
     fn encode_video_scanout(&mut self, out: &mut [u8]) -> Result<usize> {
-        use rdma_display_vkcore::ash::vk;
         let gpu = self.gpu.clone().context("Vulkan Video scanout GPU")?;
         let img = self
             .last_image
@@ -337,7 +333,6 @@ impl FrameCodec {
         if self.vk.is_none() && self.video.is_none() {
             anyhow::bail!("no Vulkan encoder");
         }
-        use rdma_display_vkcore::ash::vk;
         let img = gpu.import(d)?;
         if !matches!(
             img.format,
