@@ -87,7 +87,7 @@ newest_mtime_no_bins() {
 # Keep these in sync with crates/{server,client}/Cargo.toml.
 ROOT_FILES=(Cargo.toml Cargo.lock .cargo/config.toml)
 SERVER_CRATES=(crates/proto crates/capture crates/rdma crates/audio \
-    crates/auth crates/codec crates/vkcore crates/vkcodec crates/vkvideo crates/lifecycle \
+    crates/auth crates/codec crates/vkcore crates/vkcodec crates/vkvideo crates/pipeline crates/lifecycle \
     crates/server)
 CLIENT_CRATES=(crates/proto crates/rdma crates/audio crates/auth \
     crates/codec crates/vkcore crates/vkvideo crates/lifecycle crates/client)

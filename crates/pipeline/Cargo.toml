@@ -1,0 +1,15 @@
+[package]
+name = "rdma-display-pipeline"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+rdma-display-capture = { path = "../capture", default-features = false }
+rdma-display-codec = { path = "../codec" }
+rdma-display-proto.workspace = true
+rdma-display-vkcodec = { path = "../vkcodec" }
+rdma-display-vkcore = { path = "../vkcore" }
+rdma-display-vkvideo = { path = "../vkvideo" }
+anyhow.workspace = true
+log.workspace = true

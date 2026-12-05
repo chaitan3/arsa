@@ -17,7 +17,7 @@ use rdma_display_vkcore::pyrowave::{
     PyrowaveScaledEncodeInfo,
 };
 
-use crate::gpu::{CachedImage, Gpu};
+use rdma_display_pipeline::gpu::{CachedImage, Gpu};
 
 const PACKET_BOUNDARY: usize = 4096;
 const PACKET_PADDING: usize = 2000;

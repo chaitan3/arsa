@@ -15,7 +15,8 @@ use rdma_display_codec::Codec;
 use rdma_display_audio::capture::AudioCapture;
 use rdma_display_proto::InputEvent;
 
-use crate::{build_source, gpu, FrameCodec};
+use crate::build_source;
+use rdma_display_pipeline::{gpu, FrameCodec};
 
 const H264_FRAME_MAX: usize = 64 << 20;
 

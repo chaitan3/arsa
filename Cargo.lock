@@ -2548,6 +2548,20 @@ name = "rdma-display-lifecycle"
 version = "0.1.0"
 
 [[package]]
+name = "rdma-display-pipeline"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log 0.4.34",
+ "rdma-display-capture",
+ "rdma-display-codec",
+ "rdma-display-proto",
+ "rdma-display-vkcodec",
+ "rdma-display-vkcore",
+ "rdma-display-vkvideo",
+]
+
+[[package]]
 name = "rdma-display-proto"
 version = "0.1.0"
 
@@ -2577,6 +2591,7 @@ dependencies = [
  "rdma-display-auth",
  "rdma-display-capture",
  "rdma-display-codec",
+ "rdma-display-pipeline",
  "rdma-display-proto",
  "rdma-display-rdma",
  "rdma-display-vkcodec",
