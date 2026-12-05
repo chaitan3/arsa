@@ -136,6 +136,24 @@ For a QEMU guest instead of the host:
 ./target/release/arsa-server --source qemu --dbus-socket /run/.../dbus.sock
 ```
 
+### Browser client (phase 2)
+
+`arsa-server --web` also starts a browser endpoint on `127.0.0.1:4792` by default
+(override with `--web-listen`). Open:
+
+```text
+http://SERVER:4792/
+```
+
+It serves an H.264 all-intra stream over WebSocket to a WebCodecs/Canvas client.
+This phase has no audio, input forwarding, authentication, or lossless/PyroWave
+support. It is intended for local/LAN testing. The native server still runs in
+parallel; use only one active display consumer while testing.
+
+```bash
+./target/release/arsa-server --source drm --web --web-listen 0.0.0.0:4792
+```
+
 ### Client
 
 ```bash

@@ -1,0 +1,410 @@
+//! Phase-2 browser video endpoint: H.264 all-intra over WebSocket + WebCodecs.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use rdma_display_capture::{CaptureEvent, CaptureSource, CaptureSync};
+use rdma_display_codec::Codec;
+
+use crate::{build_source, gpu, FrameCodec};
+
+const H264_FRAME_MAX: usize = 64 << 20;
+
+struct WebConfig {
+    codec: String,
+    width: u32,
+    height: u32,
+    description: Vec<u8>,
+}
+
+/// Run a browser-only capture/encode pipeline. The native server continues to
+/// own its own listener; the two are intentionally independent in phase 2.
+pub fn run_web(
+    source_name: &str,
+    dbus_socket: &Option<String>,
+    console: u32,
+    drm_card: &Option<String>,
+    listen: &str,
+    capture_sync: CaptureSync,
+) -> Result<()> {
+    let gpu = Arc::new(gpu::Gpu::new().context("web: shared Vulkan GPU")?);
+    let staging: gpu::SharedStaging = Arc::new(std::sync::Mutex::new(None));
+    let (tx, rx) = mpsc::channel();
+    let source = build_source(source_name, dbus_socket, console, drm_card, &None, capture_sync)?;
+    let running = CaptureSource::spawn(source, tx)?;
+    let mut fc = FrameCodec::new();
+    let (frame_tx, frame_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    let mut frame_rx = Some(frame_rx);
+    let mut server = None;
+    let mut geom: Option<(u32, u32, u32, usize)> = None;
+
+    while let Ok(event) = rx.recv() {
+        let d = match event {
+            CaptureEvent::Scanout(d, _) => d,
+            CaptureEvent::Disabled => continue,
+            _ => continue,
+        };
+        let f = &d.format;
+        let frame_bytes = f.frame_bytes() as usize;
+        let key = (f.width, f.height, f.stride, frame_bytes);
+        if geom != Some(key) {
+            fc.configure(
+                &gpu,
+                &staging,
+                Codec::H264,
+                f.width,
+                f.height,
+                f.stride,
+                frame_bytes,
+            )?;
+            let header = fc
+                .video_parameter_sets()
+                .context("web: H.264 encoder has no parameter sets")?;
+            let config = WebConfig::from_h264(&header, f.width, f.height)?;
+            log::info!(
+                "[web] H.264 {}x{} description {} bytes; serving {}",
+                f.width,
+                f.height,
+                config.description.len(),
+                listen
+            );
+            if server.is_none() {
+                server = Some(spawn_server(
+                    listen.to_string(),
+                    config,
+                    frame_rx.take().context("web frame receiver")?,
+                )?);
+            }
+            geom = Some(key);
+        }
+        fc.set_scanout(&d)?;
+        let mut out = vec![0u8; frame_bytes.min(H264_FRAME_MAX)];
+        let (_, n, _) = fc.encode_scanout(0, &mut out)?;
+        if n > 0 && !out[..n].is_empty() {
+            let _ = frame_tx.try_send(out[..n].to_vec());
+        }
+    }
+    drop(running);
+    Ok(())
+}
+
+impl WebConfig {
+    fn from_h264(header: &[u8], width: u32, height: u32) -> Result<Self> {
+        let nals = annexb_nals(header);
+        let sps = nals
+            .iter()
+            .find(|n| n.len() >= 4 && n[0] & 0x1f == 7)
+            .context("H.264 header has no SPS")?;
+        let pps = nals
+            .iter()
+            .find(|n| n.len() >= 2 && n[0] & 0x1f == 8)
+            .context("H.264 header has no PPS")?;
+        let mut d = Vec::with_capacity(8 + sps.len() + pps.len());
+        d.extend_from_slice(&[1, sps[1], sps[2], sps[3], 0xff, 0xe1]);
+        d.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        d.extend_from_slice(sps);
+        d.push(1);
+        d.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+        d.extend_from_slice(pps);
+        Ok(Self {
+            codec: format!("avc1.{:02X}{:02X}{:02X}", sps[1], sps[2], sps[3]),
+            width,
+            height,
+            description: d,
+        })
+    }
+}
+
+fn spawn_server(
+    listen: String,
+    config: WebConfig,
+    frames: mpsc::Receiver<Vec<u8>>,
+) -> Result<std::thread::JoinHandle<()>> {
+    let listener = TcpListener::bind(&listen).with_context(|| format!("bind web {listen}"))?;
+    log::info!("[web] HTTP/WebSocket listening on {listen}");
+    Ok(std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let _ = handle_http(&mut stream, &config, &frames);
+        }
+    }))
+}
+
+fn handle_http(stream: &mut TcpStream, config: &WebConfig, frames: &mpsc::Receiver<Vec<u8>>) -> Result<()> {
+    let mut buf = [0u8; 8192];
+    let n = stream.read(&mut buf)?;
+    if n == 0 {
+        return Ok(());
+    }
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let mut lines = req.lines();
+    let first = lines.next().unwrap_or("");
+    let path = first.split_whitespace().nth(1).unwrap_or("/");
+    if path == "/" || path == "/index.html" {
+        let body = INDEX_HTML.as_bytes();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )?;
+        stream.write_all(body)?;
+        return Ok(());
+    }
+    if path != "/ws" {
+        stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        return Ok(());
+    }
+    let key = lines
+        .find_map(|l| l.strip_prefix("Sec-WebSocket-Key:").or_else(|| l.strip_prefix("sec-websocket-key:")))
+        .map(str::trim)
+        .context("websocket key missing")?;
+    let accept = base64(&sha1(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes()));
+    write!(
+        stream,
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    )?;
+    send_ws(stream, 1, serde_json::json!({
+        "type": "config",
+        "codec": config.codec,
+        "width": config.width,
+        "height": config.height,
+        "description": base64(&config.description),
+    }).to_string().as_bytes())?;
+    loop {
+        match frames.recv_timeout(Duration::from_millis(500)) {
+            Ok(packet) => {
+                let avcc = annexb_to_avcc(&packet);
+                if send_ws(stream, 2, &avcc).is_err() {
+                    return Ok(());
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+    }
+}
+
+fn send_ws(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
+    let mut h = Vec::with_capacity(10);
+    h.push(0x80 | opcode);
+    match payload.len() {
+        0..=125 => h.push(payload.len() as u8),
+        126..=65535 => {
+            h.push(126);
+            h.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        _ => {
+            h.push(127);
+            h.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+    }
+    stream.write_all(&h)?;
+    stream.write_all(payload)?;
+    stream.flush()
+}
+
+fn annexb_nals(data: &[u8]) -> Vec<&[u8]> {
+    let mut starts: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        if i + 4 <= data.len() && data[i..i + 4] == [0, 0, 0, 1] {
+            starts.push((i + 4, i));
+            i += 4;
+        } else if i + 3 <= data.len() && data[i..i + 3] == [0, 0, 1] {
+            starts.push((i + 3, i));
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = Vec::new();
+    for (k, &(s, _)) in starts.iter().enumerate() {
+        let e = starts.get(k + 1).map(|(_, code)| *code).unwrap_or(data.len());
+        if e > s {
+            out.push(&data[s..e]);
+        }
+    }
+    out
+}
+
+fn annexb_to_avcc(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 32);
+    for nal in annexb_nals(data) {
+        out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        out.extend_from_slice(nal);
+    }
+    if out.is_empty() {
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    let mut msg = data.to_vec();
+    let bits = (msg.len() as u64) * 8;
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bits.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a827999),
+                20..=39 => (b ^ c ^ d, 0x6ed9eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdc),
+                _ => (b ^ c ^ d, 0xca62c1d6),
+            };
+            let t = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = t;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, v) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+fn base64(data: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for c in data.chunks(3) {
+        let n = ((c[0] as u32) << 16) | ((c.get(1).copied().unwrap_or(0) as u32) << 8) | c.get(2).copied().unwrap_or(0) as u32;
+        out.push(A[((n >> 18) & 63) as usize] as char);
+        out.push(A[((n >> 12) & 63) as usize] as char);
+        out.push(if c.len() > 1 { A[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if c.len() > 2 { A[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+const INDEX_HTML: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>arsa web</title>
+<style>html,body{margin:0;background:#111;color:#ddd;font:13px sans-serif;height:100%}canvas{display:block;width:100vw;height:100vh;object-fit:contain}#s{position:fixed;left:8px;top:8px}</style>
+</head><body><canvas id="c"></canvas><div id="s">connecting…</div>
+<script>
+const c=document.getElementById('c'),x=c.getContext('2d'),s=document.getElementById('s');
+const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
+ws.binaryType='arraybuffer';let dec=null,ts=0;
+const b64=v=>Uint8Array.from(atob(v),b=>b.charCodeAt(0));
+ws.onmessage=async e=>{
+ if(typeof e.data==='string'){
+  const cfg=JSON.parse(e.data); if(cfg.type==='error'){s.textContent=cfg.message;return}
+  try{dec=new VideoDecoder({output:f=>{if(c.width!==f.displayWidth){c.width=f.displayWidth;c.height=f.displayHeight}x.drawImage(f,0,0);f.close();s.textContent='arsa web '+cfg.width+'x'+cfg.height},error:err=>{s.textContent='decoder: '+err}});
+   dec.configure({codec:cfg.codec,description:b64(cfg.description),codedWidth:cfg.width,codedHeight:cfg.height,optimizeForLatency:true,hardwareAcceleration:'prefer-hardware'});s.textContent='connected '+cfg.codec;
+  }catch(err){s.textContent='WebCodecs: '+err}
+ }else{
+  if(!dec)return;const data=new Uint8Array(e.data);dec.decode(new EncodedVideoChunk({type:'key',timestamp:++ts,data}));
+ }
+};
+ws.onclose=()=>s.textContent='disconnected';
+</script></body></html>"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha1_known_vector() {
+        assert_eq!(
+            sha1(b"abc"),
+            [
+                0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e,
+                0x25, 0x71, 0x78, 0x50, 0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d,
+            ]
+        );
+    }
+
+    #[test]
+    fn base64_known_vector() {
+        assert_eq!(base64(b"hello"), "aGVsbG8=");
+    }
+
+    #[test]
+    fn h264_description_and_avcc() {
+        let header = [0, 0, 0, 1, 0x67, 0x4d, 0x40, 0x34, 0xaa, 0, 0, 1, 0x68, 0xee];
+        let cfg = WebConfig::from_h264(&header, 1920, 1080).unwrap();
+        assert_eq!(cfg.codec, "avc1.4D4034");
+        assert!(cfg.description.starts_with(&[1, 0x4d, 0x40, 0x34, 0xff, 0xe1, 0, 5, 0x67]));
+        assert_eq!(annexb_to_avcc(&header), vec![0, 0, 0, 5, 0x67, 0x4d, 0x40, 0x34, 0xaa, 0, 0, 0, 2, 0x68, 0xee]);
+    }
+    fn read_frame(stream: &mut TcpStream) -> Vec<u8> {
+        let mut h = [0u8; 2];
+        stream.read_exact(&mut h).unwrap();
+        let mut len = (h[1] & 0x7f) as usize;
+        if len == 126 {
+            let mut b = [0u8; 2];
+            stream.read_exact(&mut b).unwrap();
+            len = u16::from_be_bytes(b) as usize;
+        } else if len == 127 {
+            let mut b = [0u8; 8];
+            stream.read_exact(&mut b).unwrap();
+            len = u64::from_be_bytes(b) as usize;
+        }
+        let mut p = vec![0u8; len];
+        stream.read_exact(&mut p).unwrap();
+        p
+    }
+
+    #[test]
+    fn websocket_serves_config_and_frame() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let header = [0, 0, 0, 1, 0x67, 0x4d, 0x40, 0x34, 0xaa, 0, 0, 1, 0x68, 0xee];
+        let config = WebConfig::from_h264(&header, 320, 240).unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = handle_http(&mut s, &config, &rx);
+        });
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.write_all(b"GET /ws HTTP/1.1\r\nHost: x\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").unwrap();
+        let mut resp = Vec::new();
+        loop {
+            let mut b = [0u8; 1];
+            c.read_exact(&mut b).unwrap();
+            resp.push(b[0]);
+            if resp.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let resp = String::from_utf8_lossy(&resp);
+        assert!(resp.starts_with("HTTP/1.1 101"), "{resp}");
+        let cfg = read_frame(&mut c);
+        assert!(String::from_utf8_lossy(&cfg).contains("\"width\":320"));
+        tx.send(header.to_vec()).unwrap();
+        let frame = read_frame(&mut c);
+        assert_eq!(frame[..4], [0, 0, 0, 5]);
+        drop(c);
+        drop(tx);
+        h.join().unwrap();
+    }
+
+}

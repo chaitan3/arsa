@@ -35,6 +35,7 @@ mod gpu;
 mod gpu_power;
 mod lossy;
 mod signals;
+mod web;
 
 use gpu_power::GpuPower;
 
@@ -119,6 +120,9 @@ fn main() -> Result<()> {
     let mut idle_metrics: u64 = 0;
     // -v/--verbose: debug-level logging for our crates
     let mut verbose = false;
+    // Phase-2 browser endpoint (H.264 over WebSocket/WebCodecs).
+    let mut web = false;
+    let mut web_listen = "127.0.0.1:4792".to_string();
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -215,6 +219,8 @@ fn main() -> Result<()> {
             "--idle-metrics" => {
                 idle_metrics = args.next().expect("--idle-metrics needs a value").parse()?
             }
+            "--web" => web = true,
+            "--web-listen" => web_listen = args.next().expect("--web-listen needs a value"),
             "-v" | "--verbose" => verbose = true,
             "--help" | "-h" => {
                 println!("usage: arsa-server [ADDR[:PORT]] [--mode capture|testcard] [--device mlx5_0] [--listen 0.0.0.0:4791] [--frame-slots 5] [--fps N]\n  \
@@ -304,7 +310,7 @@ capture: --source qemu|drm (qemu = QEMU dbus-display, the guest; drm = KMS captu
             &materialize, &listen, slots, fps, input_test,
             capture_sync, audio, audio_device.as_deref(), codec, codec_auto, lossy_mbps,
             lossy_chroma444, &display_control, display_output.as_deref(), idle_metrics, pace,
-            no_encrypt,
+            no_encrypt, web, &web_listen,
         ),
         other => bail!("mode {other:?} not implemented yet"),
     }
@@ -929,6 +935,8 @@ fn run_capture(
     idle_metrics: u64,
     pace: Pace,
     no_encrypt: bool,
+    web_enabled: bool,
+    web_listen: &str,
 ) -> Result<()> {
     if source_name == "drm" && materialize != "vk" && codec != rdma_display_codec::Codec::Lossy {
         bail!("--source drm requires --materialize vk (KMS capture is dmabuf-only)");
@@ -937,6 +945,24 @@ fn run_capture(
         // the portal identifies the caller via /proc/<pid>/root; a setcap'd
         // binary is non-dumpable, so shed the caps we don't need here
         drop_caps_for_portal()?;
+    }
+    if web_enabled {
+        let source_name = source_name.to_string();
+        let dbus_socket = dbus_socket.clone();
+        let drm_card = drm_card.clone();
+        let web_listen = web_listen.to_string();
+        std::thread::spawn(move || {
+            if let Err(e) = web::run_web(
+                &source_name,
+                &dbus_socket,
+                console,
+                &drm_card,
+                &web_listen,
+                capture_sync,
+            ) {
+                log::error!("[web] pipeline failed: {e:#}");
+            }
+        });
     }
     // idle/session resource logger (Phase 3 measurement)
     let session_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2423,6 +2449,14 @@ impl FrameCodec {
         self.first = true;
         self.scanout = false;
         self.frame_bytes = 0;
+    }
+
+    fn video_parameter_sets(&self) -> Option<Vec<u8>> {
+        match self.video.as_ref()? {
+            VideoEncoder::H264(e) => Some(e.parameter_sets().to_vec()),
+            VideoEncoder::H265(e) => Some(e.parameter_sets().to_vec()),
+            VideoEncoder::Av1(e) => Some(e.parameter_sets().to_vec()),
+        }
     }
 
     fn configure(
