@@ -16,6 +16,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::net::TcpStream;
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -1639,9 +1640,12 @@ impl ServerLink {
 fn spawn_control_reader(
     stream: TcpStream,
     open: Option<std::sync::Arc<std::sync::Mutex<rdma_display_auth::Open>>>,
-) -> mpsc::Receiver<ControlEvent> {
+) -> (mpsc::Receiver<ControlEvent>, std::sync::Arc<AtomicBool>) {
     let (tx, rx) = mpsc::channel::<ControlEvent>();
-    let _ = std::thread::Builder::new()
+    let closed = std::sync::Arc::new(AtomicBool::new(false));
+    let reader_closed = closed.clone();
+    let spawn_closed = closed.clone();
+    if std::thread::Builder::new()
         .name("ctrl-reader".into())
         .spawn(move || {
             let mut conn = match open {
@@ -1680,6 +1684,11 @@ fn spawn_control_reader(
                             break;
                         }
                     }
+                    Ok(proto::Message::Bye(code)) => {
+                        log::info!("[rdma] server closed the session (app exit code {code})");
+                        reader_closed.store(true, Ordering::SeqCst);
+                        break;
+                    }
                     Ok(other) => {
                         log::warn!("[rdma] unexpected client control message {other:?}");
                     }
@@ -1689,12 +1698,17 @@ fn spawn_control_reader(
                         {
                             log::debug!("[rdma] client control channel error: {e}");
                         }
+                        reader_closed.store(true, Ordering::SeqCst);
                         break;
                     }
                 }
             }
-        });
-    rx
+        })
+        .is_err()
+    {
+        spawn_closed.store(true, Ordering::SeqCst);
+    }
+    (rx, closed)
 }
 
 /// Client-side receive slot memory. One contiguous host allocation holds all
@@ -1833,6 +1847,9 @@ pub struct ClientLink {
     host_slots: std::sync::Arc<ClientSlotMemory>,
     /// server→client control events (Stamps, Pongs) from the reader thread
     ctrl_rx: mpsc::Receiver<ControlEvent>,
+    /// set by the control reader on `Bye` or EOF, so the client loop can exit
+    /// even when the display is static and no frame arrives
+    ctrl_closed: std::sync::Arc<AtomicBool>,
     transport: Transport,
     /// bytes moved by the most recently returned frame (the RDMA WRITE / TCP
     /// payload length) — the actual wire transfer, for the bandwidth display
@@ -2148,6 +2165,11 @@ impl ClientLink {
         let host_slots = std::sync::Arc::new(ClientSlotMemory::new(slot_len, slots, headroom)?);
 
         let video_reader = std::sync::Arc::new(VideoReaderStats::default());
+        // A second control-stream clone for the TCP path. The RDMA path spawns
+        // its control reader inside its arm after the Ready exchange; the TCP
+        // path has no further handshake reads and spawns it below the match.
+        let tcp_reader_stream = reader_stream.try_clone().context("clone control stream for TCP reader")?;
+        let tcp_ctrl_open = ctrl_open.clone();
         let video_open = if encrypt {
             let key = rdma_display_auth::derive_stream_key(
                 &session_secret,
@@ -2192,6 +2214,7 @@ impl ClientLink {
                     Message::Ready => {}
                     other => anyhow::bail!("expected Ready, got {other:?}"),
                 }
+                let (ctrl_rx, ctrl_closed) = spawn_control_reader(reader_stream, ctrl_open);
                 let rx = Rx::Rdma {
                     qp,
                     recv_cq,
@@ -2207,7 +2230,8 @@ impl ClientLink {
                     mode_reply: mode_reply.clone(),
                     rx,
                     host_slots: host_slots.clone(),
-                    ctrl_rx: spawn_control_reader(reader_stream, ctrl_open),
+                    ctrl_rx,
+                    ctrl_closed,
                     transport,
                     last_rx_bytes: 0,
                     video_reader: video_reader.clone(),
@@ -2242,6 +2266,7 @@ impl ClientLink {
             }
         };
 
+        let (ctrl_rx, ctrl_closed) = spawn_control_reader(tcp_reader_stream, tcp_ctrl_open);
         Ok(ClientLink {
             conn,
             meta,
@@ -2252,7 +2277,8 @@ impl ClientLink {
             mode_reply,
             rx,
             host_slots,
-            ctrl_rx: spawn_control_reader(reader_stream, ctrl_open),
+            ctrl_rx,
+            ctrl_closed,
             transport,
             last_rx_bytes: 0,
             video_reader,
@@ -2277,11 +2303,21 @@ impl ClientLink {
     /// so nothing will overwrite the slot in between.
     pub fn next_frame(&mut self) -> Result<(u64, usize)> {
         loop {
+            if self.server_gone() {
+                anyhow::bail!("server closed the session");
+            }
             if let Some(f) = self.try_next_frame()? {
                 return Ok(f);
             }
             std::thread::sleep(Duration::from_micros(50));
         }
+    }
+
+    /// Whether the server closed the control channel (Bye or EOF). Call this
+    /// in the client loop: the server can end a session while the screen is
+    /// static, so no frame error would otherwise be observed.
+    pub fn server_gone(&self) -> bool {
+        self.ctrl_closed.load(Ordering::Relaxed)
     }
 
     /// Non-blocking variant: `Ok(None)` if no completion is ready. The

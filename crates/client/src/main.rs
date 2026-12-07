@@ -436,6 +436,10 @@ fn main() -> Result<()> {
                 break;
             }
         }
+        if link.server_gone() {
+            log::info!("[client] server closed the session, ending");
+            break;
+        }
         if let Some((renderer, p)) = presenter.as_mut() {
             // Dispatch Wayland events (input callbacks, configure) BEFORE the
             // blocking present, so a keystroke is handed to the input thread
