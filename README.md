@@ -174,10 +174,7 @@ The web player has a compact bottom-right control strip and these shortcuts:
 
 `Esc` is browser-controlled: it releases pointer lock and may exit fullscreen.
 The **Metrics** overlay shows resolution/codec, FPS, decode time, decoder queue,
-received bitrate, frame count, audio state, and WebSocket buffering. WebCodecs
-decode and canvas drawing run in a dedicated worker with `OffscreenCanvas`, so
-pointer/keyboard handling stays on the main thread and is not queued behind
-1080p frame drawing.
+received bitrate, frame count, audio state, and WebSocket buffering.
 
 ```bash
 ./target/release/arsa-server --source drm --web --web-listen 0.0.0.0:4792

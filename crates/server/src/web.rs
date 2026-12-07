@@ -791,13 +791,12 @@ canvas{display:block;width:100vw;height:100vh;object-fit:contain;background:#000
  <button id="bend" title="End session (Ctrl+Alt+Q)">End</button>
 </div>
 <script>
-const c=document.getElementById('c'),s=document.getElementById('s'),m=document.getElementById('m'),ui=document.getElementById('ui');
+const c=document.getElementById('c'),x=c.getContext('2d'),s=document.getElementById('s'),m=document.getElementById('m'),ui=document.getElementById('ui');
 const bcap=document.getElementById('bcap'),bfs=document.getElementById('bfs'),bst=document.getElementById('bst'),bau=document.getElementById('bau'),bend=document.getElementById('bend');
 const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
 ws.binaryType='arraybuffer';
-let cfg=null,audioCtx=null,audioNode=null,gainNode=null,audioPending=[],muted=false,metricsOn=false,ended=false,captureOn=false;
-let videoWorker=null,vstats={fps:0,decodeMs:0,queue:0,frames:0};
-let statBytes=0,lastStats=performance.now(),rxKbps=0,statusTimer=0;
+let dec=null,cfg=null,audioCtx=null,audioNode=null,gainNode=null,audioPending=[],muted=false,metricsOn=false,ended=false,captureOn=false;
+let framesTotal=0,statFrames=0,statBytes=0,lastStats=performance.now(),fps=0,rxKbps=0,decodeMs=0,statusTimer=0;
 function status(text,sticky=false,err=false){
  s.textContent=text;s.classList.toggle('err',!!err);s.classList.add('show');
  clearTimeout(statusTimer);if(!sticky)statusTimer=setTimeout(()=>s.classList.remove('show'),2400);
@@ -839,13 +838,12 @@ async function toggleFullscreen(){
   else await document.documentElement.requestFullscreen();
  }catch(err){status('fullscreen: '+err,true,true)}
 }
-function toggleMetrics(){metricsOn=!metricsOn;if(metricsOn){lastStats=performance.now();statBytes=0}updateMetrics();updateControls();status(metricsOn?'metrics on':'metrics off')}
+function toggleMetrics(){metricsOn=!metricsOn;updateMetrics();updateControls();status(metricsOn?'metrics on':'metrics off')}
 function setMuted(v){muted=v;if(gainNode)gainNode.gain.value=muted?0:1;updateControls();status(muted?'audio muted':'audio on')}
 function endSession(){
  if(ended)return;ended=true;
  try{if(document.pointerLockElement)document.exitPointerLock()}catch(_){}
  try{ws.close(1000,'client ended')}catch(_){}
- try{videoWorker?.terminate()}catch(_){}
  try{audioNode?.disconnect()}catch(_){}
  try{audioCtx?.close()}catch(_){}
  status('ending session…',true);
@@ -896,71 +894,6 @@ bfs.onclick=toggleFullscreen;
 bst.onclick=toggleMetrics;
 bau.onclick=()=>setMuted(!muted);
 bend.onclick=endSession;
-
-// WebCodecs decode and canvas drawing live in a dedicated worker. The main
-// thread keeps pointer/keyboard/WebSocket handling and the audio worklet, so
-// Firefox's pointer events are no longer queued behind 1080p frame drawing.
-function videoWorkerMain(){
- let canvas=null,ctx=null,dec=null;
- let frames=0,statFrames=0,lastStats=performance.now(),fps=0,decodeMs=0;
- const fail=message=>self.postMessage({type:'error',message});
- function postStats(){
-  const now=performance.now(),dt=(now-lastStats)/1000;
-  if(dt>0)fps=statFrames/dt;
-  statFrames=0;lastStats=now;
-  self.postMessage({type:'stats',fps,decodeMs,queue:dec?dec.decodeQueueSize:0,frames});
- }
- self.onmessage=e=>{
-  const message=e.data;
-  if(message.type==='canvas'){
-   canvas=message.canvas;
-   ctx=canvas?canvas.getContext('2d'):null;
-   if(!ctx)fail('video worker: no 2d context');
-   return;
-  }
-  if(message.type==='config'){
-   try{if(dec)dec.close()}catch(_){}
-   dec=null;
-   if(canvas){canvas.width=message.width;canvas.height=message.height}
-   try{
-    dec=new VideoDecoder({
-     output:f=>{
-      if(!ctx){f.close();return}
-      if(canvas.width!==f.displayWidth){canvas.width=f.displayWidth;canvas.height=f.displayHeight}
-      ctx.drawImage(f,0,0);
-      const lat=(performance.now()*1000-f.timestamp)/1000;
-      if(lat>=0&&lat<1000)decodeMs=decodeMs?decodeMs*0.9+lat*0.1:lat;
-      f.close();frames++;statFrames++;
-     },
-     error:err=>fail('decoder: '+(err&&err.message||err))
-    });
-    dec.configure({codec:message.codec,description:message.description,codedWidth:message.width,codedHeight:message.height,optimizeForLatency:true,hardwareAcceleration:'prefer-hardware'});
-    postStats();
-   }catch(err){dec=null;fail('WebCodecs: '+(err&&err.message||err))}
-   return;
-  }
-  if(message.type==='frame'){
-   if(!dec)return;
-   try{
-    dec.decode(new EncodedVideoChunk({type:'key',timestamp:Math.round(performance.now()*1000),data:new Uint8Array(message.buffer,message.offset,message.length)}));
-   }catch(err){fail('decode: '+(err&&err.message||err))}
-  }
- };
- setInterval(postStats,500);
-}
-try{
- if(!('Worker' in window)||!c.transferControlToOffscreen)throw new Error('OffscreenCanvas worker unavailable');
- const off=c.transferControlToOffscreen();
- const url=URL.createObjectURL(new Blob(['('+videoWorkerMain.toString()+')()'],{type:'application/javascript'}));
- try{videoWorker=new Worker(url)}finally{URL.revokeObjectURL(url)}
- videoWorker.onmessage=e=>{
-  const message=e.data;
-  if(message.type==='stats')vstats=message;
-  else if(message.type==='error')status(message.message,true,true);
- };
- videoWorker.onerror=e=>status('video worker: '+(e.message||'error'),true,true);
- videoWorker.postMessage({type:'canvas',canvas:off},[off]);
-}catch(err){status('video worker: '+(err&&err.message||err),true,true)}
 
 function workletProcessor(){
  class ArsaPcm extends AudioWorkletProcessor{
@@ -1020,11 +953,11 @@ function playAudio(data,stamp){
 function updateMetrics(){
  if(!metricsOn){m.classList.remove('show');return}
  const now=performance.now(),dt=(now-lastStats)/1000;
- if(dt>0)rxKbps=statBytes*8/1000/dt;
- statBytes=0;lastStats=now;
+ if(dt>0){fps=statFrames/dt;rxKbps=statBytes*8/1000/dt}
+ statFrames=0;statBytes=0;lastStats=now;
  const res=cfg?cfg.width+'x'+cfg.height:'?',codec=cfg?cfg.codec:'?';
- const q=vstats.queue??'-';
- m.textContent='arsa web\n'+res+'  '+codec+'\nfps '+(vstats.fps||0).toFixed(1)+'   decode '+(vstats.decodeMs?vstats.decodeMs.toFixed(2):'-')+' ms   queue '+q+'\nrx '+rxKbps.toFixed(0)+' kbps   frames '+(vstats.frames||0)+'\naudio '+(audioCtx?audioCtx.state:'off')+(muted?' (muted)':'')+'\nws buffered '+(ws.bufferedAmount||0)+' B';
+ const q=dec?dec.decodeQueueSize:'-';
+ m.textContent='arsa web\n'+res+'  '+codec+'\nfps '+fps.toFixed(1)+'   decode '+(decodeMs?decodeMs.toFixed(2):'-')+' ms   queue '+q+'\nrx '+rxKbps.toFixed(0)+' kbps   frames '+framesTotal+'\naudio '+(audioCtx?audioCtx.state:'off')+(muted?' (muted)':'')+'\nws buffered '+(ws.bufferedAmount||0)+' B';
  m.classList.add('show');
 }
 setInterval(updateMetrics,500);
@@ -1074,10 +1007,19 @@ ws.onmessage=async e=>{
  if(typeof e.data==='string'){
   cfg=JSON.parse(e.data);if(cfg.type==='error'){status(cfg.message,true,true);return}
   if(!('VideoDecoder' in window)){status('WebCodecs is unavailable. Use HTTPS or localhost (or Chrome --unsafely-treat-insecure-origin-as-secure), and a WebCodecs-capable browser.',true,true);return}
-  if(!videoWorker){status('video worker unavailable',true,true);return}
   try{
-   const description=b64(cfg.description);
-   videoWorker.postMessage({type:'config',codec:cfg.codec,width:cfg.width,height:cfg.height,description},[description.buffer]);
+   try{dec?.close()}catch(_){}
+   dec=new VideoDecoder({
+    output:f=>{
+     if(c.width!==f.displayWidth){c.width=f.displayWidth;c.height=f.displayHeight}
+     x.drawImage(f,0,0);
+     const lat=(performance.now()*1000-f.timestamp)/1000;
+     if(lat>=0&&lat<1000)decodeMs=decodeMs?decodeMs*0.9+lat*0.1:lat;
+     f.close();statFrames++;framesTotal++;
+    },
+    error:err=>status('decoder: '+err,true,true)
+   });
+   dec.configure({codec:cfg.codec,description:b64(cfg.description),codedWidth:cfg.width,codedHeight:cfg.height,optimizeForLatency:true,hardwareAcceleration:'prefer-hardware'});
    status('connected '+cfg.codec);
   }catch(err){status('WebCodecs: '+err,true,true)}
   if(cfg.audio&&!audioCtx)startAudio(cfg.audio.rate);
@@ -1087,7 +1029,7 @@ ws.onmessage=async e=>{
   const kind=all[0];
   const stamp=Number(new DataView(all.buffer,all.byteOffset+1,8).getBigUint64(0,true));
   const data=all.subarray(9);
-  if(kind===0){if(videoWorker)videoWorker.postMessage({type:'frame',buffer:e.data,offset:9,length:e.data.byteLength-9},[e.data])}
+  if(kind===0){if(!dec)return;dec.decode(new EncodedVideoChunk({type:'key',timestamp:Math.round(performance.now()*1000),data}))}
   else if(kind===1){try{playAudio(data,stamp)}catch(err){status('audio: '+err,true,true)}}
  }
 };
@@ -1096,7 +1038,6 @@ ws.onclose=()=>{
  clearInterval(gpTimer);releaseKeys();
  try{if(document.pointerLockElement)document.exitPointerLock()}catch(_){}
  try{audioNode?.disconnect()}catch(_){}
- try{videoWorker?.terminate()}catch(_){}
  try{audioCtx?.close()}catch(_){}
  if(!ended){ended=true;status('connection lost',true,true)}else status('session ended',true);
  bend.textContent='Reload';bend.title='Reload page';bend.onclick=()=>location.reload();
