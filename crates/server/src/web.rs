@@ -765,15 +765,45 @@ fn base64(data: &[u8]) -> String {
 }
 
 const INDEX_HTML: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>arsa web</title>
-<style>html,body{margin:0;background:#111;color:#ddd;font:13px sans-serif;height:100%}canvas{display:block;width:100vw;height:100vh;object-fit:contain}#s{position:fixed;left:8px;top:8px}</style>
-</head><body><canvas id="c" tabindex="0"></canvas><div id="s">connecting…</div>
+<style>
+html,body{margin:0;background:#000;color:#e8e8e8;font:12px system-ui,sans-serif;height:100%;overflow:hidden}
+canvas{display:block;width:100vw;height:100vh;object-fit:contain;background:#000}
+#s{position:fixed;left:50%;bottom:64px;transform:translateX(-50%);max-width:80vw;padding:8px 12px;border-radius:8px;background:rgba(10,10,10,.82);border:1px solid rgba(255,255,255,.14);color:#ddd;opacity:0;transition:opacity .18s;pointer-events:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;z-index:30}
+#s.show{opacity:1}
+#s.err{color:#ffb4b4;border-color:rgba(255,90,90,.5)}
+#ui{position:fixed;right:14px;bottom:14px;display:flex;gap:6px;z-index:20;opacity:.94;transition:opacity .15s}
+#ui.off{opacity:0;pointer-events:none}
+#ui button{appearance:none;border:1px solid rgba(255,255,255,.16);background:rgba(15,15,15,.72);color:#e9e9e9;border-radius:8px;padding:7px 10px;font:600 11px/1 system-ui,sans-serif;letter-spacing:.02em;backdrop-filter:blur(8px);cursor:pointer}
+#ui button:hover{background:rgba(40,40,40,.86);border-color:rgba(255,255,255,.3)}
+#ui button.on{background:rgba(70,120,200,.55);border-color:rgba(140,190,255,.7)}
+#m{position:fixed;left:12px;top:12px;margin:0;padding:9px 12px;border-radius:8px;background:rgba(8,8,8,.74);border:1px solid rgba(255,255,255,.14);color:#d8f0d8;font:11px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre;pointer-events:none;z-index:15;display:none;backdrop-filter:blur(8px)}
+#m.show{display:block}
+</style>
+</head><body>
+<canvas id="c" tabindex="0"></canvas>
+<div id="s" class="show">connecting…</div>
+<div id="m"></div>
+<div id="ui">
+ <button id="bcap" title="Capture / release mouse and keyboard (Ctrl+Alt+G)">Capture</button>
+ <button id="bfs" title="Fullscreen (Ctrl+Alt+F)">Fullscreen</button>
+ <button id="bst" title="Metrics (Ctrl+Alt+M)">Metrics</button>
+ <button id="bau" title="Mute / unmute audio (Ctrl+Alt+A)">Audio</button>
+ <button id="bend" title="End session (Ctrl+Alt+Q)">End</button>
+</div>
 <script>
-const c=document.getElementById('c'),x=c.getContext('2d'),s=document.getElementById('s');
+const c=document.getElementById('c'),x=c.getContext('2d'),s=document.getElementById('s'),m=document.getElementById('m'),ui=document.getElementById('ui');
+const bcap=document.getElementById('bcap'),bfs=document.getElementById('bfs'),bst=document.getElementById('bst'),bau=document.getElementById('bau'),bend=document.getElementById('bend');
 const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
-ws.binaryType='arraybuffer';let dec=null,ts=0,cfg=null,audioCtx=null,audioNode=null,audioPending=[];
+ws.binaryType='arraybuffer';
+let dec=null,cfg=null,audioCtx=null,audioNode=null,gainNode=null,audioPending=[],muted=false,metricsOn=false,ended=false,captureOn=false;
+let framesTotal=0,statFrames=0,statBytes=0,lastStats=performance.now(),fps=0,rxKbps=0,decodeMs=0,statusTimer=0;
+function status(text,sticky=false,err=false){
+ s.textContent=text;s.classList.toggle('err',!!err);s.classList.add('show');
+ clearTimeout(statusTimer);if(!sticky)statusTimer=setTimeout(()=>s.classList.remove('show'),2400);
+}
 const b64=v=>Uint8Array.from(atob(v),b=>b.charCodeAt(0));
 const send=o=>{if(ws.readyState===1)ws.send(JSON.stringify(o))};
-const keysDown=new Set();
+const keysDown=new Set(),suppressed=new Set();
 const key=(code,down,e)=>{
  if(e){
   if(!e.shiftKey){send({t:'key',code:'ShiftLeft',down:false});send({t:'key',code:'ShiftRight',down:false})}
@@ -781,23 +811,90 @@ const key=(code,down,e)=>{
   if(!e.altKey){send({t:'key',code:'AltLeft',down:false});send({t:'key',code:'AltRight',down:false})}
   if(!e.metaKey){send({t:'key',code:'MetaLeft',down:false});send({t:'key',code:'MetaRight',down:false})}
  }
- if(down)keysDown.add(code);else keysDown.delete(code);send({t:'key',code,down})};
+ if(down)keysDown.add(code);else keysDown.delete(code);send({t:'key',code,down});
+};
 const keyCode=e=>e.code||(e.key&&e.key.length===1?'Key'+e.key.toUpperCase():e.key);
-const releaseKeys=()=>{for(const code of keysDown)send({t:'key',code,down:false});keysDown.clear();releaseGamepads()};
+const releaseKeys=()=>{for(const code of keysDown)send({t:'key',code,down:false});keysDown.clear();suppressed.clear();releaseGamepads()};
+const MODS=['ShiftLeft','ShiftRight','ControlLeft','ControlRight','AltLeft','AltRight','MetaLeft','MetaRight'];
+const releaseMods=()=>{for(const code of MODS){if(keysDown.has(code)){send({t:'key',code,down:false});keysDown.delete(code)}}};
 const abs=e=>{if(!cfg)return;const r=c.getBoundingClientRect();const sc=Math.min(r.width/cfg.width,r.height/cfg.height);const ox=(r.width-cfg.width*sc)/2,oy=(r.height-cfg.height*sc)/2;const px=(e.clientX-r.left-ox)/sc,py=(e.clientY-r.top-oy)/sc;send({t:'abs',x:Math.max(0,Math.min(cfg.width-1,Math.round(px))),y:Math.max(0,Math.min(cfg.height-1,Math.round(py)))})};
 const lockKeyboard=async()=>{try{await navigator.keyboard?.lock()}catch(_){}};
-c.addEventListener('click',()=>{c.focus();c.requestPointerLock?.();lockKeyboard();resumeAudio()});
+const resumeAudio=()=>{if(audioCtx&&audioCtx.state!=='running')audioCtx.resume().catch(()=>{})};
+
+async function setCapture(on){
+ if(ended||ws.readyState!==1)return;
+ if(on){
+  resumeAudio();
+  try{await c.requestPointerLock({unadjustedMovement:true})}
+  catch(_){try{await c.requestPointerLock()}catch(err){status('capture: '+err,true,true);return}}
+  await lockKeyboard();
+ }else{
+  try{document.exitPointerLock()}catch(_){}
+ }
+}
+async function toggleFullscreen(){
+ try{
+  if(document.fullscreenElement)await document.exitFullscreen();
+  else await document.documentElement.requestFullscreen();
+ }catch(err){status('fullscreen: '+err,true,true)}
+}
+function toggleMetrics(){metricsOn=!metricsOn;updateMetrics();updateControls();status(metricsOn?'metrics on':'metrics off')}
+function setMuted(v){muted=v;if(gainNode)gainNode.gain.value=muted?0:1;updateControls();status(muted?'audio muted':'audio on')}
+function endSession(){
+ if(ended)return;ended=true;
+ try{if(document.pointerLockElement)document.exitPointerLock()}catch(_){}
+ try{ws.close(1000,'client ended')}catch(_){}
+ try{audioNode?.disconnect()}catch(_){}
+ try{audioCtx?.close()}catch(_){}
+ status('ending session…',true);
+}
+function updateControls(){
+ bcap.textContent=captureOn?'Release':'Capture';bcap.classList.toggle('on',captureOn);
+ bfs.textContent=document.fullscreenElement?'Windowed':'Fullscreen';
+ bst.classList.toggle('on',metricsOn);
+ bau.textContent=muted?'Unmute':'Audio';bau.classList.toggle('on',muted);
+ ui.classList.toggle('off',captureOn);
+}
+function shortcut(e){
+ if(!e.ctrlKey||!e.altKey||e.metaKey)return false;
+ let fn=null;
+ if(e.code==='KeyG')fn=()=>setCapture(!captureOn);
+ else if(e.code==='KeyF')fn=toggleFullscreen;
+ else if(e.code==='KeyM')fn=toggleMetrics;
+ else if(e.code==='KeyA')fn=()=>setMuted(!muted);
+ else if(e.code==='KeyQ')fn=endSession;
+ if(!fn)return false;
+ e.preventDefault();e.stopPropagation();
+ if(e.repeat)return true;
+ suppressed.add(e.code);releaseMods();fn();return true;
+}
+
+c.addEventListener('click',()=>{c.focus();resumeAudio();if(!captureOn)setCapture(true)});
 c.addEventListener('pointermove',e=>{if(document.pointerLockElement===c)send({t:'rel',dx:e.movementX,dy:e.movementY});else abs(e)});
 c.addEventListener('pointerdown',e=>{e.preventDefault();resumeAudio();send({t:'btn',button:e.button,down:true})});
 c.addEventListener('pointerup',e=>{e.preventDefault();send({t:'btn',button:e.button,down:false})});
 c.addEventListener('contextmenu',e=>e.preventDefault());
 c.addEventListener('wheel',e=>{e.preventDefault();const b=e.deltaY<0?3:4;send({t:'btn',button:b,down:true});send({t:'btn',button:b,down:false})},{passive:false});
-document.addEventListener('keydown',e=>{resumeAudio();if(!cfg)return;e.preventDefault();key(keyCode(e),true,e)},{capture:true});
-document.addEventListener('keyup',e=>{if(!cfg)return;e.preventDefault();key(keyCode(e),false,e)},{capture:true});
+document.addEventListener('keydown',e=>{if(shortcut(e))return;resumeAudio();if(!cfg)return;e.preventDefault();key(keyCode(e),true,e)},{capture:true});
+document.addEventListener('keyup',e=>{if(suppressed.delete(e.code)){e.preventDefault();return}if(!cfg)return;e.preventDefault();key(keyCode(e),false,e)},{capture:true});
 window.addEventListener('blur',releaseKeys);
-window.addEventListener('pagehide',releaseKeys);
+window.addEventListener('pagehide',()=>{releaseKeys();try{ws.close()}catch(_){}});
 document.addEventListener('visibilitychange',()=>{if(document.hidden)releaseKeys()});
-document.addEventListener('pointerlockchange',()=>{if(!document.pointerLockElement)releaseKeys()});
+document.addEventListener('pointerlockchange',()=>{
+ captureOn=document.pointerLockElement===c;
+ if(!captureOn)releaseKeys();
+ updateControls();
+ status(captureOn?'input captured — Esc releases':'input released');
+});
+document.addEventListener('pointerlockerror',()=>status('pointer lock unavailable',true,true));
+document.addEventListener('fullscreenchange',()=>{updateControls();if(captureOn)lockKeyboard()});
+
+bcap.onclick=()=>setCapture(!captureOn);
+bfs.onclick=toggleFullscreen;
+bst.onclick=toggleMetrics;
+bau.onclick=()=>setMuted(!muted);
+bend.onclick=endSession;
+
 function workletProcessor(){
  class ArsaPcm extends AudioWorkletProcessor{
   constructor(){
@@ -827,20 +924,20 @@ function workletProcessor(){
  }
  registerProcessor('arsa-pcm',ArsaPcm);
 }
-const resumeAudio=()=>{if(audioCtx&&audioCtx.state!=='running')audioCtx.resume().catch(()=>{})};
 async function startAudio(rate){
  try{
   audioCtx=new AudioContext({sampleRate:rate});
   const url=URL.createObjectURL(new Blob(['('+workletProcessor.toString()+')()'],{type:'application/javascript'}));
   try{await audioCtx.audioWorklet.addModule(url)}finally{URL.revokeObjectURL(url)}
   audioNode=new AudioWorkletNode(audioCtx,'arsa-pcm',{numberOfInputs:0,numberOfOutputs:1,outputChannelCount:[2]});
-  audioNode.connect(audioCtx.destination);
+  gainNode=audioCtx.createGain();gainNode.gain.value=muted?0:1;
+  audioNode.connect(gainNode);gainNode.connect(audioCtx.destination);
   for(const f of audioPending)audioNode.port.postMessage(f,[f.buffer]);
-  audioPending.length=0;
+  audioPending.length=0;updateControls();
  }catch(err){
-  s.textContent='audio: '+err;
+  status('audio: '+err,true,true);
   try{audioCtx?.close()}catch(_){}
-  audioCtx=null; audioNode=null; audioPending.length=0;
+  audioCtx=null;audioNode=null;gainNode=null;audioPending.length=0;
  }
 }
 function playAudio(data,stamp){
@@ -853,6 +950,17 @@ function playAudio(data,stamp){
  if(audioNode)audioNode.port.postMessage(f,[f.buffer]);
  else if(audioPending.length<64)audioPending.push(f.slice());
 }
+function updateMetrics(){
+ if(!metricsOn){m.classList.remove('show');return}
+ const now=performance.now(),dt=(now-lastStats)/1000;
+ if(dt>0){fps=statFrames/dt;rxKbps=statBytes*8/1000/dt}
+ statFrames=0;statBytes=0;lastStats=now;
+ const res=cfg?cfg.width+'x'+cfg.height:'?',codec=cfg?cfg.codec:'?';
+ const q=dec?dec.decodeQueueSize:'-';
+ m.textContent='arsa web\n'+res+'  '+codec+'\nfps '+fps.toFixed(1)+'   decode '+(decodeMs?decodeMs.toFixed(2):'-')+' ms   queue '+q+'\nrx '+rxKbps.toFixed(0)+' kbps   frames '+framesTotal+'\naudio '+(audioCtx?audioCtx.state:'off')+(muted?' (muted)':'')+'\nws buffered '+(ws.bufferedAmount||0)+' B';
+ m.classList.add('show');
+}
+setInterval(updateMetrics,500);
 const GP_BTN={0:0x130,1:0x131,2:0x134,3:0x133,4:0x136,5:0x137,6:0x138,7:0x139,8:0x13a,9:0x13b,10:0x13d,11:0x13e,12:0x220,13:0x221,14:0x222,15:0x223,16:0x13c};
 const GP_AXIS={0:0x00,1:0x01,2:0x03,3:0x04};
 const gpPrev=new Map();
@@ -869,21 +977,21 @@ function pollGamepads(){
  const live=new Set();
  for(const gp of pads){
   if(!gp||!gp.connected)continue;
-  const slot=gp.index&7; live.add(slot);
-  let st=gpPrev.get(slot); if(!st){st={b:new Map(),a:new Map()};gpPrev.set(slot,st)}
+  const slot=gp.index&7;live.add(slot);
+  let st=gpPrev.get(slot);if(!st){st={b:new Map(),a:new Map()};gpPrev.set(slot,st)}
   for(let i=0;i<gp.buttons.length;i++){
-   const code=GP_BTN[i]; if(code===undefined)continue;
-   const b=gp.buttons[i]; const down=!!(b&&(b.pressed||b.value>0.5));
+   const code=GP_BTN[i];if(code===undefined)continue;
+   const b=gp.buttons[i];const down=!!(b&&(b.pressed||b.value>0.5));
    if(st.b.get(code)!==down){st.b.set(code,down);send({t:'gpbtn',slot,code,down})}
   }
   for(const i of Object.keys(GP_AXIS)){
-   const code=GP_AXIS[i]; const v=gp.axes[i]||0;
+   const code=GP_AXIS[i];const v=gp.axes[i]||0;
    const val=Math.max(-32768,Math.min(32767,Math.round(v*(v<0?32768:32767))));
    const old=st.a.get(code)||0;
    if(Math.abs(val-old)>=256||(val===0&&old!==0)){st.a.set(code,val);send({t:'gpaxis',slot,code,value:val})}
   }
   for(const [i,code] of [[6,0x02],[7,0x05]]){
-   const b=gp.buttons[i]; const val=Math.round((b?b.value:0)*255); const old=st.a.get(code)||0;
+   const b=gp.buttons[i];const val=Math.round((b?b.value:0)*255);const old=st.a.get(code)||0;
    if(Math.abs(val-old)>=4){st.a.set(code,val);send({t:'gpaxis',slot,code,value:val})}
   }
  }
@@ -897,22 +1005,45 @@ function pollGamepads(){
 const gpTimer=setInterval(pollGamepads,16);
 ws.onmessage=async e=>{
  if(typeof e.data==='string'){
-  cfg=JSON.parse(e.data); if(cfg.type==='error'){s.textContent=cfg.message;return}
-  if(!('VideoDecoder' in window)){s.textContent='WebCodecs is unavailable. Use HTTPS or localhost (or Chrome --unsafely-treat-insecure-origin-as-secure), and a WebCodecs-capable browser.';return}
-  try{try{dec?.close()}catch(_){}dec=new VideoDecoder({output:f=>{if(c.width!==f.displayWidth){c.width=f.displayWidth;c.height=f.displayHeight}x.drawImage(f,0,0);f.close();s.textContent='arsa web '+cfg.width+'x'+cfg.height},error:err=>{s.textContent='decoder: '+err}});
-   dec.configure({codec:cfg.codec,description:b64(cfg.description),codedWidth:cfg.width,codedHeight:cfg.height,optimizeForLatency:true,hardwareAcceleration:'prefer-hardware'});s.textContent='connected '+cfg.codec;
-  }catch(err){s.textContent='WebCodecs: '+err}
-  if(cfg.audio&&!audioCtx){startAudio(cfg.audio.rate)}
+  cfg=JSON.parse(e.data);if(cfg.type==='error'){status(cfg.message,true,true);return}
+  if(!('VideoDecoder' in window)){status('WebCodecs is unavailable. Use HTTPS or localhost (or Chrome --unsafely-treat-insecure-origin-as-secure), and a WebCodecs-capable browser.',true,true);return}
+  try{
+   try{dec?.close()}catch(_){}
+   dec=new VideoDecoder({
+    output:f=>{
+     if(c.width!==f.displayWidth){c.width=f.displayWidth;c.height=f.displayHeight}
+     x.drawImage(f,0,0);
+     const lat=(performance.now()*1000-f.timestamp)/1000;
+     if(lat>=0&&lat<1000)decodeMs=decodeMs?decodeMs*0.9+lat*0.1:lat;
+     f.close();statFrames++;framesTotal++;
+    },
+    error:err=>status('decoder: '+err,true,true)
+   });
+   dec.configure({codec:cfg.codec,description:b64(cfg.description),codedWidth:cfg.width,codedHeight:cfg.height,optimizeForLatency:true,hardwareAcceleration:'prefer-hardware'});
+   status('connected '+cfg.codec);
+  }catch(err){status('WebCodecs: '+err,true,true)}
+  if(cfg.audio&&!audioCtx)startAudio(cfg.audio.rate);
  }else{
   const all=new Uint8Array(e.data);if(all.length<9)return;
+  statBytes+=all.byteLength;
   const kind=all[0];
   const stamp=Number(new DataView(all.buffer,all.byteOffset+1,8).getBigUint64(0,true));
   const data=all.subarray(9);
-  if(kind===0){if(!dec)return;dec.decode(new EncodedVideoChunk({type:'key',timestamp:++ts,data}))}
-  else if(kind===1){try{playAudio(data,stamp)}catch(err){s.textContent='audio: '+err}}
+  if(kind===0){if(!dec)return;dec.decode(new EncodedVideoChunk({type:'key',timestamp:Math.round(performance.now()*1000),data}))}
+  else if(kind===1){try{playAudio(data,stamp)}catch(err){status('audio: '+err,true,true)}}
  }
 };
-ws.onclose=()=>{clearInterval(gpTimer);releaseKeys();try{audioNode?.disconnect()}catch(_){}try{audioCtx?.close()}catch(_){}s.textContent='disconnected'};
+ws.onerror=()=>status('connection error',true,true);
+ws.onclose=()=>{
+ clearInterval(gpTimer);releaseKeys();
+ try{if(document.pointerLockElement)document.exitPointerLock()}catch(_){}
+ try{audioNode?.disconnect()}catch(_){}
+ try{audioCtx?.close()}catch(_){}
+ if(!ended){ended=true;status('connection lost',true,true)}else status('session ended',true);
+ bend.textContent='Reload';bend.title='Reload page';bend.onclick=()=>location.reload();
+ updateControls();
+};
+updateControls();
 </script></body></html>"#;
 
 #[cfg(test)]

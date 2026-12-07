@@ -162,6 +162,20 @@ ring buffer, and video/web connections are polled for writability so a slow
 link drops stale frames. WebTransport is deferred because it requires TLS even
 when application-level authentication is disabled.
 
+The web player has a compact bottom-right control strip and these shortcuts:
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+Alt+G` | Capture / release mouse and keyboard |
+| `Ctrl+Alt+F` | Toggle fullscreen |
+| `Ctrl+Alt+M` | Toggle the client-side metrics overlay |
+| `Ctrl+Alt+A` | Mute / unmute audio |
+| `Ctrl+Alt+Q` | End the session |
+
+`Esc` is browser-controlled: it releases pointer lock and may exit fullscreen.
+The **Metrics** overlay shows resolution/codec, FPS, decode time, decoder queue,
+received bitrate, frame count, audio state, and WebSocket buffering.
+
 ```bash
 ./target/release/arsa-server --source drm --web --web-listen 0.0.0.0:4792
 ```
