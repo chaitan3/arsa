@@ -49,6 +49,10 @@ boxes on a fast link, not a browser-streaming service.
 - **Client-requested resolution**: the client can ask the server to switch its
   output to the client's native mode (`--native`) or an explicit `WxH@R`
   (`--set-mode`) before the session starts.
+- **Sunshine-style app launching**: point the server at an existing `apps.json`
+  and the client at an app `name` (or optional `id`). Only `name`, `cmd`,
+  `working-dir`, and their straightforward aliases are used; `prep-cmd`,
+  `detached`, `image-path`, `output`, and the rest are ignored.
 - **Latency metrics** end-to-end (capture → send → transfer → upload →
   present → on-screen), with cross-host clock sync, plus the audio e2e split
   (wire/ring/sink) and the A/V offset (audio vs video latency).
@@ -177,6 +181,26 @@ when application-level authentication is disabled.
 
 The host is the first positional argument (`HOST` or `HOST:PORT`; port 4791 is
 assumed). `-s`/`--server` is the same thing.
+
+### Sunshine apps.json
+
+The server can read Sunshine's existing application list directly:
+
+```bash
+./target/release/arsa-server --apps ~/.config/sunshine/apps.json
+./target/release/arsa-client 192.168.1.10 --list-apps
+./target/release/arsa-client 192.168.1.10 --app "Steam Big Picture" -f -g
+```
+
+Matching is case-insensitive. The app's process group is tied to the session:
+client disconnect sends `SIGTERM`, then `SIGKILL` after `--app-kill-grace`
+seconds (default 5); app exit closes the stream. `cmd` is parsed as a command
+line (shell quoting, but no shell), and `working-dir` is honored. An entry with
+no `cmd` is Sunshine's "Desktop": it streams without launching anything.
+
+Apps run with the server's credentials. For graphical apps, start the server as
+your desktop user (with `CAP_SYS_ADMIN`) rather than with plain `sudo`, so the
+app inherits `HOME`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, and the session bus.
 
 ### Groups and permissions
 

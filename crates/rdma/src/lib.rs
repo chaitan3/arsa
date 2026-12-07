@@ -147,6 +147,8 @@ fn hello_client<T: std::io::Read + std::io::Write>(
     caps: u8,
     codec_pref: u8,
     lossy_mbps: u16,
+    app: Option<&str>,
+    list_apps: bool,
 ) -> Result<(u64, u8)> {
     conn.send(&Message::Hello(proto::Hello {
         magic: proto::MAGIC,
@@ -155,6 +157,8 @@ fn hello_client<T: std::io::Read + std::io::Write>(
         caps,
         codec_pref,
         lossy_mbps,
+        app: app.map(str::to_owned),
+        list_apps,
     }))?;
     match conn.recv()? {
         Message::Hello(h) if h.magic == proto::MAGIC => {
@@ -174,7 +178,8 @@ fn hello_server<T: std::io::Read + std::io::Write>(
     session_nonce: u64,
     pref: TransportPref,
     server_has_rdma: bool,
-) -> Result<(Transport, u8, u16, u8)> {
+    server_has_apps: bool,
+) -> Result<(Transport, u8, u16, u8, Option<String>, bool)> {
     let ch = match conn.recv()? {
         Message::Hello(h) if h.magic == proto::MAGIC => h,
         other => return Err(anyhow!("expected Hello, got {other:?}")),
@@ -206,11 +211,14 @@ fn hello_server<T: std::io::Read + std::io::Write>(
         magic: proto::MAGIC,
         version: proto::VERSION,
         nonce: session_nonce,
-        caps: if transport == Transport::Rdma { proto::CAP_RDMA } else { 0 },
+        caps: (if transport == Transport::Rdma { proto::CAP_RDMA } else { 0 })
+            | (if server_has_apps { proto::CAP_APPS } else { 0 }),
         codec_pref: proto::CODEC_ANY, // ignored in the reply
         lossy_mbps: 0,                // ignored in the reply
+        app: None,
+        list_apps: false,
     }))?;
-    Ok((transport, ch.codec_pref, ch.lossy_mbps, ch.caps))
+    Ok((transport, ch.codec_pref, ch.lossy_mbps, ch.caps, ch.app, ch.list_apps))
 }
 
 fn endpoint_exchange<T: std::io::Read + std::io::Write>(
@@ -237,6 +245,7 @@ fn endpoint_exchange<T: std::io::Read + std::io::Write>(
             let qp = prepared.handshake(remote).context("qp handshake")?;
             Ok((qp, send_cq, recv_cq))
         }
+        Message::AppError(message) => Err(anyhow!("server rejected app: {message}")),
         other => Err(anyhow!("expected QpEndpoint, got {other:?}")),
     }
 }
@@ -408,9 +417,19 @@ pub fn handshake_server(
     session_nonce: u64,
     pref: TransportPref,
     server_has_rdma: bool,
+    server_has_apps: bool,
     ctrl_seal: Option<std::sync::Arc<std::sync::Mutex<rdma_display_auth::Seal>>>,
     ctrl_open: Option<std::sync::Arc<std::sync::Mutex<rdma_display_auth::Open>>>,
-) -> Result<(Conn<TcpStream>, Transport, proto::ModeRequest, u8, u16, u8)> {
+) -> Result<(
+    Conn<TcpStream>,
+    Transport,
+    proto::ModeRequest,
+    u8,
+    u16,
+    u8,
+    Option<String>,
+    bool,
+)> {
     let mut conn = match (ctrl_seal, ctrl_open) {
         (Some(seal), Some(open)) => Conn::encrypted(
             stream,
@@ -419,8 +438,8 @@ pub fn handshake_server(
         ),
         _ => Conn::new(stream),
     };
-    let (transport, codec_pref, lossy_mbps, client_caps) =
-        hello_server(&mut conn, session_nonce, pref, server_has_rdma)?;
+    let (transport, codec_pref, lossy_mbps, client_caps, app, list_apps) =
+        hello_server(&mut conn, session_nonce, pref, server_has_rdma, server_has_apps)?;
     log::info!(
         "[rdma] video transport: {}{}",
         match transport {
@@ -433,7 +452,7 @@ pub fn handshake_server(
         Message::SetMode(r) => r,
         other => anyhow::bail!("expected SetMode, got {other:?}"),
     };
-    Ok((conn, transport, req, codec_pref, lossy_mbps, client_caps))
+    Ok((conn, transport, req, codec_pref, lossy_mbps, client_caps, app, list_apps))
 }
 
 /// Send the display-mode result to the client. Called after the mode has been
@@ -441,6 +460,72 @@ pub fn handshake_server(
 pub fn send_mode_reply(conn: &mut Conn<TcpStream>, reply: &proto::ModeReply) -> Result<()> {
     conn.send(&Message::ModeReply(reply.clone()))?;
     Ok(())
+}
+
+/// Send the Sunshine apps.json names for `--list-apps`.
+pub fn send_app_list(conn: &mut Conn<TcpStream>, apps: &[String]) -> Result<()> {
+    conn.send(&Message::AppList(apps.to_vec()))?;
+    Ok(())
+}
+
+/// Reject an app request before Meta (unknown name, no --apps, spawn failed).
+pub fn send_app_error(conn: &mut Conn<TcpStream>, message: &str) -> Result<()> {
+    conn.send(&Message::AppError(message.to_string()))?;
+    Ok(())
+}
+
+/// Authenticated `--list-apps` handshake. Performs Hello + the mandatory
+/// pre-handshake mode exchange, then reads the app list and closes. No video
+/// transport or capture is set up.
+pub fn list_apps(
+    conn: Conn<TcpStream>,
+    codec_pref: u8,
+    lossy_mbps: u16,
+    session_secret: [u8; rdma_display_auth::SECRET_LEN],
+    encrypt: bool,
+) -> Result<Vec<String>> {
+    let stream = conn.into_inner();
+    let mut conn = if encrypt {
+        let wr = rdma_display_auth::derive_stream_key(
+            &session_secret,
+            proto::TAG_CONTROL,
+            true,
+        );
+        let rd = rdma_display_auth::derive_stream_key(
+            &session_secret,
+            proto::TAG_CONTROL,
+            false,
+        );
+        Conn::encrypted(
+            stream,
+            Some(Box::new(rdma_display_auth::Seal::new(&wr))),
+            Some(Box::new(rdma_display_auth::Open::new(&rd))),
+        )
+    } else {
+        Conn::new(stream)
+    };
+    let (_nonce, caps) = hello_client(
+        &mut conn,
+        proto::CAP_APPS,
+        codec_pref,
+        lossy_mbps,
+        None,
+        true,
+    )?;
+    if caps & proto::CAP_APPS == 0 {
+        anyhow::bail!("server does not have an apps.json configured (--apps)");
+    }
+    conn.send(&Message::SetMode(proto::ModeRequest::Keep))?;
+    match conn.recv()? {
+        Message::ModeReply(_) => {}
+        Message::AppError(message) => anyhow::bail!("server rejected list request: {message}"),
+        other => anyhow::bail!("expected ModeReply, got {other:?}"),
+    }
+    match conn.recv()? {
+        Message::AppList(apps) => Ok(apps),
+        Message::AppError(message) => anyhow::bail!("server rejected list request: {message}"),
+        other => anyhow::bail!("expected AppList, got {other:?}"),
+    }
 }
 
 /// Exponential moving average (1/8 step), seeded by the first sample. Used for
@@ -1517,6 +1602,21 @@ impl ServerLink {
         }
     }
 
+    /// Send a final `Bye` on the control stream (e.g. the launched app exited).
+    pub fn send_bye(&mut self, code: u32) -> bool {
+        match self.stamp_w.as_mut() {
+            Some(w) => {
+                if let Err(e) = send_ctrl(w, &Message::Bye(code), self.ctrl_seal.as_ref()) {
+                    log::debug!("[rdma] bye send failed: {e}");
+                    self.stamp_w = None;
+                    return false;
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn frame_bytes(&self) -> usize {
         match &self.tx {
             Tx::Rdma { frame_bytes, .. } => *frame_bytes,
@@ -1902,6 +2002,7 @@ impl ClientLink {
         mode: proto::ModeRequest,
         codec_pref: u8,
         lossy_mbps: u16,
+        app: Option<&str>,
         metrics: bool,
         session_secret: [u8; rdma_display_auth::SECRET_LEN],
         encrypt: bool,
@@ -1948,7 +2049,11 @@ impl ClientLink {
         if metrics {
             caps |= proto::CAP_METRICS;
         }
-        let (session_nonce, server_caps) = hello_client(&mut conn, caps, codec_pref, lossy_mbps)?;
+        if app.is_some() {
+            caps |= proto::CAP_APPS;
+        }
+        let (session_nonce, server_caps) =
+            hello_client(&mut conn, caps, codec_pref, lossy_mbps, app, false)?;
         let transport = if server_caps & proto::CAP_RDMA != 0 {
             Transport::Rdma
         } else {
@@ -1968,6 +2073,7 @@ impl ClientLink {
         conn.send(&Message::SetMode(mode))?;
         let mode_reply = match conn.recv()? {
             Message::ModeReply(r) => r,
+            Message::AppError(message) => anyhow::bail!("server rejected app: {message}"),
             other => anyhow::bail!("expected ModeReply, got {other:?}"),
         };
         log::info!(
@@ -1998,6 +2104,7 @@ impl ClientLink {
 
         let meta = match conn.recv()? {
             Message::Meta(m) => m,
+            Message::AppError(message) => anyhow::bail!("server rejected app: {message}"),
             other => anyhow::bail!("expected Meta, got {other:?}"),
         };
         // codec + slot size + chroma follow Meta, before we size and advertise

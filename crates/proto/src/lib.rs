@@ -11,7 +11,7 @@ pub mod gamepad;
 pub mod keymap;
 
 pub const MAGIC: u32 = 0x5244_4453; // "RDDS"
-pub const VERSION: u32 = 17; // v17: arsa rename (protocol/crypto labels); v16: auth preamble (method byte + handshake) on the control connection; v15: Hello carries the client's lossy bitrate; v14: codec preference
+pub const VERSION: u32 = 18; // v18: Sunshine-style app list (`--apps`) + app selection; v17: arsa rename (protocol/crypto labels); v16: auth preamble (method byte + handshake) on the control connection; v15: Hello carries the client's lossy bitrate; v14: codec preference
 
 /// First byte of every connection, so the server routes by an explicit tag
 /// rather than by guessing protocol bytes. Audio uses
@@ -28,6 +28,10 @@ pub const CAP_RDMA: u8 = 0x01;
 /// (`--metrics`), so the server should produce its diagnostic fields too. With
 /// it clear the server does no per-frame diagnostic work at all.
 pub const CAP_METRICS: u8 = 0x02;
+/// `Hello::caps` bit: this side supports the Sunshine-style application list.
+/// The server sets it when `--apps` is configured; the client sets it when it
+/// requests an app or the list.
+pub const CAP_APPS: u8 = 0x04;
 
 /// `Hello::codec_pref` sentinel: the client has no codec preference (the server
 /// picks). A value in `0..=2` is a `rdma_display_codec` id (`raw`/`lossless`/
@@ -75,6 +79,13 @@ pub enum MsgType {
     SetMode = 14,
     /// server → client: the result of a [`ModeRequest`] (see [`ModeReply`]).
     ModeReply = 15,
+    /// server → client: names from the server's Sunshine apps.json, in file
+    /// order. Sent after the mode reply when the client asked with
+    /// `Hello::list_apps`.
+    AppList = 16,
+    /// server → client: an app could not be listed/launched. The message is a
+    /// human-readable reason; the session ends before Meta.
+    AppError = 17,
 }
 
 /// Server-side pipeline timestamps for one frame (all `unix_now_us`).
@@ -199,7 +210,7 @@ impl MatTimes {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Hello {
     pub magic: u32,
     pub version: u32,
@@ -221,6 +232,14 @@ pub struct Hello {
     /// into the encoder's per-frame byte cap at a nominal 60 fps and reports the
     /// resulting slot size in the `Codec` message. Ignored in the reply.
     pub lossy_mbps: u16,
+    /// Client → server: select a Sunshine apps.json entry by its `name` (or an
+    /// optional `id`), case-insensitively. `None` streams the current desktop.
+    /// Ignored in the server's reply.
+    pub app: Option<String>,
+    /// Client → server: return the app list and stop before capturing. The
+    /// server replies with [`Message::AppList`] after the mode reply. Ignored in
+    /// the server's reply.
+    pub list_apps: bool,
 }
 
 /// Display format metadata, sent by the server for the current scanout.
@@ -482,6 +501,10 @@ pub enum Message {
     SetMode(ModeRequest),
     /// server → client: result of the request (see [`ModeReply`])
     ModeReply(ModeReply),
+    /// server → client: Sunshine apps.json names, in file order
+    AppList(Vec<String>),
+    /// server → client: app listing/launch failed; the session stops
+    AppError(String),
 }
 
 /// Encode + frame one message onto any writer. `Conn::send` is a wrapper;
@@ -492,13 +515,18 @@ pub fn encode_msg(msg: &Message) -> std::io::Result<(u32, Vec<u8>)> {
         Message::Hello(h) => (
             MsgType::Hello as u32,
             {
-                let mut v = Vec::with_capacity(20);
+                let app = h.app.as_deref().unwrap_or("").as_bytes();
+                let n = app.len().min(u16::MAX as usize);
+                let mut v = Vec::with_capacity(23 + n);
                 v.extend_from_slice(&h.magic.to_le_bytes());
                 v.extend_from_slice(&h.version.to_le_bytes());
                 v.extend_from_slice(&h.nonce.to_le_bytes());
                 v.push(h.caps);
                 v.push(h.codec_pref);
                 v.extend_from_slice(&h.lossy_mbps.to_le_bytes());
+                v.extend_from_slice(&(n as u16).to_le_bytes());
+                v.extend_from_slice(&app[..n]);
+                v.push(h.list_apps as u8);
                 v
             },
         ),
@@ -607,6 +635,31 @@ pub fn encode_msg(msg: &Message) -> std::io::Result<(u32, Vec<u8>)> {
                 v.extend_from_slice(&r.refresh_mhz.to_le_bytes());
                 v.extend_from_slice(&(n as u16).to_le_bytes());
                 v.extend_from_slice(&msg[..n]);
+                v
+            },
+        ),
+        Message::AppList(apps) => (
+            MsgType::AppList as u32,
+            {
+                let mut v = Vec::with_capacity(4 + apps.len() * 16);
+                v.extend_from_slice(&(apps.len() as u32).to_le_bytes());
+                for app in apps {
+                    let bytes = app.as_bytes();
+                    let n = bytes.len().min(u16::MAX as usize);
+                    v.extend_from_slice(&(n as u16).to_le_bytes());
+                    v.extend_from_slice(&bytes[..n]);
+                }
+                v
+            },
+        ),
+        Message::AppError(message) => (
+            MsgType::AppError as u32,
+            {
+                let bytes = message.as_bytes();
+                let n = bytes.len().min(u16::MAX as usize);
+                let mut v = Vec::with_capacity(2 + n);
+                v.extend_from_slice(&(n as u16).to_le_bytes());
+                v.extend_from_slice(&bytes[..n]);
                 v
             },
         ),
@@ -733,28 +786,43 @@ impl<T: Read + Write> Conn<T> {
         }
 
         let msg = match ty {
-            t if t == MsgType::Hello as u32 => Message::Hello(Hello {
-                magic: u32_at(&payload, 0)?,
-                version: u32_at(&payload, 4)?,
-                nonce: u64::from_le_bytes(
-                    payload
-                        .get(8..16)
-                        .ok_or_else(|| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "short hello payload",
-                            )
-                        })?
-                        .try_into()
-                        .unwrap(),
-                ),
-                caps: *payload.get(16).unwrap_or(&0),
-                codec_pref: *payload.get(17).unwrap_or(&CODEC_ANY),
-                lossy_mbps: payload
-                    .get(18..20)
-                    .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
-                    .unwrap_or(0),
-            }),
+            t if t == MsgType::Hello as u32 => {
+                let app_len = payload
+                    .get(20..22)
+                    .map(|b| u16::from_le_bytes(b.try_into().unwrap()) as usize)
+                    .unwrap_or(0);
+                let app_end = 22usize.saturating_add(app_len);
+                let app = payload
+                    .get(22..app_end)
+                    .filter(|b| !b.is_empty())
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .map(str::to_owned);
+                let list_apps = payload.get(app_end).copied().unwrap_or(0) != 0;
+                Message::Hello(Hello {
+                    magic: u32_at(&payload, 0)?,
+                    version: u32_at(&payload, 4)?,
+                    nonce: u64::from_le_bytes(
+                        payload
+                            .get(8..16)
+                            .ok_or_else(|| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "short hello payload",
+                                )
+                            })?
+                            .try_into()
+                            .unwrap(),
+                    ),
+                    caps: *payload.get(16).unwrap_or(&0),
+                    codec_pref: *payload.get(17).unwrap_or(&CODEC_ANY),
+                    lossy_mbps: payload
+                        .get(18..20)
+                        .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
+                        .unwrap_or(0),
+                    app,
+                    list_apps,
+                })
+            }
             t if t == MsgType::Meta as u32 => {
                 let width = u32_at(&payload, 0)?;
                 let height = u32_at(&payload, 4)?;
@@ -910,6 +978,41 @@ impl<T: Read + Write> Conn<T> {
                     message,
                 })
             }
+            t if t == MsgType::AppList as u32 => {
+                let count = u32_at(&payload, 0)? as usize;
+                let mut apps = Vec::with_capacity(count);
+                let mut o = 4usize;
+                for _ in 0..count {
+                    let n = payload
+                        .get(o..o + 2)
+                        .map(|b| u16::from_le_bytes(b.try_into().unwrap()) as usize)
+                        .ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "short app-list payload",
+                            )
+                        })?;
+                    o += 2;
+                    let b = payload.get(o..o + n).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "short app-list name",
+                        )
+                    })?;
+                    apps.push(String::from_utf8_lossy(b).into_owned());
+                    o += n;
+                }
+                Message::AppList(apps)
+            }
+            t if t == MsgType::AppError as u32 => {
+                let n = payload
+                    .get(0..2)
+                    .map(|b| u16::from_le_bytes(b.try_into().unwrap()) as usize)
+                    .unwrap_or(0);
+                Message::AppError(
+                    String::from_utf8_lossy(payload.get(2..2 + n).unwrap_or(&[])).into_owned(),
+                )
+            }
             other => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -977,6 +1080,8 @@ mod tests {
                 caps: CAP_RDMA,
                 codec_pref: CODEC_ANY,
                 lossy_mbps: 100,
+                app: Some("Steam Big Picture".into()),
+                list_apps: true,
             }),
             Message::Meta(DisplayMeta {
                 width: 3840,
@@ -1019,6 +1124,8 @@ mod tests {
             }),
             Message::ModeReply(ModeReply::ok(2560, 1440, 143_981, "applied 2560x1440@143.98")),
             Message::ModeReply(ModeReply::err(1920, 1080, 0, "no display-control backend")),
+            Message::AppList(vec!["Desktop".into(), "Steam Big Picture".into()]),
+            Message::AppError("unknown app \"lutris\"".into()),
         ];
         for m in msgs {
             let mut buf: Vec<u8> = Vec::new();

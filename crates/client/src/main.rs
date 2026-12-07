@@ -60,6 +60,9 @@ fn main() -> Result<()> {
     // lossy bitstream budget to request from the server, in Mbit/s
     // (0 = no preference; use the server's default)
     let mut lossy_mbps: u16 = 0;
+    // Sunshine apps.json selection (server-side allowlist)
+    let mut app: Option<String> = None;
+    let mut list_apps = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -124,6 +127,8 @@ fn main() -> Result<()> {
                     .parse()
                     .with_context(|| "--lossy-bitrate must be Mbit/s (e.g. 100)")?
             }
+            "--app" => app = Some(args.next().expect("--app needs a value")),
+            "--list-apps" => list_apps = true,
             "--native" => native = true,
             "--set-mode" => set_mode = Some(args.next().expect("--set-mode needs a value")),
             "--codec" => {
@@ -159,6 +164,8 @@ fn main() -> Result<()> {
                 println!("  --set-mode WxH[@R]    ask the server to set its output to this size/refresh before the session starts (R in Hz; omitted = any)");
                 println!("  --codec auto|raw|lossless|lossy|h264|h265|av1  codec to request from the server (honoured under the server's --codec auto). Default auto: the server picks");
                 println!("  --lossy-bitrate MBPS  lossy: ask the server for this bitstream budget in Mbit/s (e.g. 100); 0 = use the server's default. The server converts it to a per-frame byte cap at a nominal 60 fps");
+                println!("  --app NAME            launch a server-defined Sunshine apps.json entry (name or id, case-insensitive); the session ends when the app exits");
+                println!("  --list-apps           authenticate, print the server's apps.json names, and exit without streaming");
                 println!("  Ctrl+Alt+G            (--output vk) grab keyboard+mouse for the guest: the local compositor's");
                 println!("                        own shortcuts (alt-f4, alt-tab, alt-f1, ...) reach the guest too; Ctrl+Alt+G again");
                 println!("                        is the ONLY way to give control back to the desktop");
@@ -227,6 +234,21 @@ fn main() -> Result<()> {
         (stream, auth.secret, auth.encrypt)
     };
 
+    if list_apps {
+        let names = rdma_display_rdma::list_apps(
+            Conn::new(stream),
+            codec_pref,
+            lossy_mbps,
+            session_secret,
+            stream_encrypt,
+        )
+        .context("list apps")?;
+        for name in names {
+            println!("{name}");
+        }
+        return Ok(());
+    }
+
     // video transport: auto prefers RDMA and falls back to TCP (matching the
     // server); with TCP there is no RDMA device to open at all
     let rdma_ctx = match transport {
@@ -258,6 +280,7 @@ fn main() -> Result<()> {
         mode_req,
         codec_pref,
         lossy_mbps,
+        app.as_deref(),
         metrics_on,
         session_secret,
         stream_encrypt,

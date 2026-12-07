@@ -35,6 +35,7 @@ use rdma_display_capture::{
 };
 
 mod direct;
+mod apps;
 mod display;
 mod gpu_power;
 mod lossy;
@@ -129,6 +130,9 @@ fn main() -> Result<()> {
     // Phase-2 browser endpoint (H.264 over WebSocket/WebCodecs).
     let mut web = false;
     let mut web_listen = "127.0.0.1:4792".to_string();
+    // Sunshine-style application list (server-owned allowlist).
+    let mut apps_file: Option<String> = None;
+    let mut app_kill_grace = std::time::Duration::from_secs(5);
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -227,6 +231,15 @@ fn main() -> Result<()> {
             }
             "--web" => web = true,
             "--web-listen" => web_listen = args.next().expect("--web-listen needs a value"),
+            "--apps" => apps_file = Some(args.next().expect("--apps needs a value")),
+            "--app-kill-grace" => {
+                let secs: f64 = args
+                    .next()
+                    .expect("--app-kill-grace needs a value")
+                    .parse()
+                    .context("--app-kill-grace must be seconds (e.g. 5)")?;
+                app_kill_grace = std::time::Duration::from_secs_f64(secs.max(0.0));
+            }
             "-v" | "--verbose" => verbose = true,
             "--help" | "-h" => {
                 println!("usage: arsa-server [ADDR[:PORT]] [--mode capture|testcard] [--device mlx5_0] [--listen 0.0.0.0:4791] [--frame-slots 5] [--fps N]\n  \
@@ -244,6 +257,8 @@ capture: --source qemu|drm (qemu = QEMU dbus-display, the guest; drm = KMS captu
   --lossy-chroma 420|444  lossy: chroma subsampling (default 420).\n  \
   --gpu-power off|p5|p0|max|<sm>[,<mem>]  floor the NVIDIA GPU clocks with nvidia-smi, still allowing boost above the floor (needs root; warns and continues if unavailable). p5 = the measured fast floor (sm 435 / mem 810 MHz), p0/max = floor at the card's maximum (i.e. pinned), <sm>[,<mem>] = explicit MHz floors. Default off. GeForce cards reject the memory-clock floor.\n  \
   --transport auto|rdma|tcp  video transport (default auto: RDMA/RoCE when available, else TCP). Negotiated with the client; TCP sends length-prefixed coded frames on a TAG_VIDEO connection.\n  \
+  --apps FILE  enable Sunshine-style apps.json: the client may pass --app NAME to launch a server-defined app (name/id matched case-insensitively) and tie the session to its process group. Unsupported fields are ignored.\n  \
+  --app-kill-grace SECS  SIGTERM grace before SIGKILL for a launched app's process group on client disconnect (default 5).\n  \
   --web  also serve the phase-2 browser H.264 client over WebSocket/WebCodecs.\n  \
   --web-listen ADDR:PORT  browser HTTP/WebSocket listen address (default 127.0.0.1:4792).\n  \
   --idle-metrics N  log RSS/CPU/threads every N seconds, labelled idle or session (default off).\n  \
@@ -271,6 +286,18 @@ capture: --source qemu|drm (qemu = QEMU dbus-display, the guest; drm = KMS captu
     }
     let listen = with_default_port(listen.as_deref().unwrap_or(DEFAULT_LISTEN));
     init_logging(verbose);
+    let app_catalog = match apps_file.as_deref() {
+        Some(path) => {
+            let catalog = apps::AppCatalog::load(std::path::Path::new(path))?;
+            log::info!(
+                "[app] loaded {} app(s) from {path}: {}",
+                catalog.names().len(),
+                catalog.names().join(", ")
+            );
+            Some(catalog)
+        }
+        None => None,
+    };
 
     // internal: setuid-down audio helper (spawned by run_capture; runs as
     // the session user, needs no RDMA device, must not touch ibverbs)
@@ -319,6 +346,7 @@ capture: --source qemu|drm (qemu = QEMU dbus-display, the guest; drm = KMS captu
             capture_sync, audio, audio_device.as_deref(), codec, codec_auto, lossy_mbps,
             lossy_chroma444, &display_control, display_output.as_deref(), idle_metrics, pace,
             no_encrypt, web, &web_listen,
+            app_catalog, app_kill_grace,
         ),
         other => bail!("mode {other:?} not implemented yet"),
     }
@@ -409,11 +437,12 @@ fn run_testcard_server(
         let rumble_hub = rdma_display_proto::gamepad::RumbleHub::new();
         // negotiate Hello + the display-mode request, then reply (testcard has
         // a fixed 1280x800 geometry, so a request is a no-op here)
-        let (mut conn, neg, _mode, _codec_pref, _lossy_mbps, _client_caps) = rdma_display_rdma::handshake_server(
+        let (mut conn, neg, _mode, _codec_pref, _lossy_mbps, _client_caps, _app, _list_apps) = rdma_display_rdma::handshake_server(
             stream,
             rdma_display_rdma::random_nonce(),
             transport,
             rdma.is_some(),
+            false,
             None,
             None,
         )?;
@@ -948,7 +977,10 @@ fn run_capture(
     no_encrypt: bool,
     web_enabled: bool,
     web_listen: &str,
+    app_catalog: Option<apps::AppCatalog>,
+    app_kill_grace: std::time::Duration,
 ) -> Result<()> {
+    let apps_enabled = app_catalog.is_some();
     if source_name == "drm" && materialize != "vk" && codec != rdma_display_codec::Codec::Lossy {
         bail!("--source drm requires --materialize vk (KMS capture is dmabuf-only)");
     }
@@ -1239,8 +1271,23 @@ fn run_capture(
     let mut native_lease: Option<MediaLease> = None;
     let mut legacy_lease: Option<MediaLease> = None;
     let mut native_last_seq = 0u64;
+    // Sunshine-style app launched for the current session. Dropping/terminating
+    // it kills the whole process group.
+    let mut app_process: Option<apps::AppProcess> = None;
 
     loop {
+        // 0a. the launched app is part of the session lifetime: when its
+        // process (group leader) exits, close the stream and tear down.
+        let app_exit = app_process.as_mut().and_then(apps::AppProcess::poll);
+        if let Some(code) = app_exit {
+            log::info!("[server] launched app exited (code {code}); closing session");
+            if let Some(link) = session.as_mut() {
+                link.send_bye(code as u32);
+            }
+            session = None;
+            app_process = None;
+        }
+
         // 0. reap a hung-up client: the control-reader thread signals EOF
         // via the credit channel; without this, an idle capture loop (no
         // frames to send) would never notice, `session` would stay stale,
@@ -1274,8 +1321,6 @@ fn run_capture(
                 if let Some(mut a) = audio_capture.take() {
                     a.stop();
                 }
-                session_nonce.store(0, std::sync::atomic::Ordering::SeqCst);
-                *session_secret.lock().unwrap() = None;
                 pending_scanout = None;
                 have_frame = false;
                 frame_dirty = false;
@@ -1290,6 +1335,15 @@ fn run_capture(
                 client_metrics = false;
                 log::info!("[server] session ended; pipeline idle");
             }
+            if let Some(mut app) = app_process.take() {
+                log::info!("[server] stopping launched app");
+                app.terminate();
+            }
+            // No live session: drop the per-session auth secret even if setup
+            // failed before workers were created (e.g. --list-apps or a launch
+            // error), so stale secondary sockets cannot authenticate.
+            session_nonce.store(0, std::sync::atomic::Ordering::SeqCst);
+            *session_secret.lock().unwrap() = None;
             native_lease = None;
             let _ = legacy_lease.take();
             native_last_seq = 0;
@@ -1666,15 +1720,24 @@ fn run_capture(
                         None => (None, None),
                     }
                 };
-                let (mut conn, neg, mode_req, client_codec_pref, client_lossy_mbps, client_caps) =
-                    match rdma_display_rdma::handshake_server(
-                        stream,
-                        nonce,
-                        transport,
-                        rdma.is_some(),
-                        ctrl_seal.clone(),
-                        ctrl_open.clone(),
-                    ) {
+                let (
+                    mut conn,
+                    neg,
+                    mode_req,
+                    client_codec_pref,
+                    client_lossy_mbps,
+                    client_caps,
+                    requested_app,
+                    list_apps,
+                ) = match rdma_display_rdma::handshake_server(
+                    stream,
+                    nonce,
+                    transport,
+                    rdma.is_some(),
+                    apps_enabled,
+                    ctrl_seal.clone(),
+                    ctrl_open.clone(),
+                ) {
                         Ok(v) => v,
                         Err(e) => {
                             log::warn!("[server] handshake failed ({peer}): {e:#}");
@@ -1688,8 +1751,60 @@ fn run_capture(
                     reply.mode_label(),
                     reply.message
                 );
+                if !list_apps {
+                    if let Some(requested) = requested_app.as_deref() {
+                        let Some(catalog) = app_catalog.as_ref() else {
+                            let _ = rdma_display_rdma::send_app_error(
+                                &mut conn,
+                                "server has no --apps configured",
+                            );
+                            continue;
+                        };
+                        let Some(entry) = catalog.find(requested) else {
+                            let _ = rdma_display_rdma::send_app_error(
+                                &mut conn,
+                                &format!("unknown app {requested:?}"),
+                            );
+                            continue;
+                        };
+                        match apps::AppProcess::spawn(entry, app_kill_grace) {
+                            Ok(launched) => {
+                                if let Some(mut old) = app_process.take() {
+                                    old.terminate();
+                                }
+                                app_process = launched;
+                            }
+                            Err(e) => {
+                                let _ = rdma_display_rdma::send_app_error(
+                                    &mut conn,
+                                    &format!("launch {requested:?}: {e:#}"),
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                }
                 if let Err(e) = rdma_display_rdma::send_mode_reply(&mut conn, &reply) {
                     log::warn!("[server] mode reply failed ({peer}): {e:#}");
+                    continue;
+                }
+                if list_apps {
+                    match app_catalog.as_ref() {
+                        Some(catalog) => {
+                            let names = catalog.names();
+                            if let Err(e) = rdma_display_rdma::send_app_list(&mut conn, &names) {
+                                log::warn!("[server] app list reply failed ({peer}): {e:#}");
+                            } else {
+                                log::info!("[app] listed {} app(s) for {peer}", names.len());
+                            }
+                        }
+                        None => {
+                            let _ = rdma_display_rdma::send_app_error(
+                                &mut conn,
+                                "server has no --apps configured",
+                            );
+                        }
+                    }
                     continue;
                 }
                 // the client's metrics flag (Hello::CAP_METRICS) gates the

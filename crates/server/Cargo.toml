@@ -35,5 +35,6 @@ anyhow.workspace = true
 ibverbs.workspace = true
 libc = "0.2"
 serde_json = "1"
+shlex = "1"
 log.workspace = true
 env_logger.workspace = true
