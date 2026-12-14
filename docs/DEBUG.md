@@ -494,12 +494,17 @@ gamepad input but no rumble back-channel.
 case-insensitively. `cmd` is shell-quoted but not run through a shell;
 `working-dir` must exist. Apps inherit the server’s environment, so a GUI app
 needs `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR` in the server’s launch environment.
-Use `arsa-client HOST --list-apps` to verify the catalog. App stdout/stderr goes
-to the server log; there is no app log directory. Web sessions do not launch
-apps.
+Use `arsa-client HOST --list-apps` to verify the catalog. Native clients can
+also launch `--game lutris:<slug>` or `--game steam:<appid>` without an
+`apps.json` entry. Browser clients can use `http://HOST:4792/?app=NAME` (or
+`/apps` to list names), or launch a Lutris/Steam game with
+`/?source=lutris&key=<slug>` / `/?source=steam&key=<appid>`; the process group
+is tied to the browser WebSocket. Add `return=<url>` to redirect back after the
+game exits or End.
+App stdout/stderr goes to the server log; there is no app log directory.
 
 **Handshake rejects the peer.** The wire format is versioned
-(`VERSION`, currently 18). Rebuild the server and client together. The browser
+(`VERSION`, currently 19). Rebuild the server and client together. The browser
 endpoint does not use this handshake and is not covered by the native auth
 preamble.
 

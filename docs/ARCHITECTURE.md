@@ -26,7 +26,7 @@ client frees slots. Input events, audio, and control messages ride separate
 tagged TCP connections to the same server port.
 
 The protocol crate (`rdma-display-proto`) is the single source of truth for
-the wire format and is versioned (`VERSION`, currently 18). **Build the server
+the wire format and is versioned (`VERSION`, currently 19). **Build the server
 and client together** — a mismatch is rejected at `Hello`.
 
 ## 2. Data path
@@ -240,10 +240,12 @@ client                                         server
 Bye=7, Input=8, Stamp=9, Ping=10, Pong=11, Rumble=12, Codec=13, SetMode=14,
 ModeReply=15, AppList=16, AppError=17`.
 
-`Hello` carries the optional Sunshine app name/id and the `--list-apps` flag;
-`CAP_APPS` is set when the server has `--apps`. `AppList` returns the names in
-file order and ends the connection before capture; `AppError` rejects an
-unknown/unlaunchable app. Version 18 introduced the app fields and messages.
+`Hello` carries the optional Sunshine app name/id, optional built-in game
+`source`+`key`, and the `--list-apps` flag. `CAP_APPS` is set when the server
+has `--apps`, and `CAP_GAMES` advertises built-in Lutris/Steam launching.
+`AppList` returns the names in file order and ends the connection before
+capture; `AppError` rejects an unknown/unlaunchable app. Version 18 introduced
+the app fields and messages; version 19 added game source/key.
 
 `Stamp` carries the per-frame server pipeline timestamps (`t0`, `t0d`, `t0p`,
 `t1s`, `t1`, `t2`, `t2c`, …) on a cross-host comparable wall clock; `Ping`/
@@ -356,7 +358,9 @@ nothing queues and no GPU work is spent on a frame that will not be shown.
 serves a self-contained page at `/` (`Cache-Control: no-store`) and upgrades
 `/ws` to a WebSocket. The endpoint is deliberately plain HTTP/WS, with **no
 authentication and no TLS**; bind it only to a trusted interface or put it
-behind an authenticating TLS reverse proxy.
+behind an authenticating TLS reverse proxy. See
+[`nginx-web.conf.example`](nginx-web.conf.example) for an nginx WebSocket/TLS
+configuration.
 
 The HTTP listener itself owns no capture resources. Each `/ws` connection
 acquires the shared `MediaBackend` with `ActiveConsumer::Browser`, a forced
@@ -433,9 +437,15 @@ client; Firefox works but may use a slower WebCodecs H.264 path (measured
 numbers and the reverted OffscreenCanvas-worker experiment are in
 [`DEBUG.md`](DEBUG.md#3-performance)).
 
-Web mode does **not** implement authentication, TLS, WebTransport, app
-selection, lossless/PyroWave, or a display-mode request. It always streams the
-server's current desktop; Sunshine apps are native-session only (§5.6).
+Web mode does **not** implement authentication, TLS, WebTransport,
+lossless/PyroWave, or a display-mode request. It streams the server's current
+desktop, and with `--apps` a `?app=NAME` query (on `/` or `/ws`) launches that
+allowlisted app the same way as a native session (§5.6). A browser can also
+launch a game directly with `?source=lutris&key=<slug>` or
+`?source=steam&key=<appid>`; those descriptors synthesize an internal wrapper
+entry and use the same process-group lifecycle. A `return=<url>` query makes
+the page redirect back after the game exits or the browser ends the session.
+`/apps` returns the available static app names as JSON.
 
 ### 5.6 Sunshine app sessions (`--apps`)
 
@@ -453,20 +463,29 @@ Everything else — `prep-cmd`, `undo`, `detached`, `image-path`, `output`, and
 so on — is ignored. An entry with an empty command is Sunshine's “Desktop”: the
 session streams without launching anything.
 
-The native client passes `--app NAME` (or `--list-apps`); the name travels in
-`Hello.app`, and `--list-apps` uses `Hello.list_apps`. The server advertises
-`CAP_APPS` when a catalog is configured, replies with `AppList` (file order) or
-`AppError`, and ends a list request before capture. An app is launched after
-the mode request but before `ModeReply`; a launch failure rejects the session
-with `AppError`.
+The native client passes `--app NAME` (or `--list-apps`), or
+`--game lutris:<slug>` / `--game steam:<appid>`; the name or source/key travels
+in `Hello`. The server advertises `CAP_APPS` when a catalog is configured and
+`CAP_GAMES` for built-in game launching. It replies with `AppList` (file order)
+or `AppError` for list requests, and ends a list request before capture. An app
+or game is launched after the mode request but before `ModeReply`; a launch
+failure rejects the session with `AppError`.
 
 A launched app gets a fresh process group, inherits the server's environment,
 cwd, stdout/stderr, and credentials, and is owned by the session. When the
-leader exits, the server sends `Bye` with its exit code and closes the stream;
-when the client disconnects, the server sends SIGTERM to the whole group and
-SIGKILL after `--app-kill-grace` seconds (default 5). There is deliberately no
-app log directory: app output goes to the server's stdout/stderr. Web sessions
-do not launch apps. On the native client, `Bye` or a control-channel EOF is
+leader exits, the native server sends `Bye` with its exit code and closes the
+stream; a browser session receives an `{"type":"ended","reason":"app-exited",
+"app":…,"code":…}` message before the WebSocket closes. When the client
+disconnects, the server sends SIGTERM to the whole group and SIGKILL after
+`--app-kill-grace` seconds (default 5). There is deliberately no app log
+directory: app output goes to the server's stdout/stderr. Browser sessions use
+`/?app=NAME` (or `/ws?app=NAME`) to launch an allowlisted entry; the app is
+spawned after the browser acquires the media lease, and a failed launch returns
+an error frame. Browser `source=lutris` uses a wrapper that prefers
+`lutris -b` to generate a standalone run script (falling back to
+`lutris:rungame/<slug>`), while `source=steam` waits on Steam's
+`SteamLaunch AppId=<appid>` reaper so the stream follows the game rather than
+the short-lived launcher. On the native client, `Bye` or a control-channel EOF is
 terminal: it stops the session instead of reconnecting, so an app exit returns
 to the user rather than restarting the stream.
 
@@ -915,11 +934,13 @@ RDMA video stays plaintext, and `--no-encrypt` disables it.
 - **Client receive slots are host memory**; the GBM/dma-buf MR probes are in
   [`DEBUG.md`](DEBUG.md#5-client-zero-copy-c0-findings).
 - **Web mode is a separate, unauthenticated consumer**: H.264 all-intra over
-  plain WebSocket/WebCodecs, no credits, no lossless/PyroWave, no app selection,
-  and no display-mode request. It is exclusive with native sessions through the
-  shared media lease. WebCodecs requires a secure context; use localhost, a
-  browser insecure-origin exception, or an HTTPS proxy. Chrome/Chromium is the
-  recommended browser (see [`DEBUG.md`](DEBUG.md#3-performance)).
+  plain WebSocket/WebCodecs, no credits, no lossless/PyroWave, no display-mode
+  request, and optional app launch via `/?app=NAME` when `--apps` is set. It is
+  exclusive with native sessions through the shared media lease. WebCodecs
+  requires a secure context; use localhost, a browser insecure-origin exception,
+  or an HTTPS proxy. Chrome/Chromium is the recommended browser (see
+  [`DEBUG.md`](DEBUG.md#3-performance)).
 - **Sunshine apps are server-defined and session-bound**: only `name`/`id`,
-  command, and cwd are used; the app process group dies with the native session
-  (and its exit closes the stream). App stdout/stderr stays on the server.
+  command, and cwd are used; the app process group dies with the session (and
+  its exit closes the stream). App stdout/stderr stays on the server. Native
+  sessions and `/?app=NAME` browser sessions both use the catalog.

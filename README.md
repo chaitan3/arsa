@@ -47,8 +47,10 @@ local/LAN use, not a replacement for the native zero-copy client.
   No EGL/GL.
 - **Browser client** (`--web`): H.264 all-intra over WebSocket to
   WebCodecs/Canvas, with keyboard/mouse/gamepad input, optional PCM audio, a
-  bottom-right control strip, and a client-side metrics overlay. Chrome/Chromium
-  is recommended; the endpoint has no auth/TLS and is intended for local/LAN use.
+  bottom-right control strip, and a client-side metrics overlay. With `--apps`,
+  `/?app=NAME` launches that server-defined app and ties it to the browser
+  session. Chrome/Chromium is recommended; the endpoint has no auth/TLS and is
+  intended for local/LAN use.
 - **Input forwarding**: keyboard, absolute + relative pointer, and gamepads
   (rumble back-channel). A `Ctrl+Alt+G` grab (or `-g`) hands the desktop's own
   shortcuts to the remote side.
@@ -57,10 +59,13 @@ local/LAN use, not a replacement for the native zero-copy client.
   output to the client's native mode (`--native`) or an explicit `WxH@R`
   (`--set-mode`) before the session starts.
 - **Sunshine-style app launching**: point the server at an existing `apps.json`
-  and the client at an app `name` (or optional `id`). Only `name`, `cmd`,
-  `working-dir`, and their straightforward aliases are used; `prep-cmd`,
-  `detached`, `image-path`, `output`, and the rest are ignored. The app’s
-  process group is tied to the session; app exit closes the stream.
+  and a native client at an app `name` (or optional `id`), or open the browser
+  client with `/?app=NAME`. Native clients can also launch
+  `--game lutris:<slug>` or `--game steam:<appid>`; browser clients use
+  `/?source=lutris&key=<slug>` or `/?source=steam&key=<appid>`. Only
+  `name`, `cmd`, `working-dir`, and their straightforward aliases are used;
+  `prep-cmd`, `detached`, `image-path`, `output`, and the rest are ignored. The
+  app’s process group is tied to the session; app exit closes the stream.
 - **Latency metrics** end-to-end (capture → send → transfer → upload →
   present → on-screen), with cross-host clock sync, plus the audio e2e split
   (wire/ring/sink) and the A/V offset (audio vs video latency).
@@ -164,10 +169,34 @@ default (override with `--web-listen`). For another machine:
 # then open http://SERVER:4792/
 ```
 
+With an app catalog:
+
+```bash
+./target/release/arsa-server --source drm --web --web-listen 0.0.0.0:4792 \
+    --apps ~/.config/sunshine/apps.json
+# open http://SERVER:4792/?app=Steam%20Big%20Picture
+# list the allowlisted app names at http://SERVER:4792/apps
+```
+
+The app is launched when the browser WebSocket connects. Its process group is
+tied to that browser session: closing the tab or pressing **End** terminates
+it, and when the app leader exits the server sends a session-ended message and
+closes the stream. A name that is not in the catalog is rejected; the web page
+still only streams the server's current desktop, so this is an app launch
+mechanism, not window-level isolation.
+
+For Mandala-style library launches, the web endpoint also accepts
+`source=lutris&key=<slug>` or `source=steam&key=<appid>` in place of `app`.
+These synthesize launch wrappers internally (Steam tracks its `SteamLaunch`
+reaper; Lutris prefers `lutris -b` to run the game without the client). A
+`return=<url>` query redirects back after the game exits or the user presses
+End, which lets Mandala provide a Play button without building an app list.
+
 It serves an H.264 all-intra stream over WebSocket to a WebCodecs/Canvas client,
 with keyboard/mouse/gamepad input and optional PCM audio. The endpoint has **no
 authentication and no TLS**; use it on a trusted local/LAN network, or put it
-behind an authenticating HTTPS proxy.
+behind an authenticating HTTPS proxy. A ready-to-adapt nginx TLS + WebSocket
+example is in [`docs/nginx-web.conf.example`](docs/nginx-web.conf.example).
 
 The built-in listener is plain HTTP. WebCodecs requires a secure context:
 `http://localhost:4792` works, but a plain-HTTP origin on another host may not
@@ -176,8 +205,8 @@ expose it. For testing, Chrome accepts
 remote use, terminate HTTPS in front of the server. Chrome/Chromium is the
 recommended browser. Firefox works, but its WebCodecs H.264 path is slower and
 mouse movement can be choppier. The web path requires server-side Vulkan Video
-H.264 encoding; it does not support raw/lossless/PyroWave, Sunshine app
-selection, or client-requested display modes.
+H.264 encoding; it does not support raw/lossless/PyroWave or client-requested
+display modes. With `--apps`, it can launch an allowlisted app via `?app=NAME`.
 
 Capture, encode, audio, and input are owned by one shared media backend; a
 browser acquires it on WebSocket connect and releases it on close. A running
@@ -221,7 +250,15 @@ ended state and the End button becomes Reload.
 
 # ask the server to match this monitor's resolution before starting
 ./target/release/arsa-client 192.168.1.10 -f --native
+
+# launch a server-side Lutris game or Steam game
+./target/release/arsa-client 192.168.1.10 --game lutris:halo-infinite -f -g
+./target/release/arsa-client 192.168.1.10 --game steam:242550 -f -g
 ```
+
+`--game SOURCE:KEY` uses the built-in Lutris/Steam launch wrappers and is
+mutually exclusive with `--app`/`--list-apps`. The session ends when the game
+wrapper exits.
 
 The host is the first positional argument (`HOST` or `HOST:PORT`; port 4791 is
 assumed). `-s`/`--server` is the same thing.
@@ -243,11 +280,13 @@ ignored. `cmd` is parsed as a command line (shell quoting, but no shell), and
 `working-dir` is honored. An entry with no `cmd` is Sunshine's "Desktop": it
 streams without launching anything.
 
-The app's process group is tied to the native session: client disconnect sends
+The app's process group is tied to the session: client disconnect sends
 `SIGTERM`, then `SIGKILL` after `--app-kill-grace` seconds (default 5); when the
-app leader exits, the server sends `Bye` and the client stops instead of
-reconnecting. App stdout/stderr stays attached to the server log; there is no
-separate app log directory. Web sessions do not launch Sunshine apps.
+app leader exits, the native server sends `Bye` and the client stops instead of
+reconnecting, while the browser gets an `ended` message and closes its stream.
+App stdout/stderr stays attached to the server log; there is no separate app
+log directory. For the browser path, open `/?app=NAME` (or `/ws?app=NAME`);
+`/apps` returns the available names as JSON.
 
 Apps run with the server's credentials. For graphical apps, start the server as
 your desktop user (with `CAP_SYS_ADMIN`) rather than with plain `sudo`, so the
@@ -319,9 +358,9 @@ both ends.
 | `--listen ADDR:PORT` | Bind address (default `0.0.0.0:4791`). May also be given as the first positional argument, e.g. `arsa-server 0.0.0.0:4791`; a bare host gets port 4791. |
 | `--codec auto\|raw\|lossless\|h264\|h265\|av1\|lossy` | Frame coding. `lossy`/`pyrowave` selects PyroWave; `h264`/`h265`/`av1` use Vulkan Video. `auto` honours the client request, else lossless. |
 | `--transport auto\|rdma\|tcp` | Video transport (default `auto`: RDMA when possible). |
-| `--apps FILE` | Enable Sunshine-style `apps.json`; the native client can then use `--app`/`--list-apps`. Only name/id, command, and cwd are used. |
+| `--apps FILE` | Enable Sunshine-style `apps.json`; native clients use `--app`/`--list-apps`, and browser clients use `/?app=NAME` or `/ws?app=NAME` (`/apps` lists names). Only name/id, command, and cwd are used. |
 | `--app-kill-grace SECS` | SIGTERM grace before SIGKILL for a launched app’s process group on disconnect (default 5). |
-| `--web` | Also serve the browser H.264/WebCodecs client over HTTP/WebSocket. |
+| `--web` | Also serve the browser H.264/WebCodecs client over HTTP/WebSocket; `/?source=lutris&key=<slug>` and `/?source=steam&key=<appid>` launch games directly, and `return=` redirects after the session. |
 | `--web-listen ADDR:PORT` | Browser listener address (default `127.0.0.1:4792`); no auth/TLS. |
 | `--fps N` | Pacing cap; `0` = consumer-paced by client credits (default). |
 | `--pace auto\|latency\|smooth` | Frame pacing: how many frames the server keeps in flight ahead of the client's display (the flow-control window). `auto` (default) sizes it from the measured link; `latency` = 1 (present-paced, lowest latency); `smooth` = the transport maximum (smoothest). |
@@ -343,6 +382,7 @@ both ends.
 | `HOST[:PORT]` / `-s HOST` | Server address (default `127.0.0.1:4791`). |
 | `--output vk\|none` | Present in a Vulkan Wayland window (default) or headless. |
 | `--app NAME` | Launch a server-defined `apps.json` entry by name or id (case-insensitive); the session ends when the app exits. |
+| `--game SOURCE:KEY` | Launch a Lutris game (`lutris:<slug>`) or Steam game (`steam:<appid>`) with the built-in wrappers; mutually exclusive with `--app`. |
 | `--list-apps` | Authenticate, print the server’s app names, and exit without streaming. |
 | `-f`/`--fullscreen` | Fullscreen on the current output (letterboxed, aspect kept). |
 | `-g`/`--grab` | Start with the input grab on (same as `Ctrl+Alt+G`). |
@@ -418,8 +458,11 @@ Transport, codec, and presenter are independent axes:
   client. The browser client always uses H.264 all-intra.
 - **Presenter** — `vk` needs a Wayland compositor with Vulkan; `none` is headless.
   `--web` is the browser presenter and needs a WebCodecs-capable browser.
-- **App selection** — Sunshine `--app`/`--list-apps` applies to native sessions
-  only; web always streams the current desktop.
+- **App selection** — Sunshine `--app`/`--list-apps` applies to native sessions,
+  and browser sessions can launch `/?app=NAME` or `/ws?app=NAME` when `--apps`
+  is configured; `/apps` lists the catalog. Native `--game lutris:<slug>` /
+  `--game steam:<appid>` and browser `?source=...&key=...` use the built-in
+  game launchers without an `apps.json` entry.
 - **Resolution control** — the server's compositor must be **Hyprland**
   (`hyprctl`) or **KDE/KWin** (`kscreen-doctor`) for `--native`/`--set-mode`
   to do anything; otherwise the request is reported as failed and the session
