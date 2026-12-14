@@ -1,15 +1,18 @@
 # arsa
 
 A low-latency remote display system for Linux. A **server** captures a
-display (either the host's own KMS scanout or a QEMU guest's D-Bus display),
-codes each frame, and ships it to a **client** over RDMA (RoCE) or TCP. The
-client presents it in a Vulkan Wayland window or dumps it headless, and sends
-keyboard/mouse/gamepad input back to the server, which injects it via
-`uinput` (host) or the QEMU D-Bus console (guest).
+display (the host's KMS scanout, the compositor via the XDG Desktop Portal, or
+a QEMU guest's D-Bus display), codes each frame, and ships it to a **client**
+over RDMA (RoCE) or TCP. The client presents it in a Vulkan Wayland window or
+dumps it headless, and sends keyboard/mouse/gamepad input back to the server,
+which injects it via `uinput` (host) or the QEMU D-Bus console (guest). An
+optional **browser client** consumes the same stream over WebSocket with H.264
++ WebCodecs.
 
-The design goal is a short, mostly zero-copy pipeline and honest end-to-end
-latency metrics. It is a Sunshine/Parsec-style remote desktop for two Linux
-boxes on a fast link, not a browser-streaming service.
+The design goal is a short, mostly zero-copy native pipeline and honest
+end-to-end latency metrics. It is a Sunshine/Parsec-style remote desktop for
+Linux boxes on a fast link; the browser path is an additional convenience for
+local/LAN use, not a replacement for the native zero-copy client.
 
 ```
  server                                            client
@@ -42,6 +45,10 @@ boxes on a fast link, not a browser-streaming service.
   additional video queues on that same device; the server converts scanout to
   NV12 on the GPU and the decoded NV12 stays on the GPU for presentation.
   No EGL/GL.
+- **Browser client** (`--web`): H.264 all-intra over WebSocket to
+  WebCodecs/Canvas, with keyboard/mouse/gamepad input, optional PCM audio, a
+  bottom-right control strip, and a client-side metrics overlay. Chrome/Chromium
+  is recommended; the endpoint has no auth/TLS and is intended for local/LAN use.
 - **Input forwarding**: keyboard, absolute + relative pointer, and gamepads
   (rumble back-channel). A `Ctrl+Alt+G` grab (or `-g`) hands the desktop's own
   shortcuts to the remote side.
@@ -52,15 +59,17 @@ boxes on a fast link, not a browser-streaming service.
 - **Sunshine-style app launching**: point the server at an existing `apps.json`
   and the client at an app `name` (or optional `id`). Only `name`, `cmd`,
   `working-dir`, and their straightforward aliases are used; `prep-cmd`,
-  `detached`, `image-path`, `output`, and the rest are ignored.
+  `detached`, `image-path`, `output`, and the rest are ignored. The app’s
+  process group is tied to the session; app exit closes the stream.
 - **Latency metrics** end-to-end (capture → send → transfer → upload →
   present → on-screen), with cross-host clock sync, plus the audio e2e split
   (wire/ring/sink) and the A/V offset (audio vs video latency).
 
 ## Requirements
 
-- Linux on both ends. Kernel ≥ 5.8 for KMS capture (`GETFB2`), plus
-  `CAP_SYS_ADMIN` on the server (or run it as root).
+- Linux on the server; the native client is Linux too (the browser client can
+  run anywhere with a WebCodecs-capable browser). Kernel ≥ 5.8 for KMS capture
+  (`GETFB2`), plus `CAP_SYS_ADMIN` on the server (or run it as root).
 - Rust 1.85+ and a C toolchain to build.
 - **Client**: a Wayland compositor (for `--output vk`); Vulkan 1.3 with `VK_KHR_wayland_surface` and `VK_KHR_swapchain`. No EGL/GLES.
 - **Server, KMS capture**: an active DRM scanout. NVIDIA was the primary test
@@ -74,6 +83,11 @@ boxes on a fast link, not a browser-streaming service.
 - **Vulkan Video codecs (optional)**: a Vulkan driver exposing the matching
   H.264/H.265/AV1 encode extensions on the server and decode extensions on the
   client. These are hardware all-intra 4:2:0 paths.
+- **Browser client (optional)**: Chrome/Chromium recommended (Firefox works but
+  may use a slower WebCodecs H.264 path). WebCodecs needs a secure context
+  (`http://localhost` or HTTPS, or a browser insecure-origin exception), and the
+  server needs H.264 Vulkan Video encoding. The web listener is plain HTTP with
+  no authentication or TLS.
 
 ## Building
 
@@ -140,29 +154,44 @@ For a QEMU guest instead of the host:
 ./target/release/arsa-server --source qemu --dbus-socket /run/.../dbus.sock
 ```
 
-### Browser client (phase 2)
+### Browser client
 
-`arsa-server --web` also starts a browser endpoint on `127.0.0.1:4792` by default
-(override with `--web-listen`). Open:
+`arsa-server --web` also starts a browser endpoint on `127.0.0.1:4792` by
+default (override with `--web-listen`). For another machine:
 
-```text
-http://SERVER:4792/
+```bash
+./target/release/arsa-server --source drm --web --web-listen 0.0.0.0:4792
+# then open http://SERVER:4792/
 ```
 
-It serves an H.264 all-intra stream over WebSocket to a WebCodecs/Canvas client.
-This phase has browser input forwarding and optional PCM audio, but no
-authentication or lossless/PyroWave support. It is intended for local/LAN testing.
+It serves an H.264 all-intra stream over WebSocket to a WebCodecs/Canvas client,
+with keyboard/mouse/gamepad input and optional PCM audio. The endpoint has **no
+authentication and no TLS**; use it on a trusted local/LAN network, or put it
+behind an authenticating HTTPS proxy.
+
+The built-in listener is plain HTTP. WebCodecs requires a secure context:
+`http://localhost:4792` works, but a plain-HTTP origin on another host may not
+expose it. For testing, Chrome accepts
+`--unsafely-treat-insecure-origin-as-secure=http://SERVER:4792`; for regular
+remote use, terminate HTTPS in front of the server. Chrome/Chromium is the
+recommended browser. Firefox works, but its WebCodecs H.264 path is slower and
+mouse movement can be choppier. The web path requires server-side Vulkan Video
+H.264 encoding; it does not support raw/lossless/PyroWave, Sunshine app
+selection, or client-requested display modes.
+
 Capture, encode, audio, and input are owned by one shared media backend; a
 browser acquires it on WebSocket connect and releases it on close. A running
 browser or native display session excludes the other display consumer, and
-frames use a latest-wins mailbox so a slow browser cannot build a queue.
+frames use a latest-wins mailbox so a slow browser cannot build a server queue.
 Binary WebSocket frames carry `[type][unix_us timestamp][payload]`; audio is
 batched from the capture mailbox and played through a single AudioWorklet PCM
 ring buffer, and video/web connections are polled for writability so a slow
 link drops stale frames. WebTransport is deferred because it requires TLS even
 when application-level authentication is disabled.
 
-The web player has a compact bottom-right control strip and these shortcuts:
+Click the canvas (or press **Capture**) once to start pointer lock and audio;
+`AudioContext` needs that user gesture. The web player has a compact
+bottom-right control strip and these shortcuts:
 
 | Shortcut | Action |
 | --- | --- |
@@ -174,11 +203,12 @@ The web player has a compact bottom-right control strip and these shortcuts:
 
 `Esc` is browser-controlled: it releases pointer lock and may exit fullscreen.
 The **Metrics** overlay shows resolution/codec, FPS, decode time, decoder queue,
-received bitrate, frame count, audio state, and WebSocket buffering.
+received bitrate, frame count, audio state, and WebSocket buffering. These are
+client-side numbers; the decode figure includes decoder queueing and canvas
+drawing and is not comparable to the native server-pipeline metrics.
 
-```bash
-./target/release/arsa-server --source drm --web --web-listen 0.0.0.0:4792
-```
+When the native client or server ends the session, the browser shows the session
+ended state and the End button becomes Reload.
 
 ### Client
 
@@ -206,11 +236,18 @@ The server can read Sunshine's existing application list directly:
 ./target/release/arsa-client 192.168.1.10 --app "Steam Big Picture" -f -g
 ```
 
-Matching is case-insensitive. The app's process group is tied to the session:
-client disconnect sends `SIGTERM`, then `SIGKILL` after `--app-kill-grace`
-seconds (default 5); app exit closes the stream. `cmd` is parsed as a command
-line (shell quoting, but no shell), and `working-dir` is honored. An entry with
-no `cmd` is Sunshine's "Desktop": it streams without launching anything.
+Matching is case-insensitive on `name` or an optional `id`. Only the launch
+fields are used: `name`, `cmd`, optional `working-dir`, and their straightforward
+aliases; `prep-cmd`, `detached`, `image-path`, `output`, and the rest are
+ignored. `cmd` is parsed as a command line (shell quoting, but no shell), and
+`working-dir` is honored. An entry with no `cmd` is Sunshine's "Desktop": it
+streams without launching anything.
+
+The app's process group is tied to the native session: client disconnect sends
+`SIGTERM`, then `SIGKILL` after `--app-kill-grace` seconds (default 5); when the
+app leader exits, the server sends `Bye` and the client stops instead of
+reconnecting. App stdout/stderr stays attached to the server log; there is no
+separate app log directory. Web sessions do not launch Sunshine apps.
 
 Apps run with the server's credentials. For graphical apps, start the server as
 your desktop user (with `CAP_SYS_ADMIN`) rather than with plain `sudo`, so the
@@ -243,10 +280,10 @@ it mounts tracefs itself with the server's `cap_sys_admin` and writes it with
 
 ### Firewall / networking
 
-The server binds **one TCP port** (default `0.0.0.0:4791`, `--listen`). The
-client opens **four** TCP connections to that same port, distinguished by a
-one-byte tag: control, video (TCP transport only), input, and audio. So a
-single inbound TCP rule on the server is enough:
+The native server binds **one TCP port** (default `0.0.0.0:4791`,
+`--listen`). The client opens **four** TCP connections to that same port,
+distinguished by a one-byte tag: control, video (TCP transport only), input, and
+audio. A single inbound TCP rule on the server is enough for the native client:
 
 ```bash
 # ufw
@@ -258,6 +295,11 @@ sudo firewall-cmd --add-port=4791/tcp --permanent && sudo firewall-cmd --reload
 # nftables
 sudo nft add rule inet filter input tcp dport 4791 accept
 ```
+
+`--web` adds a **separate** HTTP/WebSocket listener, `127.0.0.1:4792` by
+default. If you intentionally expose the browser client on the LAN, bind it
+with `--web-listen 0.0.0.0:4792` and allow 4792/tcp. That listener has no auth
+or TLS; keep it local or put it behind an authenticating HTTPS proxy.
 
 If you use the **RDMA** transport, the endpoints (QPN/PSN/GID) are exchanged
 over the control TCP connection, so there is **no extra TCP port** — but the
@@ -277,6 +319,10 @@ both ends.
 | `--listen ADDR:PORT` | Bind address (default `0.0.0.0:4791`). May also be given as the first positional argument, e.g. `arsa-server 0.0.0.0:4791`; a bare host gets port 4791. |
 | `--codec auto\|raw\|lossless\|h264\|h265\|av1\|lossy` | Frame coding. `lossy`/`pyrowave` selects PyroWave; `h264`/`h265`/`av1` use Vulkan Video. `auto` honours the client request, else lossless. |
 | `--transport auto\|rdma\|tcp` | Video transport (default `auto`: RDMA when possible). |
+| `--apps FILE` | Enable Sunshine-style `apps.json`; the native client can then use `--app`/`--list-apps`. Only name/id, command, and cwd are used. |
+| `--app-kill-grace SECS` | SIGTERM grace before SIGKILL for a launched app’s process group on disconnect (default 5). |
+| `--web` | Also serve the browser H.264/WebCodecs client over HTTP/WebSocket. |
+| `--web-listen ADDR:PORT` | Browser listener address (default `127.0.0.1:4792`); no auth/TLS. |
 | `--fps N` | Pacing cap; `0` = consumer-paced by client credits (default). |
 | `--pace auto\|latency\|smooth` | Frame pacing: how many frames the server keeps in flight ahead of the client's display (the flow-control window). `auto` (default) sizes it from the measured link; `latency` = 1 (present-paced, lowest latency); `smooth` = the transport maximum (smoothest). |
 | `--capture-sync MODE` | When to capture, on top of the 1 ms poll that emits only when the plane's fb changes: `auto` (default) = read the current frame when the compositor's per-frame completion fence signals, falling back to `settle:2ms` while the watch calibrates; `settle[:ms]` = read the current frame `ms` after its commit (default 2 ms); `fence` = the same as `auto`, forcing the fence path. |
@@ -296,6 +342,8 @@ both ends.
 | --- | --- |
 | `HOST[:PORT]` / `-s HOST` | Server address (default `127.0.0.1:4791`). |
 | `--output vk\|none` | Present in a Vulkan Wayland window (default) or headless. |
+| `--app NAME` | Launch a server-defined `apps.json` entry by name or id (case-insensitive); the session ends when the app exits. |
+| `--list-apps` | Authenticate, print the server’s app names, and exit without streaming. |
 | `-f`/`--fullscreen` | Fullscreen on the current output (letterboxed, aspect kept). |
 | `-g`/`--grab` | Start with the input grab on (same as `Ctrl+Alt+G`). |
 | `--native` / `--set-mode WxH[@R]` | Ask the server to change its output resolution. |
@@ -313,9 +361,9 @@ both ends.
 
 ### Authentication
 
-Auth is **required**. On first run the server generates a long-term X25519 key
-(`~/.config/arsa/host.key`) and only admits clients listed in
-`~/.config/arsa/authorized_clients`. **Pairing is automatic**: the first
+Auth is **required for native sessions**. On first run the server generates a
+long-term X25519 key (`~/.config/arsa/host.key`) and only admits clients listed
+in `~/.config/arsa/authorized_clients`. **Pairing is automatic**: the first
 time a client connects it has no pinned key for that server, so it asks to pair,
 the server prints a 6-digit PIN, and the client prompts for it.
 
@@ -338,9 +386,16 @@ with per-connection keys derived from that secret. RDMA video is plaintext (the
 verbs data plane cannot be encrypted without a copy), and `--no-encrypt`
 disables stream encryption on the TCP transport.
 
+The **browser endpoint is not part of this system**: `--web` serves plain
+HTTP/WebSocket with no authentication or encryption. Keep it on localhost or a
+trusted network, or terminate HTTPS and auth in a reverse proxy. Do not expose
+port 4792 directly to the internet.
+
 **Shortcut:** `Ctrl+Alt+G` (or `-g` at startup) grabs keyboard+mouse for the
 remote side — the local compositor's own shortcuts (Alt+F4, Alt+Tab, …) are
-forwarded too. `Ctrl+Alt+G` again is the only way to give control back.
+forwarded too. `Ctrl+Alt+G` again is the only way to give control back. In the
+browser, the same shortcut captures/releases pointer lock and updates the
+bottom-right controls.
 
 ## Supported combinations
 
@@ -351,19 +406,24 @@ forwarded too. `Ctrl+Alt+G` again is the only way to give control back.
 | `--source qemu` | `--input qemu` | `--output vk` | Guest over QEMU's D-Bus display. |
 | `--source qemu` | `--input qemu` | `--output none` | Guest, headless. |
 | `--source portal` | `--input uinput` | `--output vk` | Compositor capture (no root). |
+| `--source drm\|qemu\|portal` | paired input | `--web` + browser | H.264/WebCodecs only, no auth/TLS; exclusive with native. Chrome/Chromium recommended. |
 
 Transport, codec, and presenter are independent axes:
 
 - **Transport** — `rdma` requires a RoCE-capable NIC + routable GID on *both*
   ends; `tcp` works anywhere; `auto` picks RDMA when both sides advertise it.
-- **Codec** — `raw` and `lossless` work with any client. `lossy`/`pyrowave`
+- **Codec** — `raw` and `lossless` work with any native client. `lossy`/`pyrowave`
   needs `libpyrowave-shared.so` on both ends. `h264`/`h265`/`av1` need matching
-  Vulkan Video encode support on the server and decode support on the client.
+  Vulkan Video encode support on the server and decode support on the native
+  client. The browser client always uses H.264 all-intra.
 - **Presenter** — `vk` needs a Wayland compositor with Vulkan; `none` is headless.
+  `--web` is the browser presenter and needs a WebCodecs-capable browser.
+- **App selection** — Sunshine `--app`/`--list-apps` applies to native sessions
+  only; web always streams the current desktop.
 - **Resolution control** — the server's compositor must be **Hyprland**
   (`hyprctl`) or **KDE/KWin** (`kscreen-doctor`) for `--native`/`--set-mode`
   to do anything; otherwise the request is reported as failed and the session
-  runs at the server's current resolution.
+  runs at the server's current resolution. Web sessions do not request a mode.
 - **GPUs** — the server capture path was developed and tested on NVIDIA
   (KMS + Vulkan dmabuf import); a `plain` materializer handles host-linear
   scanouts. The client presenter uses Vulkan (host-buffer upload for raw/lossless,
@@ -372,11 +432,11 @@ Transport, codec, and presenter are independent axes:
 ## Documentation
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — design and architecture:
-  the data path, capture sources, transport/protocol, codecs, presenter,
-  input, display-mode control.
-- [`docs/DEBUG.md`](docs/DEBUG.md) — debugging and performance: the metrics
-  model, the capture-sync/handover investigation, measured numbers, and
-  troubleshooting.
+  the data path, capture sources, transport/protocol, web mode, Sunshine app
+  sessions, codecs, presenter, input, and display-mode control.
+- [`docs/DEBUG.md`](docs/DEBUG.md) — debugging and performance: the native and
+  browser metrics models, browser performance, the capture-sync/handover
+  investigation, measured numbers, and troubleshooting.
 
 ## License
 

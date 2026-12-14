@@ -85,9 +85,30 @@ peak-to-peak over a ~2.6 s window, `playback::Ring::observe`), clamped to
 (default 0) and `--audio-target-clamp-ms` overrides the 20 ms cap; the overlay
 shows the adaptive target as `jit` and the delay as `align`.
 
+### Browser metrics (`--web`)
+
+The browser overlay is a **separate, client-side measurement**; it does not use
+the native `Stamp`/`Ping` pipeline and cannot be compared stage-for-stage with
+the table above. It shows:
+
+- resolution and WebCodecs codec string;
+- output FPS (decoded frames emitted in the last 500 ms);
+- `decode` = local time from `VideoDecoder.decode()` submission until after
+  `canvas.drawImage(frame)` returns, EMA-smoothed;
+- `queue` = `VideoDecoder.decodeQueueSize`;
+- receive bitrate from WebSocket bytes, total output frames, `AudioContext`
+  state/mute, and `WebSocket.bufferedAmount`.
+
+The decode figure therefore includes the decoder's queueing and the main-thread
+canvas draw. It is useful for browser-to-browser comparisons but not for
+comparing against the native 5–15 ms Vulkan path. The browser also receives the
+server capture timestamp in the binary frame header, but currently uses local
+`performance.now()` for the WebCodecs chunk timestamp; audio is ring-buffer
+paced rather than scheduled against the server clock.
+
 ## 2. Overlays, logs, and diagnostics
 
-Both binaries log through `log` + `env_logger`. By default they print the
+Both native binaries log through `log` + `env_logger`. By default they print the
 user-facing lines — init, connection/disconnect, and feature-disabling failures
 (`info`/`warn`). `-v`/`--verbose` adds per-frame/per-event/setup/timing detail
 (`debug`). The `RUST_LOG` environment variable overrides either default, e.g.
@@ -96,11 +117,21 @@ user-facing lines — init, connection/disconnect, and feature-disabling failure
 
 - **`--metrics`** (client): per-stage video latency overlay + clock-sync pings,
   plus the audio e2e split (xfer/ring/sink) and A/V offset.
+- **Browser overlay** (`--web`): client-only FPS/decode/queue/bitrate/audio/WS
+  buffering; enabled with the Metrics button or `Ctrl+Alt+M`. See the Browser
+  metrics subsection above.
 - **`--idle-metrics N`** (server): log RSS/CPU/threads every N seconds.
 - **`--input-test`** (server): synthesize a test input sequence.
 - Lossy decode planes are sampled directly on the client Vulkan device; the old dma-buf import diagnostics and CPU fallback switch no longer apply.
 - Capture-sync logs (`[capture-drm] …`) report when the fence watch is
   unavailable and the mode falls back to `settle`.
+- Web logs use `[web]`: HTTP requests, first H.264 config/description bytes,
+  reconfigs, malformed input, and connection-end errors. The browser-side
+  equivalents are the status toast and the Metrics panel.
+- Shared backend/app lifecycle uses `[media]` (`acquired`/`release`) and
+  `[app]` (`launched`, `exited`, termination/list failures). Those lines are the
+  quickest way to see which consumer owns the display or why a Sunshine app
+  request was rejected.
 
 ## 3. Performance
 
@@ -126,6 +157,38 @@ overlay; switching the final raw shader to read the host buffer directly would
 save the copy but make filtering and future direct-scanout work harder. The
 benchmark is intentionally compute-only and does not include compositor
 presentation.
+
+### Browser decode: Chrome vs Firefox
+
+The web client’s decode time is sensitive to the browser’s H.264/WebCodecs
+implementation, not just the server. On the current test setup, with the same
+server, stream, and machine:
+
+| browser | observed rate | web decode time | input feel |
+| --- | ---: | ---: | --- |
+| Chrome/Chromium | 50–60 fps | 15–20 ms | smooth |
+| Firefox | lower | 30–40 ms | noticeably choppier |
+| Firefox + OffscreenCanvas worker | — | 60–120 ms | worse; reverted |
+
+Chrome is likely using its hardware H.264/VA-API path efficiently. Firefox
+appears to use a slower WebCodecs path (software H.264 or a costly readback).
+The worker experiment moved decode + `drawImage` to a dedicated worker with an
+`OffscreenCanvas`, but Firefox’s worker/OffscreenCanvas compositing path made
+decode latency much worse, so it was reverted. A worker-only decode with
+`VideoFrame` transfer back to the main canvas remains an untested future
+experiment; it still depends on Firefox’s decoder backend and may not beat
+Chrome.
+
+Consequences for debugging:
+
+- Treat the native 5–15 ms Vulkan figure and the web 15–20 ms figure as
+  different measurements (web includes decoder queue + canvas draw).
+- If Firefox is slow, compare with Chrome before blaming the server/network.
+- On Firefox, check `about:support` H.264 hardware-decoding status and CPU use
+  during the stream. Firefox may still use software decoding even when the
+  system FFmpeg advertises VA-API.
+- The web server has no decoder-queue cap; a rising `queue`/decode time means
+  the browser cannot keep up and frames are accumulating client-side.
 
 ## 4. Capture sync / handover investigation
 
@@ -383,8 +446,62 @@ host mapping fails, raise the lock limit or add `cap_ipc_lock`; if only the
 current Vulkan type fails and it is `DEVICE_LOCAL`, prefer a system-memory
 type or `VK_EXT_external_memory_host`.
 
+**Web page is unreachable.** `--web` listens on `127.0.0.1:4792` by default.
+For another machine use `--web-listen 0.0.0.0:4792` (or a specific LAN
+address), open port 4792, and browse to `http://SERVER:4792/`. There is no TLS
+or authentication on this listener; do not expose it to an untrusted network.
+If the page loads but `/ws` fails, check for a proxy that strips the WebSocket
+upgrade.
+
+**“WebCodecs is unavailable”.** WebCodecs is a secure-context API.
+`http://localhost:4792` qualifies; a plain-HTTP origin on another host may not
+in Chrome/Firefox. Use a TLS reverse proxy, or Chrome’s
+`--unsafely-treat-insecure-origin-as-secure=http://SERVER:4792` for testing.
+The browser must also expose H.264 decoding to WebCodecs; Chrome/Chromium is
+the recommended client.
+
+**Web connects but shows no video / “no captured frame”, or says the media
+session is already owned.** The browser and native sessions are exclusive. Close
+the native client (or wait for its lease to release); the server logs
+`[media] acquired by Browser` / `released by Browser`. Web mode always requests
+H.264, so the server also needs a working Vulkan Video H.264 encoder even when
+the native session would use raw/lossless/PyroWave.
+
+**Web video is choppy or decode time is high.** This is usually the browser’s
+decoder path, not the server. Chrome typically decodes hardware H.264 in
+15–20 ms here; Firefox is slower (30–40 ms) and its OffscreenCanvas-worker
+variant was 60–120 ms and was reverted. Check `queue` and `decode` in the
+overlay; a rising queue means the browser cannot keep up. Compare the same
+stream in Chrome before tuning the server. Firefox `about:support` shows
+whether H.264 hardware decoding is active.
+
+**Web audio is silent or stutters.** Click the canvas or press Capture first —
+`AudioContext` starts from a user gesture. Audio is enabled unless the server
+runs `--no-audio`. The server batches up to 8 × 5 ms packets per video iteration
+and the browser uses one AudioWorklet ring; a persistent crackle usually means
+the browser tab is starved or the audio device/session is wrong, not packet
+loss. The Audio button/`Ctrl+Alt+A` toggles mute.
+
+**Web mouse/keyboard does not reach the guest.** Click the canvas to request
+pointer lock (or press Capture/`Ctrl+Alt+G`). `Esc` is browser-controlled and
+releases pointer lock; browser-reserved shortcuts cannot be captured reliably.
+Pressed keys/buttons/gamepads are released on blur, tab hide, pointer-lock
+exit, and disconnect, so re-capture after switching windows. Web mode has
+gamepad input but no rumble back-channel.
+
+**Sunshine app does not launch.** Confirm the server was started with
+`--apps FILE`, the JSON has an `apps` array, and the name/`id` matches
+case-insensitively. `cmd` is shell-quoted but not run through a shell;
+`working-dir` must exist. Apps inherit the server’s environment, so a GUI app
+needs `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR` in the server’s launch environment.
+Use `arsa-client HOST --list-apps` to verify the catalog. App stdout/stderr goes
+to the server log; there is no app log directory. Web sessions do not launch
+apps.
+
 **Handshake rejects the peer.** The wire format is versioned
-(`VERSION`, currently 17). Rebuild the server and client together.
+(`VERSION`, currently 18). Rebuild the server and client together. The browser
+endpoint does not use this handshake and is not covered by the native auth
+preamble.
 
 ## 8. Useful commands
 
@@ -403,4 +520,14 @@ getcap target/release/arsa-server
 
 # advertise the current monitor mode to the server
 ./target/release/arsa-client HOST -f --native
+
+# browser endpoint on the LAN (no auth/TLS; trusted network only)
+./target/release/arsa-server --source drm --web --web-listen 0.0.0.0:4792
+curl -I http://127.0.0.1:4792/          # page available?
+# watch web/backend/app lifecycle
+RUST_LOG=rdma_display_server=debug ./target/release/arsa-server --web --apps ~/.config/sunshine/apps.json
+
+# Sunshine app catalog / launch
+./target/release/arsa-client HOST --list-apps
+./target/release/arsa-client HOST --app "Steam Big Picture" -f -g
 ```

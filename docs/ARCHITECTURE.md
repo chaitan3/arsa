@@ -8,7 +8,7 @@ instructions see the top-level [`README.md`](../README.md).
 
 arsa moves display frames from a Linux **server** to a Linux
 **client** with a short, mostly zero-copy pipeline, and sends input back the
-other way. Two capture sources are supported behind one `CaptureSource`
+other way. Three capture sources are supported behind one `CaptureSource`
 trait:
 
 - **KMS/DRM** (`--source drm`): the host's own scanout framebuffer, read via
@@ -16,6 +16,8 @@ trait:
   path.
 - **QEMU D-Bus** (`--source qemu`): a QEMU guest's display via
   `org.qemu.Display1` scanout signals.
+- **Portal ScreenCast** (`--source portal`): compositor capture through
+  `org.freedesktop.portal.ScreenCast` and PipeWire (§4.3).
 
 A frame is captured, optionally coded, and placed in a staging slot; the slot
 is RDMA-WRITEn (or sent over TCP) into a client receive slot; the client
@@ -24,7 +26,7 @@ client frees slots. Input events, audio, and control messages ride separate
 tagged TCP connections to the same server port.
 
 The protocol crate (`rdma-display-proto`) is the single source of truth for
-the wire format and is versioned (`VERSION`, currently 17). **Build the server
+the wire format and is versioned (`VERSION`, currently 18). **Build the server
 and client together** — a mismatch is rejected at `Hello`.
 
 ## 2. Data path
@@ -55,6 +57,13 @@ The client also runs:
 - the **control channel** (`TAG_CONTROL`) for the handshake, mode request,
   credits, per-frame stamps, and clock-sync pings.
 
+An optional **browser client** (`arsa-server --web`, §5.5) consumes the same
+captured/encoded stream over WebSocket. It is H.264 all-intra only, uses
+WebCodecs + Canvas instead of the Vulkan presenter, sends JSON input and PCM
+audio over the same socket, has no credit protocol (latest-wins plus socket
+writability), and is not authenticated. Native and browser display consumers
+are mutually exclusive through the shared `MediaBackend` lease.
+
 ## 3. Workspace layout
 
 ```
@@ -66,10 +75,11 @@ arsa/
 │   ├── vkcodec/      # server Vulkan compute lossless encoder
 │   ├── rdma/         # verbs setup, QP bring-up, slot MRs, WRITE loop, slots
 │   ├── audio/        # PipeWire/Pulse monitor capture + client playback, wire format
+│   ├── auth/         # X25519/SPAKE2 pairing, Noise IK, per-stream encryption
 │   ├── lifecycle/    # lazy per-session bring-up/teardown helpers
 │   ├── pipeline/     # shared GPU/FrameCodec + MediaBackend (capture/encode/audio/input owner)
 │   ├── client/       # binary: control handshake, presenter, input, metrics
-│   └── server/       # binary: wires capture → codec → transport + control channel
+│   └── server/       # binary: native transport + web endpoint + apps.json + control channel
 ├── docs/             # ARCHITECTURE.md, DEBUG.md
 ├── scripts/          # build-pyrowave-docker.sh
 ├── install.sh        # release build + setcap
@@ -203,18 +213,20 @@ the client's present rate paces the server's sends.
 
 ### 5.2 Control protocol (`crates/proto`)
 
-Framing: every message is `u32 payload_len | u32 msg_type | payload`,
-little-endian. The first byte of every connection is a tag so the server routes
-explicitly: `TAG_CONTROL=0x01`, `TAG_AUDIO=0x02`, `TAG_INPUT=0x03`,
+Framing: every native message is `u32 payload_len | u32 msg_type | payload`,
+little-endian. The first byte of every native connection is a tag so the server
+routes explicitly: `TAG_CONTROL=0x01`, `TAG_AUDIO=0x02`, `TAG_INPUT=0x03`,
 `TAG_VIDEO=0x04`.
 
-Handshake:
+Handshake (native; the auth preamble in §11 runs before `Hello`):
 
 ```
 client                                         server
-  │── Hello {magic, version, caps} ───────────►│   negotiate transport (CAP_RDMA)
+  │── Hello {magic, version, caps, app?} ─────►│   negotiate transport (CAP_RDMA/CAP_APPS)
   │── SetMode {Keep|Set|Reset} ───────────────►│   apply to the compositor (§9)
+  │                                            │   launch app before the reply (§5.6)
   │◄───────────────────── ModeReply ───────────│
+  │◄──────────────────── AppList or AppError ──│   only for --list-apps
   │◄────────────────────────── Meta ───────────│   display geometry
   │◄───────────────────────── Codec ───────────│   codec id + slot size + chroma
   │── (RDMA endpoint exchange: QPN/PSN/GID) ───►│   over the control connection
@@ -226,7 +238,12 @@ client                                         server
 
 `MsgType`: `Hello=1, Meta=2, QpEndpoint=3, Buffers=4, Ready=5, Credit=6,
 Bye=7, Input=8, Stamp=9, Ping=10, Pong=11, Rumble=12, Codec=13, SetMode=14,
-ModeReply=15`.
+ModeReply=15, AppList=16, AppError=17`.
+
+`Hello` carries the optional Sunshine app name/id and the `--list-apps` flag;
+`CAP_APPS` is set when the server has `--apps`. `AppList` returns the names in
+file order and ends the connection before capture; `AppError` rejects an
+unknown/unlaunchable app. Version 18 introduced the app fields and messages.
 
 `Stamp` carries the per-frame server pipeline timestamps (`t0`, `t0d`, `t0p`,
 `t1s`, `t1`, `t2`, `t2c`, …) on a cross-host comparable wall clock; `Ping`/
@@ -332,6 +349,127 @@ subsampled — the window is new there. Beyond the window, frames are dropped
 **latest-wins** at both the server's capture mailbox and the client's drain, so
 nothing queues and no GPU work is spent on a frame that will not be shown.
 
+### 5.5 Web mode (`--web`)
+
+`arsa-server --web` starts a separate HTTP/WebSocket listener (default
+`127.0.0.1:4792`, `--web-listen ADDR:PORT`) after the startup preflight. It
+serves a self-contained page at `/` (`Cache-Control: no-store`) and upgrades
+`/ws` to a WebSocket. The endpoint is deliberately plain HTTP/WS, with **no
+authentication and no TLS**; bind it only to a trusted interface or put it
+behind an authenticating TLS reverse proxy.
+
+The HTTP listener itself owns no capture resources. Each `/ws` connection
+acquires the shared `MediaBackend` with `ActiveConsumer::Browser`, a forced
+H.264 codec, the server-default connector, and a fresh rumble hub. Acquisition
+starts capture, encode, input, and audio; releasing the `MediaLease` on socket
+close stops them. The lease is exclusive, so a running browser and a native
+display session cannot coexist (§6).
+
+**Video.** The server waits for the first H.264 access unit, extracts its
+SPS/PPS, builds a WebCodecs `avc1.PPCCLL` configuration with an
+AVCDecoderConfigurationRecord (`description`, base64 in the config JSON), and
+sends a text config:
+
+```json
+{"type":"config","codec":"avc1.4D4034","width":1920,"height":1080,
+ "description":"…","audio":{"rate":48000,"channels":2}}
+```
+
+Every following binary message is:
+
+```text
+kind: u8 | unix_us: u64 LE | payload
+```
+
+`kind=0` is one H.264 all-intra access unit converted from Annex-B to AVCC
+length-prefixed NAL units. `kind=1` is a batch of interleaved f32le stereo PCM
+at 48 kHz; the timestamp is the first packet's capture timestamp. The browser
+feeds video to `VideoDecoder` with `optimizeForLatency` and
+`hardwareAcceleration:'prefer-hardware'`, then draws each `VideoFrame` to a
+Canvas. A parameter-set or geometry change sends a new config message.
+
+The WebCodecs chunk timestamp is the browser's local decode-submission time;
+the server's `unix_us` is carried on the wire but is not currently used to
+schedule video. Audio playback is also ring-buffer paced rather than
+server-clock scheduled. Both timestamps are available for future A/V sync.
+
+**Audio.** The web adapter drains the capture mailbox in bounded batches of up
+to 8 packets (8 × 5 ms = 40 ms) per video iteration, so the 200 packets/s
+capture rate is not truncated to the ~60 Hz video loop. The browser creates
+one `AudioWorklet` PCM ring buffer (target ~25 ms, trim above ~250 ms, hard cap
+2 s) and resumes `AudioContext` on the first click/capture gesture. There is
+one playback path, not one timer per packet.
+
+**Backpressure and flow control.** Web sessions do not use `Stamp`, `Credit`,
+or the native frame window. The backend publishes only the latest encoded
+frame; the web loop advances its sequence even when the socket is not writable,
+so stale frames are dropped instead of queued. It polls `POLLOUT` and uses a
+250 ms socket write timeout. Audio is sent only while the socket is writable.
+There is no decoder-queue cap in the browser, so a slow decoder can still build
+its own queue; the metrics overlay exposes that queue.
+
+**Input.** The browser sends JSON text messages on the same WebSocket:
+`key`, `btn`, `abs`, `rel`, `gpbtn`, and `gpaxis`. Pointer capture uses
+`requestPointerLock({unadjustedMovement:true})` with relative deltas; without
+lock it maps the pointer through the letterboxed canvas to absolute guest
+coordinates. Gamepads are polled from `navigator.getGamepads()` every 16 ms;
+the web path has no rumble back-channel. Keyboard `code` values are mapped to
+Linux keycodes/qnum on the server. Held keys, buttons, and gamepad state are
+released on blur, visibility change, pointer-lock exit, page hide, or socket
+close, so a browser disconnect cannot leave a key stuck in `uinput`.
+
+**UI and metrics.** The compact bottom-right strip exposes Capture, Fullscreen,
+Metrics, Audio, and End. `Ctrl+Alt+G/F/M/A/Q` mirror those actions;
+`Ctrl+Alt+G` matches the native capture shortcut. `Esc` remains
+browser-controlled (it releases pointer lock and may exit fullscreen). The
+metrics panel is client-side only: resolution/codec, output FPS, decode time,
+`VideoDecoder.decodeQueueSize`, received bitrate, frame count, audio state, and
+WebSocket buffering. Its decode figure starts at `decode()` and ends after
+`drawImage()`, so it includes the decoder queue and main-thread draw and is not
+comparable to the native server-pipeline stamps in §1 of `DEBUG.md`.
+
+Browsers differ substantially here: Chrome/Chromium is the recommended web
+client; Firefox works but may use a slower WebCodecs H.264 path (measured
+numbers and the reverted OffscreenCanvas-worker experiment are in
+[`DEBUG.md`](DEBUG.md#3-performance)).
+
+Web mode does **not** implement authentication, TLS, WebTransport, app
+selection, lossless/PyroWave, or a display-mode request. It always streams the
+server's current desktop; Sunshine apps are native-session only (§5.6).
+
+### 5.6 Sunshine app sessions (`--apps`)
+
+`arsa-server --apps path/to/apps.json` loads Sunshine's application catalog
+(`crates/server/src/apps.rs`). The canonical shape is an object with an `apps`
+array; a bare array is also accepted. Only launch-relevant fields are used:
+
+- `name` (required; `id` is an accepted alias, and matching checks both
+  case-insensitively);
+- `cmd` (string or string array; `command`/`arguments`/`args` are accepted
+  aliases), split with shell-quoting rules but **not** run through a shell;
+- `working-dir` (`cwd` alias, with `~` expansion).
+
+Everything else — `prep-cmd`, `undo`, `detached`, `image-path`, `output`, and
+so on — is ignored. An entry with an empty command is Sunshine's “Desktop”: the
+session streams without launching anything.
+
+The native client passes `--app NAME` (or `--list-apps`); the name travels in
+`Hello.app`, and `--list-apps` uses `Hello.list_apps`. The server advertises
+`CAP_APPS` when a catalog is configured, replies with `AppList` (file order) or
+`AppError`, and ends a list request before capture. An app is launched after
+the mode request but before `ModeReply`; a launch failure rejects the session
+with `AppError`.
+
+A launched app gets a fresh process group, inherits the server's environment,
+cwd, stdout/stderr, and credentials, and is owned by the session. When the
+leader exits, the server sends `Bye` with its exit code and closes the stream;
+when the client disconnects, the server sends SIGTERM to the whole group and
+SIGKILL after `--app-kill-grace` seconds (default 5). There is deliberately no
+app log directory: app output goes to the server's stdout/stderr. Web sessions
+do not launch apps. On the native client, `Bye` or a control-channel EOF is
+terminal: it stops the session instead of reconnecting, so an app exit returns
+to the user rather than restarting the stream.
+
 ## 6. Codecs (`crates/codec`, `crates/vkcodec`)
 
 Selected with the server's `--codec auto|raw|lossless|h264|h265|av1|lossy` (default `auto`). `lossy`/`pyrowave` aliases the PyroWave path.
@@ -358,15 +496,18 @@ input sink, geometry, and teardown. Transports are thin adapters:
 
 - native: acquires a lease on control-connect, drains the latest encoded frame,
   and writes it into the RDMA/TCP slot with the existing slot/credit logic;
-- browser: acquires a lease on `/ws`, sends the latest frame over WebSocket,
-  and releases on close.
+- browser: acquires a lease on `/ws`, sends the latest H.264 frame over
+  WebSocket, and releases on close.
 
-The backend publishes a single latest frame (with a sequence number) rather
-than a queue, so a slow consumer drops stale frames instead of adding latency.
-`MediaLease` is exclusive: raw/lossless/PyroWave native sessions reserve the
-same backend without starting its producer, so browser and native display
-consumers can never run at the same time. Audio and input are created and
-stopped with the lease, not by each transport.
+Each `EncodedVideo` carries the codec bytes, H.264 parameter sets, keyframe
+flag, capture timestamp, and geometry. The backend publishes a single latest
+frame with a sequence number rather than a queue, so a slow consumer drops
+stale frames instead of adding latency. `MediaLease` is exclusive
+(`ActiveConsumer::Native` or `Browser`): raw/lossless/PyroWave native sessions
+reserve the same backend without starting its producer, so browser and native
+display consumers can never run at the same time. Audio and input are created
+and stopped with the lease, not by each transport. The native adapter uses the
+codec negotiated in `Hello`; the web adapter always requests H.264.
 
 ### Lossless (v2)
 
@@ -725,9 +866,12 @@ adds an optional audio-only delay for manual A/V alignment (default 0), and
 
 ## 11. Authentication (`crates/auth`)
 
-Auth is required. Each end has a long-term **X25519 static key** (server
-`host.key`, client `id.key`); the server keeps an `authorized_clients` list and
-the client a `known_servers` pin list (both `name key` text files).
+Auth is required **for native sessions**. Each end has a long-term **X25519
+static key** (server `host.key`, client `id.key`); the server keeps an
+`authorized_clients` list and the client a `known_servers` pin list (both
+`name key` text files). The browser endpoint is outside this system: `--web`
+serves plain HTTP/WebSocket with no authentication or encryption, so bind it
+locally or put it behind an authenticating TLS proxy.
 
 A preamble runs on the control connection *before* `Hello`: one method byte,
 then either a Noise `IK` handshake (an already-paired client, whose static key
@@ -770,3 +914,12 @@ RDMA video stays plaintext, and `--no-encrypt` disables it.
   system-dmabuf import failure and the legacy GL path entirely.
 - **Client receive slots are host memory**; the GBM/dma-buf MR probes are in
   [`DEBUG.md`](DEBUG.md#5-client-zero-copy-c0-findings).
+- **Web mode is a separate, unauthenticated consumer**: H.264 all-intra over
+  plain WebSocket/WebCodecs, no credits, no lossless/PyroWave, no app selection,
+  and no display-mode request. It is exclusive with native sessions through the
+  shared media lease. WebCodecs requires a secure context; use localhost, a
+  browser insecure-origin exception, or an HTTPS proxy. Chrome/Chromium is the
+  recommended browser (see [`DEBUG.md`](DEBUG.md#3-performance)).
+- **Sunshine apps are server-defined and session-bound**: only `name`/`id`,
+  command, and cwd are used; the app process group dies with the native session
+  (and its exit closes the stream). App stdout/stderr stays on the server.
