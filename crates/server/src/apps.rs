@@ -52,7 +52,107 @@ impl AppEntry {
                 .as_deref()
                 .is_some_and(|id| id.eq_ignore_ascii_case(requested))
     }
+
+    /// Build a launch entry for a Mandala game descriptor (`source` + `key`).
+    ///
+    /// The wrapper keeps the launched process alive for the actual game:
+    /// Steam is tracked through its `SteamLaunch AppId=<appid>` reaper process,
+    /// and Lutris uses `--output-script` when available so the game runs in the
+    /// foreground without the Lutris client.
+    pub fn for_game(source: &str, key: &str) -> Result<Self> {
+        let (name, script) = match source {
+            "lutris" => {
+                if key.is_empty()
+                    || key.starts_with('-')
+                    || !key
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                {
+                    bail!("invalid Lutris game key {key:?}");
+                }
+                (format!("lutris:{key}"), LUTRIS_WRAPPER)
+            }
+            "steam" => {
+                if key.is_empty() || !key.chars().all(|c| c.is_ascii_digit()) {
+                    bail!("invalid Steam appid {key:?}");
+                }
+                (format!("steam:{key}"), STEAM_WRAPPER)
+            }
+            other => bail!("unsupported game source {other:?}"),
+        };
+        Ok(Self {
+            name: name.clone(),
+            id: Some(name),
+            argv: vec![
+                "bash".to_string(),
+                "-c".to_string(),
+                script.to_string(),
+                "arsa-launch".to_string(),
+                key.to_string(),
+            ],
+            cwd: None,
+        })
+    }
+
+    /// Resolve an app-catalog name or a typed source+key game request.
+    /// Returns `None` for the desktop stream.
+    pub fn resolve(
+        catalog: Option<&AppCatalog>,
+        app: Option<&str>,
+        source: Option<&str>,
+        key: Option<&str>,
+    ) -> Result<Option<Self>> {
+        if app.is_some() && (source.is_some() || key.is_some()) {
+            bail!("specify either app or source+key");
+        }
+        if let Some(name) = app {
+            let catalog = catalog.context("server has no --apps configured")?;
+            let entry = catalog
+                .find(name)
+                .with_context(|| format!("unknown app {name:?}"))?;
+            return Ok(Some(entry.clone()));
+        }
+        if source.is_some() || key.is_some() {
+            let (Some(source), Some(key)) = (source, key) else {
+                bail!("source and key must be provided together");
+            };
+            return Ok(Some(Self::for_game(source, key)?));
+        }
+        Ok(None)
+    }
 }
+
+const STEAM_WRAPPER: &str = r#"set -u
+appid=$1
+steam -silent -applaunch "$appid" >/dev/null 2>&1 || exit 1
+pattern="SteamLaunch AppId=$appid([^0-9]|$)"
+seen=0
+for ((i=0; i<600; i++)); do
+    if pgrep -f "$pattern" >/dev/null 2>&1; then seen=1; break; fi
+    sleep 0.1
+done
+if [ "$seen" -ne 1 ]; then
+    echo "arsa: Steam app $appid did not start" >&2
+    exit 1
+fi
+while pgrep -f "$pattern" >/dev/null 2>&1; do
+    sleep 0.5
+done
+"#;
+
+const LUTRIS_WRAPPER: &str = r#"set -u
+slug=$1
+tmp=$(mktemp -d)
+script="$tmp/run.sh"
+if lutris -b "$script" "$slug" >/dev/null 2>&1 && [ -s "$script" ]; then
+    bash "$script"
+    status=$?
+    rm -rf "$tmp"
+    exit $status
+fi
+rm -rf "$tmp"
+exec lutris "lutris:rungame/$slug"
+"#;
 
 #[derive(Debug, Clone)]
 pub struct AppCatalog {
@@ -317,5 +417,41 @@ mod tests {
     fn desktop_entry_has_empty_argv() {
         let catalog = AppCatalog::parse(r#"{"apps":[{"name":"Desktop"}]}"#).unwrap();
         assert!(catalog.find("desktop").unwrap().argv.is_empty());
+    }
+
+    #[test]
+    fn game_descriptors_build_wrappers_and_validate_keys() {
+        let lutris = AppEntry::for_game("lutris", "halo-infinite").unwrap();
+        assert_eq!(lutris.name, "lutris:halo-infinite");
+        assert_eq!(lutris.argv[0], "bash");
+        assert_eq!(lutris.argv[4], "halo-infinite");
+        assert!(lutris.argv[2].contains("rungame"));
+
+        let steam = AppEntry::for_game("steam", "1240440").unwrap();
+        assert_eq!(steam.name, "steam:1240440");
+        assert_eq!(steam.argv[4], "1240440");
+        assert!(steam.argv[2].contains("SteamLaunch AppId"));
+
+        assert!(AppEntry::for_game("lutris", "../bad").is_err());
+        assert!(AppEntry::for_game("lutris", "-bad").is_err());
+        assert!(AppEntry::for_game("steam", "not-an-appid").is_err());
+        assert!(AppEntry::for_game("emulator", "ps2").is_err());
+    }
+
+    #[test]
+    fn resolves_catalog_apps_or_typed_games() {
+        let catalog =
+            AppCatalog::parse(r#"{"apps":[{"name":"Desktop"}]}"#).unwrap();
+        assert!(AppEntry::resolve(Some(&catalog), Some("desktop"), None, None)
+            .unwrap()
+            .is_some());
+        assert!(
+            AppEntry::resolve(Some(&catalog), Some("desktop"), Some("steam"), Some("1"))
+                .is_err()
+        );
+        assert!(AppEntry::resolve(None, None, Some("steam"), Some("242550"))
+            .unwrap()
+            .is_some());
+        assert!(AppEntry::resolve(None, None, Some("lutris"), None).is_err());
     }
 }

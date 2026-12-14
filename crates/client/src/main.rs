@@ -62,6 +62,7 @@ fn main() -> Result<()> {
     let mut lossy_mbps: u16 = 0;
     // Sunshine apps.json selection (server-side allowlist)
     let mut app: Option<String> = None;
+    let mut game: Option<(String, String)> = None;
     let mut list_apps = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -128,6 +129,22 @@ fn main() -> Result<()> {
                     .with_context(|| "--lossy-bitrate must be Mbit/s (e.g. 100)")?
             }
             "--app" => app = Some(args.next().expect("--app needs a value")),
+            "--game" => {
+                let value = args.next().expect("--game needs SOURCE:KEY");
+                let (source, key) = value.split_once(':').with_context(|| {
+                    "--game must be SOURCE:KEY (lutris:<slug> or steam:<appid>)"
+                })?;
+                if source.is_empty() || key.is_empty() {
+                    anyhow::bail!("--game must be SOURCE:KEY (lutris:<slug> or steam:<appid>)");
+                }
+                if !matches!(source, "lutris" | "steam") {
+                    anyhow::bail!("--game source must be lutris or steam, got {source:?}");
+                }
+                if game.is_some() {
+                    anyhow::bail!("--game may only be given once");
+                }
+                game = Some((source.to_string(), key.to_string()));
+            }
             "--list-apps" => list_apps = true,
             "--native" => native = true,
             "--set-mode" => set_mode = Some(args.next().expect("--set-mode needs a value")),
@@ -165,6 +182,7 @@ fn main() -> Result<()> {
                 println!("  --codec auto|raw|lossless|lossy|h264|h265|av1  codec to request from the server (honoured under the server's --codec auto). Default auto: the server picks");
                 println!("  --lossy-bitrate MBPS  lossy: ask the server for this bitstream budget in Mbit/s (e.g. 100); 0 = use the server's default. The server converts it to a per-frame byte cap at a nominal 60 fps");
                 println!("  --app NAME            launch a server-defined Sunshine apps.json entry (name or id, case-insensitive); the session ends when the app exits");
+                println!("  --game SOURCE:KEY     launch a Lutris game (lutris:<slug>) or Steam game (steam:<appid>) using the server's built-in launcher; the session ends when the game exits");
                 println!("  --list-apps           authenticate, print the server's apps.json names, and exit without streaming");
                 println!("  Ctrl+Alt+G            (--output vk) grab keyboard+mouse for the guest: the local compositor's");
                 println!("                        own shortcuts (alt-f4, alt-tab, alt-f1, ...) reach the guest too; Ctrl+Alt+G again");
@@ -182,6 +200,13 @@ fn main() -> Result<()> {
                 }
             }
         }
+    }
+
+    if app.is_some() && game.is_some() {
+        anyhow::bail!("--app and --game are mutually exclusive");
+    }
+    if list_apps && (app.is_some() || game.is_some()) {
+        anyhow::bail!("--list-apps cannot be combined with --app or --game");
     }
 
     init_logging(verbose);
@@ -281,6 +306,8 @@ fn main() -> Result<()> {
         codec_pref,
         lossy_mbps,
         app.as_deref(),
+        game.as_ref().map(|(source, _)| source.as_str()),
+        game.as_ref().map(|(_, key)| key.as_str()),
         metrics_on,
         session_secret,
         stream_encrypt,

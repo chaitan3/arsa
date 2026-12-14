@@ -149,6 +149,8 @@ fn hello_client<T: std::io::Read + std::io::Write>(
     codec_pref: u8,
     lossy_mbps: u16,
     app: Option<&str>,
+    game_source: Option<&str>,
+    game_key: Option<&str>,
     list_apps: bool,
 ) -> Result<(u64, u8)> {
     conn.send(&Message::Hello(proto::Hello {
@@ -159,6 +161,8 @@ fn hello_client<T: std::io::Read + std::io::Write>(
         codec_pref,
         lossy_mbps,
         app: app.map(str::to_owned),
+        game_source: game_source.map(str::to_owned),
+        game_key: game_key.map(str::to_owned),
         list_apps,
     }))?;
     match conn.recv()? {
@@ -180,7 +184,16 @@ fn hello_server<T: std::io::Read + std::io::Write>(
     pref: TransportPref,
     server_has_rdma: bool,
     server_has_apps: bool,
-) -> Result<(Transport, u8, u16, u8, Option<String>, bool)> {
+) -> Result<(
+    Transport,
+    u8,
+    u16,
+    u8,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    bool,
+)> {
     let ch = match conn.recv()? {
         Message::Hello(h) if h.magic == proto::MAGIC => h,
         other => return Err(anyhow!("expected Hello, got {other:?}")),
@@ -213,13 +226,25 @@ fn hello_server<T: std::io::Read + std::io::Write>(
         version: proto::VERSION,
         nonce: session_nonce,
         caps: (if transport == Transport::Rdma { proto::CAP_RDMA } else { 0 })
-            | (if server_has_apps { proto::CAP_APPS } else { 0 }),
+            | (if server_has_apps { proto::CAP_APPS } else { 0 })
+            | proto::CAP_GAMES,
         codec_pref: proto::CODEC_ANY, // ignored in the reply
         lossy_mbps: 0,                // ignored in the reply
         app: None,
+        game_source: None,
+        game_key: None,
         list_apps: false,
     }))?;
-    Ok((transport, ch.codec_pref, ch.lossy_mbps, ch.caps, ch.app, ch.list_apps))
+    Ok((
+        transport,
+        ch.codec_pref,
+        ch.lossy_mbps,
+        ch.caps,
+        ch.app,
+        ch.game_source,
+        ch.game_key,
+        ch.list_apps,
+    ))
 }
 
 fn endpoint_exchange<T: std::io::Read + std::io::Write>(
@@ -429,6 +454,8 @@ pub fn handshake_server(
     u16,
     u8,
     Option<String>,
+    Option<String>,
+    Option<String>,
     bool,
 )> {
     let mut conn = match (ctrl_seal, ctrl_open) {
@@ -439,8 +466,16 @@ pub fn handshake_server(
         ),
         _ => Conn::new(stream),
     };
-    let (transport, codec_pref, lossy_mbps, client_caps, app, list_apps) =
-        hello_server(&mut conn, session_nonce, pref, server_has_rdma, server_has_apps)?;
+    let (
+        transport,
+        codec_pref,
+        lossy_mbps,
+        client_caps,
+        app,
+        game_source,
+        game_key,
+        list_apps,
+    ) = hello_server(&mut conn, session_nonce, pref, server_has_rdma, server_has_apps)?;
     log::info!(
         "[rdma] video transport: {}{}",
         match transport {
@@ -453,7 +488,18 @@ pub fn handshake_server(
         Message::SetMode(r) => r,
         other => anyhow::bail!("expected SetMode, got {other:?}"),
     };
-    Ok((conn, transport, req, codec_pref, lossy_mbps, client_caps, app, list_apps))
+    Ok((
+        conn,
+        transport,
+        req,
+        codec_pref,
+        lossy_mbps,
+        client_caps,
+        app,
+        game_source,
+        game_key,
+        list_apps,
+    ))
 }
 
 /// Send the display-mode result to the client. Called after the mode has been
@@ -510,6 +556,8 @@ pub fn list_apps(
         proto::CAP_APPS,
         codec_pref,
         lossy_mbps,
+        None,
+        None,
         None,
         true,
     )?;
@@ -2020,6 +2068,8 @@ impl ClientLink {
         codec_pref: u8,
         lossy_mbps: u16,
         app: Option<&str>,
+        game_source: Option<&str>,
+        game_key: Option<&str>,
         metrics: bool,
         session_secret: [u8; rdma_display_auth::SECRET_LEN],
         encrypt: bool,
@@ -2069,8 +2119,19 @@ impl ClientLink {
         if app.is_some() {
             caps |= proto::CAP_APPS;
         }
-        let (session_nonce, server_caps) =
-            hello_client(&mut conn, caps, codec_pref, lossy_mbps, app, false)?;
+        if game_source.is_some() {
+            caps |= proto::CAP_GAMES;
+        }
+        let (session_nonce, server_caps) = hello_client(
+            &mut conn,
+            caps,
+            codec_pref,
+            lossy_mbps,
+            app,
+            game_source,
+            game_key,
+            false,
+        )?;
         let transport = if server_caps & proto::CAP_RDMA != 0 {
             Transport::Rdma
         } else {

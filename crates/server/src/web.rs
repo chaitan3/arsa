@@ -18,6 +18,8 @@ use rdma_display_codec::Codec;
 use rdma_display_pipeline::{ActiveConsumer, MediaBackend, MediaConfig};
 use rdma_display_proto::InputEvent;
 
+use crate::apps::{AppCatalog, AppEntry, AppProcess};
+
 struct WebConfig {
     codec: String,
     width: u32,
@@ -29,18 +31,29 @@ struct WebConfig {
 /// connection acquires the shared backend. This keeps an idle `--web` server
 /// from holding the capture/encoder/audio resources and lets a native client
 /// use them while no browser is connected.
-pub fn run_web(listen: &str, backend: Arc<MediaBackend>) -> Result<()> {
+pub fn run_web(
+    listen: &str,
+    backend: Arc<MediaBackend>,
+    app_catalog: Option<AppCatalog>,
+    app_kill_grace: Duration,
+) -> Result<()> {
     let listener = TcpListener::bind(listen).with_context(|| format!("bind web {listen}"))?;
     log::info!("[web] HTTP/WebSocket listening on {listen}");
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let _ = stream.set_nodelay(true);
         let backend = backend.clone();
+        let app_catalog = app_catalog.clone();
         if let Err(e) = std::thread::Builder::new()
             .name("web-conn".into())
             .spawn(move || {
                 let mut stream = stream;
-                if let Err(e) = handle_http(&mut stream, &backend) {
+                if let Err(e) = handle_http(
+                    &mut stream,
+                    &backend,
+                    app_catalog.as_ref(),
+                    app_kill_grace,
+                ) {
                     log::debug!("[web] connection ended: {e:#}");
                 }
             })
@@ -78,7 +91,12 @@ impl WebConfig {
     }
 }
 
-fn handle_http(stream: &mut TcpStream, backend: &Arc<MediaBackend>) -> Result<()> {
+fn handle_http(
+    stream: &mut TcpStream,
+    backend: &Arc<MediaBackend>,
+    app_catalog: Option<&AppCatalog>,
+    app_kill_grace: Duration,
+) -> Result<()> {
     let mut buf = Vec::with_capacity(8192);
     let mut chunk = [0u8; 2048];
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -95,8 +113,9 @@ fn handle_http(stream: &mut TcpStream, backend: &Arc<MediaBackend>) -> Result<()
     let req = String::from_utf8_lossy(&buf);
     let mut lines = req.lines();
     let first = lines.next().unwrap_or("");
-    let path = first.split_whitespace().nth(1).unwrap_or("/");
-    log::info!("[web] HTTP request {path}");
+    let target = first.split_whitespace().nth(1).unwrap_or("/");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    log::info!("[web] HTTP request {target}");
     if path == "/" || path == "/index.html" {
         let body = INDEX_HTML.as_bytes();
         write!(
@@ -105,6 +124,17 @@ fn handle_http(stream: &mut TcpStream, backend: &Arc<MediaBackend>) -> Result<()
             body.len()
         )?;
         stream.write_all(body)?;
+        return Ok(());
+    }
+    if path == "/apps" {
+        let names = app_catalog.map(AppCatalog::names).unwrap_or_default();
+        let body = serde_json::json!({ "apps": names }).to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )?;
+        stream.write_all(body.as_bytes())?;
         return Ok(());
     }
     if path != "/ws" {
@@ -130,6 +160,32 @@ fn handle_http(stream: &mut TcpStream, backend: &Arc<MediaBackend>) -> Result<()
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(Duration::from_millis(250)))?;
 
+    let requested_app = query_value(query, "app").filter(|s| !s.is_empty());
+    let requested_source = query_value(query, "source").filter(|s| !s.is_empty());
+    let requested_key = query_value(query, "key").filter(|s| !s.is_empty());
+    let app_entry = match AppEntry::resolve(
+        app_catalog,
+        requested_app.as_deref(),
+        requested_source.as_deref(),
+        requested_key.as_deref(),
+    ) {
+        Ok(entry) => entry,
+        Err(e) => {
+            let _ = send_ws_error(stream, &format!("{e:#}"));
+            return Ok(());
+        }
+    };
+    let app_name = app_entry
+        .as_ref()
+        .map(|app| app.name.clone())
+        .or_else(|| requested_app.clone())
+        .or_else(|| {
+            requested_source
+                .as_ref()
+                .zip(requested_key.as_ref())
+                .map(|(source, key)| format!("{source}:{key}"))
+        });
+
     let lease = match backend.acquire(
         ActiveConsumer::Browser,
         MediaConfig {
@@ -140,16 +196,7 @@ fn handle_http(stream: &mut TcpStream, backend: &Arc<MediaBackend>) -> Result<()
     ) {
         Ok(lease) => lease,
         Err(e) => {
-            let _ = send_ws(
-                stream,
-                1,
-                serde_json::json!({
-                    "type": "error",
-                    "message": format!("{e}"),
-                })
-                .to_string()
-                .as_bytes(),
-            );
+            let _ = send_ws_error(stream, &format!("{e}"));
             return Ok(());
         }
     };
@@ -161,6 +208,18 @@ fn handle_http(stream: &mut TcpStream, backend: &Arc<MediaBackend>) -> Result<()
     // the browser sends input or closes the socket; keeping the 10 s timeout
     // here made an idle but healthy tab look disconnected every 10 seconds.
     stream.set_read_timeout(None)?;
+
+    let mut app_process = match app_entry.as_ref() {
+        Some(entry) => match AppProcess::spawn(entry, app_kill_grace) {
+            Ok(process) => process,
+            Err(e) => {
+                let _ = send_ws_error(stream, &format!("launch {:?}: {e:#}", entry.name));
+                return Ok(());
+            }
+        },
+        None => None,
+    };
+
     let closed = Arc::new(AtomicBool::new(false));
     if let Ok(mut reader) = stream.try_clone() {
         let input = lease.input_sender();
@@ -172,6 +231,10 @@ fn handle_http(stream: &mut TcpStream, backend: &Arc<MediaBackend>) -> Result<()
     // access unit so the WebCodecs description is available.
     let deadline = Instant::now() + Duration::from_secs(10);
     let (mut last_seq, packet) = loop {
+        if let Some(code) = app_process.as_mut().and_then(AppProcess::poll) {
+            let _ = send_ended(stream, app_name.as_deref(), "app-exited", Some(code));
+            return Ok(());
+        }
         if closed.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -179,11 +242,7 @@ fn handle_http(stream: &mut TcpStream, backend: &Arc<MediaBackend>) -> Result<()
             break frame;
         }
         if Instant::now() >= deadline {
-            let _ = send_ws(
-                stream,
-                1,
-                br#"{"type":"error","message":"no captured frame"}"#,
-            );
+            let _ = send_ws_error(stream, "no captured frame");
             return Ok(());
         }
     };
@@ -203,6 +262,10 @@ fn handle_http(stream: &mut TcpStream, backend: &Arc<MediaBackend>) -> Result<()
         send_video(stream, &packet)?;
     }
     loop {
+        if let Some(code) = app_process.as_mut().and_then(AppProcess::poll) {
+            let _ = send_ended(stream, app_name.as_deref(), "app-exited", Some(code));
+            return Ok(());
+        }
         if closed.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -254,6 +317,35 @@ fn send_config(stream: &mut TcpStream, config: &WebConfig, audio: bool) -> std::
         "audio": if audio { serde_json::json!({"rate": rdma_display_audio::wire::RATE, "channels": rdma_display_audio::wire::CHANNELS}) } else { serde_json::Value::Null },
     });
     send_ws(stream, 1, json.to_string().as_bytes())
+}
+
+fn send_ws_error(stream: &mut TcpStream, message: &str) -> std::io::Result<()> {
+    let json = serde_json::json!({ "type": "error", "message": message });
+    send_ws(stream, 1, json.to_string().as_bytes())?;
+    send_ws_close(stream, 1011, "server error")
+}
+
+fn send_ended(
+    stream: &mut TcpStream,
+    app: Option<&str>,
+    reason: &str,
+    code: Option<i32>,
+) -> std::io::Result<()> {
+    let json = serde_json::json!({
+        "type": "ended",
+        "reason": reason,
+        "app": app,
+        "code": code,
+    });
+    send_ws(stream, 1, json.to_string().as_bytes())?;
+    send_ws_close(stream, 1000, reason)
+}
+
+fn send_ws_close(stream: &mut TcpStream, code: u16, reason: &str) -> std::io::Result<()> {
+    let mut payload = Vec::with_capacity(2 + reason.len());
+    payload.extend_from_slice(&code.to_be_bytes());
+    payload.extend_from_slice(reason.as_bytes());
+    send_ws(stream, 8, &payload)
 }
 
 fn websocket_writable(stream: &TcpStream) -> bool {
@@ -628,6 +720,56 @@ fn js_key_to_linux(code: &str) -> Option<u32> {
     rdma_display_proto::keymap::linux_to_qnum(c)
 }
 
+fn query_value(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if percent_decode(name) == key {
+            return Some(percent_decode(value));
+        }
+    }
+    None
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                match (hex_digit(bytes[i + 1]), hex_digit(bytes[i + 2])) {
+                    (Some(hi), Some(lo)) => {
+                        out.push((hi << 4) | lo);
+                        i += 3;
+                    }
+                    _ => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn send_ws(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
     let mut frame = Vec::with_capacity(10 + payload.len());
     frame.push(0x80 | opcode);
@@ -793,9 +935,16 @@ canvas{display:block;width:100vw;height:100vh;object-fit:contain;background:#000
 <script>
 const c=document.getElementById('c'),x=c.getContext('2d'),s=document.getElementById('s'),m=document.getElementById('m'),ui=document.getElementById('ui');
 const bcap=document.getElementById('bcap'),bfs=document.getElementById('bfs'),bst=document.getElementById('bst'),bau=document.getElementById('bau'),bend=document.getElementById('bend');
-const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
+const params=new URLSearchParams(location.search);
+const appName=params.get('app')||((params.get('source')&&params.get('key'))?params.get('source')+':'+params.get('key'):'');
+const rawReturn=params.get('return')||'';
+let returnUrl='';
+if(rawReturn){try{const u=new URL(rawReturn,location.href);if(u.protocol==='http:'||u.protocol==='https:')returnUrl=u.href}catch(_){}}
+const goReturn=()=>{if(returnUrl)location.replace(returnUrl)};
+if(appName){document.title='arsa web — '+appName;s.textContent='launching '+appName+'…'}
+const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws'+location.search);
 ws.binaryType='arraybuffer';
-let dec=null,cfg=null,audioCtx=null,audioNode=null,gainNode=null,audioPending=[],muted=false,metricsOn=false,ended=false,captureOn=false;
+let dec=null,cfg=null,audioCtx=null,audioNode=null,gainNode=null,audioPending=[],muted=false,metricsOn=false,ended=false,captureOn=false,lastError='';
 let framesTotal=0,statFrames=0,statBytes=0,lastStats=performance.now(),fps=0,rxKbps=0,decodeMs=0,statusTimer=0;
 function status(text,sticky=false,err=false){
  s.textContent=text;s.classList.toggle('err',!!err);s.classList.add('show');
@@ -847,6 +996,7 @@ function endSession(){
  try{audioNode?.disconnect()}catch(_){}
  try{audioCtx?.close()}catch(_){}
  status('ending session…',true);
+ if(returnUrl)setTimeout(goReturn,150);
 }
 function updateControls(){
  bcap.textContent=captureOn?'Release':'Capture';bcap.classList.toggle('on',captureOn);
@@ -1005,7 +1155,10 @@ function pollGamepads(){
 const gpTimer=setInterval(pollGamepads,16);
 ws.onmessage=async e=>{
  if(typeof e.data==='string'){
-  cfg=JSON.parse(e.data);if(cfg.type==='error'){status(cfg.message,true,true);return}
+  const msg=JSON.parse(e.data);
+  if(msg.type==='error'){lastError=msg.message;status(msg.message,true,true);return}
+  if(msg.type==='ended'){ended=true;status((msg.app?msg.app+': ':'')+'session ended',true);if(returnUrl){location.replace(returnUrl)}return}
+  cfg=msg;
   if(!('VideoDecoder' in window)){status('WebCodecs is unavailable. Use HTTPS or localhost (or Chrome --unsafely-treat-insecure-origin-as-secure), and a WebCodecs-capable browser.',true,true);return}
   try{
    try{dec?.close()}catch(_){}
@@ -1039,8 +1192,12 @@ ws.onclose=()=>{
  try{if(document.pointerLockElement)document.exitPointerLock()}catch(_){}
  try{audioNode?.disconnect()}catch(_){}
  try{audioCtx?.close()}catch(_){}
+ const wasEnded=ended;
  if(!ended){ended=true;status('connection lost',true,true)}else status('session ended',true);
- bend.textContent='Reload';bend.title='Reload page';bend.onclick=()=>location.reload();
+ if(lastError)status(lastError,true,true);
+ if(returnUrl&&wasEnded){location.replace(returnUrl);return}
+ if(returnUrl){bend.textContent='Back';bend.title='Return to Mandala';bend.onclick=goReturn}
+ else{bend.textContent='Reload';bend.title='Reload page';bend.onclick=()=>location.reload()}
  updateControls();
 };
 updateControls();
@@ -1064,6 +1221,21 @@ mod tests {
     #[test]
     fn base64_known_vector() {
         assert_eq!(base64(b"hello"), "aGVsbG8=");
+    }
+
+    #[test]
+    fn query_values_are_percent_decoded() {
+        assert_eq!(
+            query_value("app=Steam%20Big%20Picture", "app").as_deref(),
+            Some("Steam Big Picture")
+        );
+        assert_eq!(
+            query_value("foo=1&app=Lutris+App&x=2", "app").as_deref(),
+            Some("Lutris App")
+        );
+        assert_eq!(query_value("app=%E2%9C%93", "app").as_deref(), Some("✓"));
+        assert_eq!(query_value("foo=bar", "app"), None);
+        assert_eq!(query_value("app=", "app").as_deref(), Some(""));
     }
 
     #[test]

@@ -11,7 +11,7 @@ pub mod gamepad;
 pub mod keymap;
 
 pub const MAGIC: u32 = 0x5244_4453; // "RDDS"
-pub const VERSION: u32 = 18; // v18: Sunshine-style app list (`--apps`) + app selection; v17: arsa rename (protocol/crypto labels); v16: auth preamble (method byte + handshake) on the control connection; v15: Hello carries the client's lossy bitrate; v14: codec preference
+pub const VERSION: u32 = 19; // v19: Hello carries optional Lutris/Steam game source+key; v18: Sunshine-style app list (`--apps`) + app selection; v17: arsa rename (protocol/crypto labels); v16: auth preamble (method byte + handshake) on the control connection; v15: Hello carries the client's lossy bitrate; v14: codec preference
 
 /// First byte of every connection, so the server routes by an explicit tag
 /// rather than by guessing protocol bytes. Audio uses
@@ -32,6 +32,9 @@ pub const CAP_METRICS: u8 = 0x02;
 /// The server sets it when `--apps` is configured; the client sets it when it
 /// requests an app or the list.
 pub const CAP_APPS: u8 = 0x04;
+/// `Hello::caps` bit: this side supports built-in typed game launching
+/// (`Hello::game_source` + `Hello::game_key`). The server always advertises it.
+pub const CAP_GAMES: u8 = 0x08;
 
 /// `Hello::codec_pref` sentinel: the client has no codec preference (the server
 /// picks). A value in `0..=2` is a `rdma_display_codec` id (`raw`/`lossless`/
@@ -236,6 +239,11 @@ pub struct Hello {
     /// optional `id`), case-insensitively. `None` streams the current desktop.
     /// Ignored in the server's reply.
     pub app: Option<String>,
+    /// Client → server: optional built-in game launch source ("lutris" or
+    /// "steam") and key (slug or appid). Must be paired with `game_key`.
+    /// Ignored in the server's reply.
+    pub game_source: Option<String>,
+    pub game_key: Option<String>,
     /// Client → server: return the app list and stop before capturing. The
     /// server replies with [`Message::AppList`] after the mode reply. Ignored in
     /// the server's reply.
@@ -516,8 +524,12 @@ pub fn encode_msg(msg: &Message) -> std::io::Result<(u32, Vec<u8>)> {
             MsgType::Hello as u32,
             {
                 let app = h.app.as_deref().unwrap_or("").as_bytes();
+                let source = h.game_source.as_deref().unwrap_or("").as_bytes();
+                let key = h.game_key.as_deref().unwrap_or("").as_bytes();
                 let n = app.len().min(u16::MAX as usize);
-                let mut v = Vec::with_capacity(23 + n);
+                let sn = source.len().min(u16::MAX as usize);
+                let kn = key.len().min(u16::MAX as usize);
+                let mut v = Vec::with_capacity(27 + n + sn + kn);
                 v.extend_from_slice(&h.magic.to_le_bytes());
                 v.extend_from_slice(&h.version.to_le_bytes());
                 v.extend_from_slice(&h.nonce.to_le_bytes());
@@ -527,6 +539,10 @@ pub fn encode_msg(msg: &Message) -> std::io::Result<(u32, Vec<u8>)> {
                 v.extend_from_slice(&(n as u16).to_le_bytes());
                 v.extend_from_slice(&app[..n]);
                 v.push(h.list_apps as u8);
+                v.extend_from_slice(&(sn as u16).to_le_bytes());
+                v.extend_from_slice(&source[..sn]);
+                v.extend_from_slice(&(kn as u16).to_le_bytes());
+                v.extend_from_slice(&key[..kn]);
                 v
             },
         ),
@@ -798,6 +814,23 @@ impl<T: Read + Write> Conn<T> {
                     .and_then(|b| std::str::from_utf8(b).ok())
                     .map(str::to_owned);
                 let list_apps = payload.get(app_end).copied().unwrap_or(0) != 0;
+                let mut off = app_end + 1;
+                let take_string = |off: &mut usize| -> Option<String> {
+                    let len = payload
+                        .get(*off..off.saturating_add(2))
+                        .map(|b| u16::from_le_bytes(b.try_into().unwrap()) as usize)?;
+                    let start = off.saturating_add(2);
+                    let end = start.saturating_add(len);
+                    let text = payload
+                        .get(start..end)
+                        .filter(|b| !b.is_empty())
+                        .and_then(|b| std::str::from_utf8(b).ok())
+                        .map(str::to_owned);
+                    *off = end;
+                    text
+                };
+                let game_source = take_string(&mut off);
+                let game_key = take_string(&mut off);
                 Message::Hello(Hello {
                     magic: u32_at(&payload, 0)?,
                     version: u32_at(&payload, 4)?,
@@ -820,6 +853,8 @@ impl<T: Read + Write> Conn<T> {
                         .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
                         .unwrap_or(0),
                     app,
+                    game_source,
+                    game_key,
                     list_apps,
                 })
             }
@@ -1081,6 +1116,8 @@ mod tests {
                 codec_pref: CODEC_ANY,
                 lossy_mbps: 100,
                 app: Some("Steam Big Picture".into()),
+                game_source: Some("steam".into()),
+                game_key: Some("242550".into()),
                 list_apps: true,
             }),
             Message::Meta(DisplayMeta {

@@ -257,9 +257,9 @@ capture: --source qemu|drm (qemu = QEMU dbus-display, the guest; drm = KMS captu
   --lossy-chroma 420|444  lossy: chroma subsampling (default 420).\n  \
   --gpu-power off|p5|p0|max|<sm>[,<mem>]  floor the NVIDIA GPU clocks with nvidia-smi, still allowing boost above the floor (needs root; warns and continues if unavailable). p5 = the measured fast floor (sm 435 / mem 810 MHz), p0/max = floor at the card's maximum (i.e. pinned), <sm>[,<mem>] = explicit MHz floors. Default off. GeForce cards reject the memory-clock floor.\n  \
   --transport auto|rdma|tcp  video transport (default auto: RDMA/RoCE when available, else TCP). Negotiated with the client; TCP sends length-prefixed coded frames on a TAG_VIDEO connection.\n  \
-  --apps FILE  enable Sunshine-style apps.json: the client may pass --app NAME to launch a server-defined app (name/id matched case-insensitively) and tie the session to its process group. Unsupported fields are ignored.\n  \
+  --apps FILE  enable Sunshine-style apps.json: native clients may pass --app NAME and web clients may open /?app=NAME (or /ws?app=NAME) to launch a server-defined app (name/id matched case-insensitively) and tie the stream to its process group. Unsupported fields are ignored.\n  \
   --app-kill-grace SECS  SIGTERM grace before SIGKILL for a launched app's process group on client disconnect (default 5).\n  \
-  --web  also serve the phase-2 browser H.264 client over WebSocket/WebCodecs.\n  \
+  --web  also serve the phase-2 browser H.264 client over WebSocket/WebCodecs; /?source=lutris&key=<slug> and /?source=steam&key=<appid> launch games directly, /?app=NAME uses --apps, /apps lists the catalog, and return=<url> redirects after the session.\n  \
   --web-listen ADDR:PORT  browser HTTP/WebSocket listen address (default 127.0.0.1:4792).\n  \
   --idle-metrics N  log RSS/CPU/threads every N seconds, labelled idle or session (default off).\n  \
   -v, --verbose  debug-level logging (per-frame/per-event detail; RUST_LOG overrides)\n  \
@@ -437,7 +437,18 @@ fn run_testcard_server(
         let rumble_hub = rdma_display_proto::gamepad::RumbleHub::new();
         // negotiate Hello + the display-mode request, then reply (testcard has
         // a fixed 1280x800 geometry, so a request is a no-op here)
-        let (mut conn, neg, _mode, _codec_pref, _lossy_mbps, _client_caps, _app, _list_apps) = rdma_display_rdma::handshake_server(
+        let (
+            mut conn,
+            neg,
+            _mode,
+            _codec_pref,
+            _lossy_mbps,
+            _client_caps,
+            _app,
+            _game_source,
+            _game_key,
+            _list_apps,
+        ) = rdma_display_rdma::handshake_server(
             stream,
             rdma_display_rdma::random_nonce(),
             transport,
@@ -1169,8 +1180,14 @@ fn run_capture(
     if web_enabled {
         let backend = backend.clone();
         let listen = web_listen.to_string();
+        let web_apps = app_catalog.clone();
         std::thread::spawn(move || {
-            if let Err(e) = web::run_web(&listen, backend) {
+            if let Err(e) = web::run_web(
+                &listen,
+                backend,
+                web_apps,
+                app_kill_grace,
+            ) {
                 log::error!("[web] endpoint failed: {e:#}");
             }
         });
@@ -1728,6 +1745,8 @@ fn run_capture(
                     client_lossy_mbps,
                     client_caps,
                     requested_app,
+                    requested_source,
+                    requested_key,
                     list_apps,
                 ) = match rdma_display_rdma::handshake_server(
                     stream,
@@ -1752,22 +1771,14 @@ fn run_capture(
                     reply.message
                 );
                 if !list_apps {
-                    if let Some(requested) = requested_app.as_deref() {
-                        let Some(catalog) = app_catalog.as_ref() else {
-                            let _ = rdma_display_rdma::send_app_error(
-                                &mut conn,
-                                "server has no --apps configured",
-                            );
-                            continue;
-                        };
-                        let Some(entry) = catalog.find(requested) else {
-                            let _ = rdma_display_rdma::send_app_error(
-                                &mut conn,
-                                &format!("unknown app {requested:?}"),
-                            );
-                            continue;
-                        };
-                        match apps::AppProcess::spawn(entry, app_kill_grace) {
+                    let launch = apps::AppEntry::resolve(
+                        app_catalog.as_ref(),
+                        requested_app.as_deref(),
+                        requested_source.as_deref(),
+                        requested_key.as_deref(),
+                    );
+                    match launch {
+                        Ok(Some(entry)) => match apps::AppProcess::spawn(&entry, app_kill_grace) {
                             Ok(launched) => {
                                 if let Some(mut old) = app_process.take() {
                                     old.terminate();
@@ -1777,10 +1788,18 @@ fn run_capture(
                             Err(e) => {
                                 let _ = rdma_display_rdma::send_app_error(
                                     &mut conn,
-                                    &format!("launch {requested:?}: {e:#}"),
+                                    &format!("launch {:?}: {e:#}", entry.name),
                                 );
                                 continue;
                             }
+                        },
+                        Ok(None) => {}
+                        Err(e) => {
+                            let _ = rdma_display_rdma::send_app_error(
+                                &mut conn,
+                                &format!("{e:#}"),
+                            );
+                            continue;
                         }
                     }
                 }
