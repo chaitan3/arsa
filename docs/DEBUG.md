@@ -448,10 +448,20 @@ type or `VK_EXT_external_memory_host`.
 
 **Web page is unreachable.** `--web` listens on `127.0.0.1:4792` by default.
 For another machine use `--web-listen 0.0.0.0:4792` (or a specific LAN
-address), open port 4792, and browse to `http://SERVER:4792/`. There is no TLS
-or authentication on this listener; do not expose it to an untrusted network.
-If the page loads but `/ws` fails, check for a proxy that strips the WebSocket
-upgrade.
+address), open port 4792, and browse to `http://SERVER:4792/` (prefer an HTTPS
+proxy). The listener has no TLS; do not expose it to an untrusted network. If
+the page loads but `/ws` fails, check for a proxy that strips the WebSocket
+upgrade and that the proxy sends `Host` and `X-Forwarded-Proto: https` (required
+for pairing and same-origin WebSocket checks).
+
+**Browser pairing fails.** The first visit serves a pairing page and prints a
+one-time 6-digit PIN in the server log (`[web] pairing requested for ...`). The
+PIN expires after 5 minutes and allows 5 attempts; request a new PIN if needed.
+Pairing requires HTTPS (`X-Forwarded-Proto: https` from the TLS proxy) or a
+localhost `Host`; otherwise `/auth/pair/start` returns 403. The browser token is
+an `HttpOnly` cookie (`arsa_web`) and only its SHA-256 hash is stored in
+`~/.config/arsa/authorized_browsers`. Delete the browser's cookie and its entry
+(and restart arsa-server) to revoke it.
 
 **“WebCodecs is unavailable”.** WebCodecs is a secure-context API.
 `http://localhost:4792` qualifies; a plain-HTTP origin on another host may not
@@ -526,9 +536,9 @@ getcap target/release/arsa-server
 # advertise the current monitor mode to the server
 ./target/release/arsa-client HOST -f --native
 
-# browser endpoint on the LAN (no auth/TLS; trusted network only)
-./target/release/arsa-server --source drm --web --web-listen 0.0.0.0:4792
-curl -I http://127.0.0.1:4792/          # page available?
+# browser endpoint on localhost (PIN-paired; built-in listener has no TLS)
+./target/release/arsa-server --source drm --web --web-listen 127.0.0.1:4792
+curl -I http://127.0.0.1:4792/          # pairing page (until cookie-paired)
 # watch web/backend/app lifecycle
 RUST_LOG=rdma_display_server=debug ./target/release/arsa-server --web --apps ~/.config/sunshine/apps.json
 

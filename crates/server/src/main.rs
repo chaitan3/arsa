@@ -36,12 +36,14 @@ use rdma_display_capture::{
 
 mod direct;
 mod apps;
+mod controller;
 mod display;
 mod gpu_power;
 mod lossy;
 mod media;
 mod signals;
 mod web;
+mod web_auth;
 
 use gpu_power::GpuPower;
 use media::ServerMediaFactory;
@@ -129,6 +131,7 @@ fn main() -> Result<()> {
     let mut verbose = false;
     // Phase-2 browser endpoint (H.264 over WebSocket/WebCodecs).
     let mut web = false;
+    let mut web_control = false;
     let mut web_listen = "127.0.0.1:4792".to_string();
     // Sunshine-style application list (server-owned allowlist).
     let mut apps_file: Option<String> = None;
@@ -230,6 +233,7 @@ fn main() -> Result<()> {
                 idle_metrics = args.next().expect("--idle-metrics needs a value").parse()?
             }
             "--web" => web = true,
+            "--web-control" => web_control = true,
             "--web-listen" => web_listen = args.next().expect("--web-listen needs a value"),
             "--apps" => apps_file = Some(args.next().expect("--apps needs a value")),
             "--app-kill-grace" => {
@@ -259,7 +263,8 @@ capture: --source qemu|drm (qemu = QEMU dbus-display, the guest; drm = KMS captu
   --transport auto|rdma|tcp  video transport (default auto: RDMA/RoCE when available, else TCP). Negotiated with the client; TCP sends length-prefixed coded frames on a TAG_VIDEO connection.\n  \
   --apps FILE  enable Sunshine-style apps.json: native clients may pass --app NAME and web clients may open /?app=NAME (or /ws?app=NAME) to launch a server-defined app (name/id matched case-insensitively) and tie the stream to its process group. Unsupported fields are ignored.\n  \
   --app-kill-grace SECS  SIGTERM grace before SIGKILL for a launched app's process group on client disconnect (default 5).\n  \
-  --web  also serve the phase-2 browser H.264 client over WebSocket/WebCodecs; /?source=lutris&key=<slug> and /?source=steam&key=<appid> launch games directly, /?app=NAME uses --apps, /apps lists the catalog, and return=<url> redirects after the session.\n  \
+  --web  also serve the phase-2 browser H.264 client over WebSocket/WebCodecs; browsers must first pair with a one-time PIN printed by the server (stored in authorized_browsers); /?source=lutris&key=<slug> and /?source=steam&key=<appid> launch games directly, /?app=NAME uses --apps, /apps lists the catalog, and return=<url> redirects after the session.\n  \
+  --web-control  enable the loopback Mandala controller endpoint and generate/read the bearer token at $XDG_DATA_HOME/arsa/controller_token (default ~/.local/share/arsa/controller_token); disabled by default, requires --web.\n  \
   --web-listen ADDR:PORT  browser HTTP/WebSocket listen address (default 127.0.0.1:4792).\n  \
   --idle-metrics N  log RSS/CPU/threads every N seconds, labelled idle or session (default off).\n  \
   -v, --verbose  debug-level logging (per-frame/per-event detail; RUST_LOG overrides)\n  \
@@ -285,6 +290,9 @@ capture: --source qemu|drm (qemu = QEMU dbus-display, the guest; drm = KMS captu
         }
     }
     let listen = with_default_port(listen.as_deref().unwrap_or(DEFAULT_LISTEN));
+    if web_control && !web {
+        bail!("--web-control requires --web");
+    }
     init_logging(verbose);
     let app_catalog = match apps_file.as_deref() {
         Some(path) => {
@@ -345,7 +353,7 @@ capture: --source qemu|drm (qemu = QEMU dbus-display, the guest; drm = KMS captu
             &materialize, &listen, slots, fps, input_test,
             capture_sync, audio, audio_device.as_deref(), codec, codec_auto, lossy_mbps,
             lossy_chroma444, &display_control, display_output.as_deref(), idle_metrics, pace,
-            no_encrypt, web, &web_listen,
+            no_encrypt, web, &web_listen, web_control,
             app_catalog, app_kill_grace,
         ),
         other => bail!("mode {other:?} not implemented yet"),
@@ -988,6 +996,7 @@ fn run_capture(
     no_encrypt: bool,
     web_enabled: bool,
     web_listen: &str,
+    web_control: bool,
     app_catalog: Option<apps::AppCatalog>,
     app_kill_grace: std::time::Duration,
 ) -> Result<()> {
@@ -1187,6 +1196,7 @@ fn run_capture(
                 backend,
                 web_apps,
                 app_kill_grace,
+                web_control,
             ) {
                 log::error!("[web] endpoint failed: {e:#}");
             }

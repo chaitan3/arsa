@@ -356,11 +356,30 @@ nothing queues and no GPU work is spent on a frame that will not be shown.
 `arsa-server --web` starts a separate HTTP/WebSocket listener (default
 `127.0.0.1:4792`, `--web-listen ADDR:PORT`) after the startup preflight. It
 serves a self-contained page at `/` (`Cache-Control: no-store`) and upgrades
-`/ws` to a WebSocket. The endpoint is deliberately plain HTTP/WS, with **no
-authentication and no TLS**; bind it only to a trusted interface or put it
-behind an authenticating TLS reverse proxy. See
-[`nginx-web.conf.example`](nginx-web.conf.example) for an nginx WebSocket/TLS
-configuration.
+`/ws` to a WebSocket. The listener is plain HTTP/WS, so bind it only to a
+trusted interface or put it behind a TLS reverse proxy. Browser requests are
+protected by standalone one-time PIN pairing: `GET /` without a valid
+`arsa_web` cookie serves a pairing page, `POST /auth/pair/start` prints a
+6-digit PIN in the server log, and `POST /auth/pair/finish` verifies it and
+sets an `HttpOnly; SameSite=Lax` cookie (plus `Secure` when
+`X-Forwarded-Proto: https`). Only SHA-256(token) is stored in
+`authorized_browsers`; pending PINs expire after 5 minutes, allow 5 attempts,
+and are capped in number. Pairing is allowed only over HTTPS or a loopback
+`Host`. `/apps` and `/ws` require the cookie; WebSockets also require a
+same-origin `Origin` matching `Host`/`X-Forwarded-Host`. See
+[`nginx-web.conf.example`](nginx-web.conf.example) for a TLS configuration.
+
+With `--web --web-control` (disabled by default), arsa also creates/read a
+controller bearer token at `$XDG_DATA_HOME/arsa/controller_token` (mode 0600)
+and exposes loopback-only `POST /controller/launch`. Mandala sends a validated
+`source`/`key` and `return` URL with the Bearer token and receives a 60-second,
+single-use grant. The browser navigates to `/play?grant=...`; arsa consumes the
+grant, sets a five-minute `arsa_play` cookie (`HttpOnly`, `SameSite=Lax`,
+`Secure` behind HTTPS), and redirects to `/`. The page injects only the
+resolved launch name and return URL; `/ws` consumes the launch session once
+and launches the game. Raw game descriptors stay out of the browser URL and
+the controller token never leaves the Mandala↔arsa loopback request.
+
 
 The HTTP listener itself owns no capture resources. Each `/ws` connection
 acquires the shared `MediaBackend` with `ActiveConsumer::Browser`, a forced
@@ -888,9 +907,17 @@ adds an optional audio-only delay for manual A/V alignment (default 0), and
 Auth is required **for native sessions**. Each end has a long-term **X25519
 static key** (server `host.key`, client `id.key`); the server keeps an
 `authorized_clients` list and the client a `known_servers` pin list (both
-`name key` text files). The browser endpoint is outside this system: `--web`
-serves plain HTTP/WebSocket with no authentication or encryption, so bind it
-locally or put it behind an authenticating TLS proxy.
+`name key` text files).
+
+The browser endpoint has a separate standalone pairing on the same server:
+a browser gets a one-time 6-digit PIN printed in the log, verifies it over
+HTTPS (or localhost), and receives a random HttpOnly cookie token; only its
+SHA-256 hash is stored in `authorized_browsers`. This shares the PIN generator
+with native pairing but deliberately uses TLS + online verification rather
+than duplicating the SPAKE2/Noise handshake in JavaScript. All web pages,
+`/apps`, and `/ws` require the standalone cookie unless a one-time Mandala
+launch session is being redeemed. The controller credential is separate from
+browser tokens and native client keys, and is enabled only by `--web-control`.
 
 A preamble runs on the control connection *before* `Hello`: one method byte,
 then either a Noise `IK` handshake (an already-paired client, whose static key
@@ -933,9 +960,11 @@ RDMA video stays plaintext, and `--no-encrypt` disables it.
   system-dmabuf import failure and the legacy GL path entirely.
 - **Client receive slots are host memory**; the GBM/dma-buf MR probes are in
   [`DEBUG.md`](DEBUG.md#5-client-zero-copy-c0-findings).
-- **Web mode is a separate, unauthenticated consumer**: H.264 all-intra over
+- **Web mode is a separate, PIN-paired consumer**: H.264 all-intra over
   plain WebSocket/WebCodecs, no credits, no lossless/PyroWave, no display-mode
-  request, and optional app launch via `/?app=NAME` when `--apps` is set. It is
+  request, and optional app launch via `/?app=NAME` when `--apps` is set.
+  Standalone browsers pair with a one-time PIN and an HttpOnly cookie stored
+  as a token hash; the built-in listener remains plain HTTP without TLS. It is
   exclusive with native sessions through the shared media lease. WebCodecs
   requires a secure context; use localhost, a browser insecure-origin exception,
   or an HTTPS proxy. Chrome/Chromium is the recommended browser (see

@@ -5,7 +5,7 @@
 //! `MediaLease`, drains the latest encoded frame, and releases it on close.
 
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,12 +13,16 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use rdma_display_codec::Codec;
 use rdma_display_pipeline::{ActiveConsumer, MediaBackend, MediaConfig};
 use rdma_display_proto::InputEvent;
 
 use crate::apps::{AppCatalog, AppEntry, AppProcess};
+use crate::controller::{
+    ControllerAuth, LaunchSession, LaunchStore, GRANT_TTL_SECS, LAUNCH_SESSION_TTL_SECS,
+};
+use crate::web_auth::WebAuth;
 
 struct WebConfig {
     codec: String,
@@ -36,14 +40,32 @@ pub fn run_web(
     backend: Arc<MediaBackend>,
     app_catalog: Option<AppCatalog>,
     app_kill_grace: Duration,
+    web_control: bool,
 ) -> Result<()> {
     let listener = TcpListener::bind(listen).with_context(|| format!("bind web {listen}"))?;
-    log::info!("[web] HTTP/WebSocket listening on {listen}");
+    let web_auth = Arc::new(WebAuth::load().context("load browser pairing store")?);
+    let (controller, launches) = if web_control {
+        let controller = Arc::new(
+            ControllerAuth::load_or_create().context("load/create controller token")?,
+        );
+        log::info!(
+            "[controller] enabled; credential file {}",
+            controller.path().display()
+        );
+        (Some(controller), Some(Arc::new(LaunchStore::new())))
+    } else {
+        log::info!("[controller] disabled (pass --web-control to enable Mandala launches)");
+        (None, None)
+    };
+    log::info!("[web] HTTP/WebSocket listening on {listen} (browser pairing required)");
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let _ = stream.set_nodelay(true);
         let backend = backend.clone();
         let app_catalog = app_catalog.clone();
+        let web_auth = web_auth.clone();
+        let controller = controller.clone();
+        let launches = launches.clone();
         if let Err(e) = std::thread::Builder::new()
             .name("web-conn".into())
             .spawn(move || {
@@ -53,6 +75,9 @@ pub fn run_web(
                     &backend,
                     app_catalog.as_ref(),
                     app_kill_grace,
+                    &web_auth,
+                    controller.as_ref(),
+                    launches.as_ref(),
                 ) {
                     log::debug!("[web] connection ended: {e:#}");
                 }
@@ -96,6 +121,9 @@ fn handle_http(
     backend: &Arc<MediaBackend>,
     app_catalog: Option<&AppCatalog>,
     app_kill_grace: Duration,
+    web_auth: &Arc<WebAuth>,
+    controller: Option<&Arc<ControllerAuth>>,
+    launches: Option<&Arc<LaunchStore>>,
 ) -> Result<()> {
     let mut buf = Vec::with_capacity(8192);
     let mut chunk = [0u8; 2048];
@@ -110,59 +138,479 @@ fn handle_http(
             break;
         }
     }
-    let req = String::from_utf8_lossy(&buf);
-    let mut lines = req.lines();
-    let first = lines.next().unwrap_or("");
-    let target = first.split_whitespace().nth(1).unwrap_or("/");
+    let header_end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
+        .context("incomplete HTTP headers")?;
+    let head = String::from_utf8_lossy(&buf[..header_end - 4]).into_owned();
+    let content_length = header_value(&head, "Content-Length")
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > 64 * 1024 {
+        write_http_response(
+            stream,
+            "413 Payload Too Large",
+            "text/plain; charset=utf-8",
+            "",
+            b"request body too large",
+        )?;
+        return Ok(());
+    }
+    let chunked = header_value(&head, "Transfer-Encoding")
+        .is_some_and(|value| value.split(',').any(|part| part.trim().eq_ignore_ascii_case("chunked")));
+    let body = if chunked {
+        read_chunked_body(stream, &buf[header_end..])?
+    } else {
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        buf.get(header_end..header_end + content_length)
+            .unwrap_or(&[])
+            .to_vec()
+    };
+
+    let mut first_line = head.lines().next().unwrap_or("").split_whitespace();
+    let method = first_line.next().unwrap_or("");
+    let target = first_line.next().unwrap_or("/");
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    log::info!("[web] HTTP request {target}");
-    if path == "/" || path == "/index.html" {
-        let body = INDEX_HTML.as_bytes();
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        )?;
-        stream.write_all(body)?;
+    log::info!("[web] HTTP {method} {path}");
+
+    let browser_authenticated = cookie_value(&head, WEB_COOKIE)
+        .is_some_and(|token| web_auth.is_authorized(token));
+    let play_token = cookie_value(&head, PLAY_COOKIE).map(str::to_owned);
+    let launch_session = launches.and_then(|store| {
+        play_token
+            .as_deref()
+            .and_then(|token| store.peek_session(token))
+    });
+
+    if path == "/controller/launch" {
+        let Some(controller) = controller else {
+            write_json_response(
+                stream,
+                "404 Not Found",
+                serde_json::json!({"error": "controller disabled (start arsa-server with --web-control)"}),
+            )?;
+            return Ok(());
+        };
+        if method != "POST" {
+            write_json_response(
+                stream,
+                "405 Method Not Allowed",
+                serde_json::json!({"error": "POST required"}),
+            )?;
+            return Ok(());
+        }
+        let peer_loopback = stream
+            .peer_addr()
+            .map(|addr| addr.ip().is_loopback())
+            .unwrap_or(false);
+        if !peer_loopback || !host_is_loopback(&head) {
+            write_json_response(
+                stream,
+                "403 Forbidden",
+                serde_json::json!({"error": "controller endpoint is local-only"}),
+            )?;
+            return Ok(());
+        }
+        if !controller.authorize_header(header_value(&head, "Authorization")) {
+            write_http_response(
+                stream,
+                "401 Unauthorized",
+                "application/json",
+                "WWW-Authenticate: Bearer\r\n",
+                br#"{"error":"invalid controller token"}"#,
+            )?;
+            return Ok(());
+        }
+        let payload: serde_json::Value = match serde_json::from_slice(&body) {
+            Ok(value) => value,
+            Err(_) => {
+                write_json_response(
+                    stream,
+                    "400 Bad Request",
+                    serde_json::json!({"error": "invalid JSON"}),
+                )?;
+                return Ok(());
+            }
+        };
+        let source = payload
+            .get("source")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let key = payload
+            .get("key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let return_url = payload
+            .get("return")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if source.is_empty() || key.is_empty() {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                serde_json::json!({"error": "source and key are required"}),
+            )?;
+            return Ok(());
+        }
+        if let Err(e) = AppEntry::for_game(source, key) {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                serde_json::json!({"error": format!("{e:#}")}),
+            )?;
+            return Ok(());
+        }
+        if !valid_return_url(return_url) {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                serde_json::json!({"error": "return must be an http(s) URL"}),
+            )?;
+            return Ok(());
+        }
+        let Some(launches) = launches else {
+            write_json_response(
+                stream,
+                "500 Internal Server Error",
+                serde_json::json!({"error": "launch store unavailable"}),
+            )?;
+            return Ok(());
+        };
+        match launches.create_grant(source, key, return_url) {
+            Ok(grant) => {
+                log::info!("[controller] launch grant created for {source}:{key}");
+                write_json_response(
+                    stream,
+                    "200 OK",
+                    serde_json::json!({
+                        "grant": grant,
+                        "expires_in": GRANT_TTL_SECS,
+                    }),
+                )?;
+            }
+            Err(e) => {
+                write_json_response(
+                    stream,
+                    "429 Too Many Requests",
+                    serde_json::json!({"error": format!("{e:#}")}),
+                )?;
+            }
+        }
         return Ok(());
     }
+
+    if path == "/play" {
+        if method != "GET" {
+            write_http_response(
+                stream,
+                "405 Method Not Allowed",
+                "text/plain; charset=utf-8",
+                "",
+                b"method not allowed",
+            )?;
+            return Ok(());
+        }
+        let Some(launches) = launches else {
+            write_http_response(
+                stream,
+                "404 Not Found",
+                "text/html; charset=utf-8",
+                "",
+                b"<!doctype html><meta charset=utf-8><title>arsa web</title><p>Web control is disabled on this arsa server.</p>",
+            )?;
+            return Ok(());
+        };
+        if !pairing_transport_ok(&head) {
+            write_http_response(
+                stream,
+                "403 Forbidden",
+                "text/html; charset=utf-8",
+                "",
+                b"<!doctype html><meta charset=utf-8><title>arsa web</title><p>Playback launch requires HTTPS (or localhost).</p>",
+            )?;
+            return Ok(());
+        }
+        let Some(grant) = query_value(query, "grant").filter(|s| !s.is_empty()) else {
+            write_http_response(
+                stream,
+                "400 Bad Request",
+                "text/html; charset=utf-8",
+                "",
+                b"<!doctype html><meta charset=utf-8><title>arsa web</title><p>Missing launch grant. Return to Mandala and press Play again.</p>",
+            )?;
+            return Ok(());
+        };
+        match launches.redeem_grant(&grant) {
+            Ok(redeemed) => {
+                log::info!(
+                    "[web] controller launch redeemed for {}:{}",
+                    redeemed.session.source,
+                    redeemed.session.key
+                );
+                let secure = if is_https(&head) { "; Secure" } else { "" };
+                let extra = format!(
+                    "Set-Cookie: {PLAY_COOKIE}={}; Path=/; Max-Age={LAUNCH_SESSION_TTL_SECS}; HttpOnly; SameSite=Lax{secure}\r\nLocation: /\r\n",
+                    redeemed.cookie_token
+                );
+                write_http_response(
+                    stream,
+                    "303 See Other",
+                    "text/plain; charset=utf-8",
+                    &extra,
+                    b"",
+                )?;
+            }
+            Err(e) => {
+                let message = format!("{e:#}");
+                log::warn!("[web] launch grant rejected: {message}");
+                write_http_response(
+                    stream,
+                    "403 Forbidden",
+                    "text/html; charset=utf-8",
+                    "",
+                    b"<!doctype html><meta charset=utf-8><title>arsa web</title><p>Launch link expired or already used. Return to Mandala and press Play again.</p>",
+                )?;
+            }
+        }
+        return Ok(());
+    }
+
+    if path == "/" || path == "/index.html" || path == "/pair" {
+        if method != "GET" {
+            write_http_response(
+                stream,
+                "405 Method Not Allowed",
+                "text/plain; charset=utf-8",
+                "",
+                b"method not allowed",
+            )?;
+            return Ok(());
+        }
+        let page = if (browser_authenticated || launch_session.is_some()) && path != "/pair" {
+            render_index_page(launch_session.as_ref())
+        } else {
+            PAIR_HTML.to_string()
+        };
+        write_http_response(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            page.as_bytes(),
+        )?;
+        return Ok(());
+    }
+
     if path == "/apps" {
+        if !browser_authenticated {
+            write_json_response(
+                stream,
+                "401 Unauthorized",
+                serde_json::json!({"error": "authentication required"}),
+            )?;
+            return Ok(());
+        }
         let names = app_catalog.map(AppCatalog::names).unwrap_or_default();
-        let body = serde_json::json!({ "apps": names }).to_string();
-        write!(
+        write_json_response(
             stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
+            "200 OK",
+            serde_json::json!({"apps": names}),
         )?;
-        stream.write_all(body.as_bytes())?;
         return Ok(());
     }
+
+    if path == "/auth/pair/start" || path == "/auth/pair/finish" {
+        if method != "POST" {
+            write_json_response(
+                stream,
+                "405 Method Not Allowed",
+                serde_json::json!({"error": "POST required"}),
+            )?;
+            return Ok(());
+        }
+        if !pairing_transport_ok(&head) {
+            write_json_response(
+                stream,
+                "403 Forbidden",
+                serde_json::json!({
+                    "error": "browser pairing requires HTTPS (or localhost); configure X-Forwarded-Proto on the TLS proxy"
+                }),
+            )?;
+            return Ok(());
+        }
+        if path == "/auth/pair/start" {
+            match web_auth.start(header_value(&head, "User-Agent")) {
+                Ok(pair) => {
+                    log::info!(
+                        "[web] pairing requested for {} — enter PIN {} in the browser",
+                        pair.name, pair.pin
+                    );
+                    write_json_response(
+                        stream,
+                        "200 OK",
+                        serde_json::json!({"pair_id": pair.id}),
+                    )?;
+                }
+                Err(e) => {
+                    let message = format!("{e:#}");
+                    let status = if message.contains("too many") {
+                        "429 Too Many Requests"
+                    } else {
+                        "500 Internal Server Error"
+                    };
+                    write_json_response(
+                        stream,
+                        status,
+                        serde_json::json!({"error": message}),
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+
+        let payload: serde_json::Value = match serde_json::from_slice(&body) {
+            Ok(value) => value,
+            Err(_) => {
+                write_json_response(
+                    stream,
+                    "400 Bad Request",
+                    serde_json::json!({"error": "invalid JSON"}),
+                )?;
+                return Ok(());
+            }
+        };
+        let pair_id = payload.get("pair_id").and_then(|v| v.as_str()).unwrap_or("");
+        let pin = payload.get("pin").and_then(|v| v.as_str()).unwrap_or("");
+        match web_auth.finish(pair_id, pin.trim()) {
+            Ok(finish) => {
+                let secure = if is_https(&head) { "; Secure" } else { "" };
+                let extra = format!(
+                    "Set-Cookie: {WEB_COOKIE}={}; Path=/; Max-Age={WEB_COOKIE_MAX_AGE}; HttpOnly; SameSite=Lax{secure}\r\n",
+                    finish.token
+                );
+                log::info!("[web] paired {}", finish.name);
+                let json = serde_json::json!({"ok": true, "name": finish.name});
+                write_http_response(
+                    stream,
+                    "200 OK",
+                    "application/json",
+                    &extra,
+                    json.to_string().as_bytes(),
+                )?;
+            }
+            Err(e) => {
+                let message = format!("{e:#}");
+                let status = if message.contains("too many") {
+                    "429 Too Many Requests"
+                } else {
+                    "403 Forbidden"
+                };
+                write_json_response(
+                    stream,
+                    status,
+                    serde_json::json!({"error": message}),
+                )?;
+            }
+        }
+        return Ok(());
+    }
+
     if path != "/ws" {
-        stream.write_all(
-            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        write_http_response(
+            stream,
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            "",
+            b"not found",
         )?;
         return Ok(());
     }
-    let key = lines
-        .find_map(|l| {
-            l.strip_prefix("Sec-WebSocket-Key:")
-                .or_else(|| l.strip_prefix("sec-websocket-key:"))
+    if method != "GET" {
+        write_http_response(
+            stream,
+            "405 Method Not Allowed",
+            "text/plain; charset=utf-8",
+            "",
+            b"method not allowed",
+        )?;
+        return Ok(());
+    }
+    if !browser_authenticated && launch_session.is_none() {
+        write_json_response(
+            stream,
+            "401 Unauthorized",
+            serde_json::json!({"error": "authentication required"}),
+        )?;
+        return Ok(());
+    }
+    if !origin_allowed(&head) {
+        write_json_response(
+            stream,
+            "403 Forbidden",
+            serde_json::json!({"error": "invalid WebSocket origin"}),
+        )?;
+        return Ok(());
+    }
+    let launch = if launch_session.is_some() {
+        launches.and_then(|store| {
+            play_token
+                .as_deref()
+                .and_then(|token| store.take_session(token))
         })
-        .map(str::trim)
+    } else {
+        None
+    };
+    if launch.is_none() && !browser_authenticated {
+        write_json_response(
+            stream,
+            "401 Unauthorized",
+            serde_json::json!({"error": "authentication required"}),
+        )?;
+        return Ok(());
+    }
+    let key = header_value(&head, "Sec-WebSocket-Key")
         .context("websocket key missing")?;
     let accept = base64(&sha1(
         format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
     ));
+    let secure = if is_https(&head) { "; Secure" } else { "" };
+    let clear_play = if launch.is_some() {
+        format!(
+            "Set-Cookie: {PLAY_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax{secure}\r\n"
+        )
+    } else {
+        String::new()
+    };
     write!(
         stream,
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n{clear_play}\r\n"
     )?;
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(Duration::from_millis(250)))?;
 
-    let requested_app = query_value(query, "app").filter(|s| !s.is_empty());
-    let requested_source = query_value(query, "source").filter(|s| !s.is_empty());
-    let requested_key = query_value(query, "key").filter(|s| !s.is_empty());
+    let (requested_app, requested_source, requested_key) = if let Some(launch) = launch {
+        (
+            None,
+            Some(launch.source.clone()),
+            Some(launch.key.clone()),
+        )
+    } else {
+        (
+            query_value(query, "app").filter(|s| !s.is_empty()),
+            query_value(query, "source").filter(|s| !s.is_empty()),
+            query_value(query, "key").filter(|s| !s.is_empty()),
+        )
+    };
     let app_entry = match AppEntry::resolve(
         app_catalog,
         requested_app.as_deref(),
@@ -346,6 +794,186 @@ fn send_ws_close(stream: &mut TcpStream, code: u16, reason: &str) -> std::io::Re
     payload.extend_from_slice(&code.to_be_bytes());
     payload.extend_from_slice(reason.as_bytes());
     send_ws(stream, 8, &payload)
+}
+
+const WEB_COOKIE: &str = "arsa_web";
+const WEB_COOKIE_MAX_AGE: u64 = 30 * 24 * 60 * 60;
+const PLAY_COOKIE: &str = "arsa_play";
+
+fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.trim().eq_ignore_ascii_case(name) {
+            Some(value.trim())
+        } else {
+            None
+        }
+    })
+}
+
+fn cookie_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    for line in head.lines().skip(1) {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("cookie") {
+            continue;
+        }
+        for part in value.split(';') {
+            if let Some((cookie_name, cookie_value)) = part.trim().split_once('=') {
+                if cookie_name.trim() == name {
+                    return Some(cookie_value.trim());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_https(head: &str) -> bool {
+    header_value(head, "X-Forwarded-Proto")
+        .and_then(|value| value.split(',').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("https"))
+}
+
+fn host_is_loopback(head: &str) -> bool {
+    let Some(host) = header_value(head, "Host") else {
+        return false;
+    };
+    let host = host.trim();
+    let hostname = if host.starts_with('[') {
+        host.split(']').next().unwrap_or(host).trim_start_matches('[')
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+    matches!(hostname.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1")
+}
+
+fn pairing_transport_ok(head: &str) -> bool {
+    is_https(head) || host_is_loopback(head)
+}
+
+fn origin_allowed(head: &str) -> bool {
+    let Some(origin) = header_value(head, "Origin") else {
+        return false;
+    };
+    let authority = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+        .unwrap_or(origin)
+        .split('/')
+        .next()
+        .unwrap_or("");
+    let host = header_value(head, "Host").unwrap_or("");
+    if authority.eq_ignore_ascii_case(host) {
+        return true;
+    }
+    header_value(head, "X-Forwarded-Host")
+        .unwrap_or("")
+        .split(',')
+        .any(|forwarded| authority.eq_ignore_ascii_case(forwarded.trim()))
+}
+
+fn valid_return_url(value: &str) -> bool {
+    value.len() <= 2048
+        && (value.starts_with("http://") || value.starts_with("https://"))
+        && !value
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn render_index_page(launch: Option<&LaunchSession>) -> String {
+    let Some(launch) = launch else {
+        return INDEX_HTML.to_string();
+    };
+    let value = serde_json::json!({
+        "app": format!("{}:{}", launch.source, launch.key),
+        "return": launch.return_url,
+    });
+    // Keep the injected JSON safe inside a <script> element.
+    let info = value
+        .to_string()
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026");
+    INDEX_HTML.replacen(
+        "</head>",
+        &format!("<script>window.__ARSA_LAUNCH__={info};</script></head>"),
+        1,
+    )
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    extra_headers: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(body)
+}
+
+fn write_json_response(
+    stream: &mut TcpStream,
+    status: &str,
+    value: serde_json::Value,
+) -> std::io::Result<()> {
+    write_http_response(
+        stream,
+        status,
+        "application/json",
+        "",
+        value.to_string().as_bytes(),
+    )
+}
+
+fn read_chunked_body(stream: &mut TcpStream, initial: &[u8]) -> Result<Vec<u8>> {
+    const MAX_BODY: usize = 64 * 1024;
+    let mut reader = BufReader::new(Cursor::new(initial.to_vec()).chain(stream));
+    let mut body = Vec::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            bail!("short chunked body");
+        }
+        let size_text = line
+            .trim_end()
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_text, 16)
+            .with_context(|| format!("invalid chunk size {size_text:?}"))?;
+        if size == 0 {
+            loop {
+                let mut trailer = String::new();
+                if reader.read_line(&mut trailer)? == 0 {
+                    break;
+                }
+                if trailer.trim().is_empty() {
+                    break;
+                }
+            }
+            break;
+        }
+        if body.len().saturating_add(size) > MAX_BODY {
+            bail!("request body too large");
+        }
+        let start = body.len();
+        body.resize(start + size, 0);
+        reader.read_exact(&mut body[start..]).context("short chunk")?;
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).context("missing chunk CRLF")?;
+        if &crlf != b"\r\n" {
+            bail!("bad chunk terminator");
+        }
+    }
+    Ok(body)
 }
 
 fn websocket_writable(stream: &TcpStream) -> bool {
@@ -935,14 +1563,15 @@ canvas{display:block;width:100vw;height:100vh;object-fit:contain;background:#000
 <script>
 const c=document.getElementById('c'),x=c.getContext('2d'),s=document.getElementById('s'),m=document.getElementById('m'),ui=document.getElementById('ui');
 const bcap=document.getElementById('bcap'),bfs=document.getElementById('bfs'),bst=document.getElementById('bst'),bau=document.getElementById('bau'),bend=document.getElementById('bend');
+const launchInfo=window.__ARSA_LAUNCH__||null;
 const params=new URLSearchParams(location.search);
-const appName=params.get('app')||((params.get('source')&&params.get('key'))?params.get('source')+':'+params.get('key'):'');
-const rawReturn=params.get('return')||'';
+const appName=(launchInfo&&launchInfo.app)||params.get('app')||((params.get('source')&&params.get('key'))?params.get('source')+':'+params.get('key'):'');
+const rawReturn=(launchInfo&&launchInfo.return)||params.get('return')||'';
 let returnUrl='';
 if(rawReturn){try{const u=new URL(rawReturn,location.href);if(u.protocol==='http:'||u.protocol==='https:')returnUrl=u.href}catch(_){}}
 const goReturn=()=>{if(returnUrl)location.replace(returnUrl)};
 if(appName){document.title='arsa web — '+appName;s.textContent='launching '+appName+'…'}
-const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws'+location.search);
+const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+(launchInfo?'/ws':'/ws'+location.search));
 ws.binaryType='arraybuffer';
 let dec=null,cfg=null,audioCtx=null,audioNode=null,gainNode=null,audioPending=[],muted=false,metricsOn=false,ended=false,captureOn=false,lastError='';
 let framesTotal=0,statFrames=0,statBytes=0,lastStats=performance.now(),fps=0,rxKbps=0,decodeMs=0,statusTimer=0;
@@ -1203,6 +1832,75 @@ ws.onclose=()=>{
 updateControls();
 </script></body></html>"#;
 
+const PAIR_HTML: &str = r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>arsa web — pair browser</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{display:flex;align-items:center;justify-content:center;background:#10141c;color:#e8edf4;font:14px/1.5 system-ui,sans-serif}
+.card{width:min(420px,calc(100vw - 32px));padding:28px;border:1px solid #2a3442;border-radius:12px;background:#161c26;box-shadow:0 20px 60px rgba(0,0,0,.35)}
+h1{margin:0 0 8px;font-size:22px}
+p{margin:0 0 14px;color:#a9b4c2}
+#msg{margin:18px 0;padding:12px;border:1px solid #2a3442;border-radius:8px;background:#1e2632;color:#e8edf4}
+#msg.err{border-color:#8a3d3d;color:#ffb4b4;background:#2a1d20}
+label{display:block;margin:0 0 7px;color:#a9b4c2;font-size:12px;text-transform:uppercase;letter-spacing:.06em}
+input{width:100%;margin-bottom:12px;padding:12px 14px;border:1px solid #2a3442;border-radius:8px;background:#1e2632;color:#e8edf4;font-size:22px;letter-spacing:.25em;text-align:center;outline:none}
+input:focus{border-color:#4f8cff}
+button{width:100%;padding:11px;border:1px solid transparent;border-radius:8px;background:#4f8cff;color:#fff;font:600 14px system-ui,sans-serif;cursor:pointer}
+button:hover{filter:brightness(1.1)}
+#newCode{margin-top:10px;background:#1e2632;border-color:#2a3442;color:#e8edf4;font-weight:500}
+.note{margin:18px 0 0;font-size:12px;color:#768292}
+[hidden]{display:none!important}
+</style></head><body><main class="card">
+<h1>arsa web</h1>
+<p>This browser is not paired with the arsa server.</p>
+<div id="msg">Requesting a pairing code…</div>
+<form id="pairForm" hidden>
+    <label for="pin">PIN printed in the arsa-server console/log</label>
+    <input id="pin" name="pin" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="one-time-code" autofocus>
+    <button type="submit">Pair browser</button>
+</form>
+<button id="newCode" type="button" hidden>Request a new PIN</button>
+<p class="note">The server prints a one-time PIN when this page requests pairing. Answering requires HTTPS unless you are on localhost.</p>
+</main>
+<script>
+const msg=document.getElementById('msg'),form=document.getElementById('pairForm'),pin=document.getElementById('pin'),newCode=document.getElementById('newCode');
+let pairId='',busy=false;
+function setMsg(text,err=false){msg.textContent=text;msg.className=err?'err':''}
+async function post(path,body){
+    const res=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
+    let data={};try{data=await res.json()}catch(_){}
+    if(!res.ok)throw new Error(data.error||('HTTP '+res.status));
+    return data;
+}
+async function start(){
+    if(busy)return;
+    busy=true;form.hidden=true;newCode.hidden=true;setMsg('Requesting a pairing code…');
+    try{
+        const data=await post('/auth/pair/start',{});
+        pairId=data.pair_id;
+        setMsg('Enter the 6-digit PIN printed in the arsa-server console/log.');
+        form.hidden=false;newCode.hidden=false;pin.value='';pin.focus();
+    }catch(err){
+        setMsg(err.message||String(err),true);newCode.hidden=false;
+    }finally{busy=false}
+}
+form.addEventListener('submit',async e=>{
+    e.preventDefault();
+    if(!pairId||busy)return;
+    busy=true;setMsg('Checking PIN…');
+    try{
+        await post('/auth/pair/finish',{pair_id:pairId,pin:pin.value.trim()});
+        setMsg('Paired. Loading stream…');
+        location.reload();
+    }catch(err){
+        setMsg(err.message||String(err),true);pin.select();busy=false;
+    }
+});
+newCode.addEventListener('click',start);
+start();
+</script></body></html>"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1221,6 +1919,35 @@ mod tests {
     #[test]
     fn base64_known_vector() {
         assert_eq!(base64(b"hello"), "aGVsbG8=");
+    }
+
+    #[test]
+    fn return_url_and_index_render_helpers() {
+        assert!(valid_return_url("https://mandala.example/"));
+        assert!(valid_return_url("http://127.0.0.1:5000/"));
+        assert!(!valid_return_url("javascript:alert(1)"));
+        assert!(!valid_return_url("https://example.com/a b"));
+        assert_eq!(render_index_page(None), INDEX_HTML);
+        assert!(INDEX_HTML.contains("window.__ARSA_LAUNCH__||null"));
+    }
+
+    #[test]
+    fn auth_headers_are_parsed_and_origin_checked() {
+        let head = "POST /ws HTTP/1.1\r\nHost: play.example.com\r\nX-Forwarded-Proto: https\r\nCookie: x=1; arsa_web=abcdef\r\nOrigin: https://play.example.com\r\n";
+        assert_eq!(header_value(head, "host"), Some("play.example.com"));
+        assert_eq!(cookie_value(head, WEB_COOKIE), Some("abcdef"));
+        assert!(is_https(head));
+        assert!(pairing_transport_ok(head));
+        assert!(origin_allowed(head));
+
+        let bad_origin = head.replace("https://play.example.com", "https://evil.example");
+        assert!(!origin_allowed(&bad_origin));
+        let local = "GET / HTTP/1.1\r\nHost: localhost:4792\r\nOrigin: http://localhost:4792\r\n";
+        assert!(host_is_loopback(local));
+        assert!(pairing_transport_ok(local));
+        assert!(origin_allowed(local));
+        let remote_http = "Host: arsa.example.com\r\n";
+        assert!(!pairing_transport_ok(remote_http));
     }
 
     #[test]

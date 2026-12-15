@@ -2586,6 +2586,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "env_logger",
+ "hex",
  "ibverbs",
  "libc",
  "log 0.4.34",
@@ -2601,6 +2602,7 @@ dependencies = [
  "rdma-display-vkvideo",
  "serde_json",
  "shlex 1.3.0",
+ "tempfile",
 ]
 
 [[package]]

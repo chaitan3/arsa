@@ -36,5 +36,9 @@ ibverbs.workspace = true
 libc = "0.2"
 serde_json = "1"
 shlex = "1"
+hex = "0.4"
 log.workspace = true
 env_logger.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

@@ -27,7 +27,7 @@ use std::io::{Read, Write};
 
 use anyhow::{bail, Context, Result};
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use spake2::{Ed25519Group, Identity as PakeId, Password, Spake2};
 
 use crate::identity::Identity;
@@ -190,7 +190,7 @@ fn mac(key: &[u8], label: &[u8], data: &[u8]) -> Vec<u8> {
 }
 
 /// Length-checked, branch-free comparison.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -199,6 +199,19 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+/// A 32-byte random browser/controller credential.
+pub fn random_token() -> Result<[u8; 32]> {
+    let mut token = [0u8; 32];
+    getrandom::getrandom(&mut token)
+        .map_err(|e| anyhow::anyhow!("randomness for token: {e}"))?;
+    Ok(token)
+}
+
+/// SHA-256 of a credential; trust stores contain only this hash.
+pub fn hash_token(token: &[u8]) -> [u8; 32] {
+    Sha256::digest(token).into()
 }
 
 /// A short numeric PIN (default 6 digits).

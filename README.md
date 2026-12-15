@@ -48,9 +48,10 @@ local/LAN use, not a replacement for the native zero-copy client.
 - **Browser client** (`--web`): H.264 all-intra over WebSocket to
   WebCodecs/Canvas, with keyboard/mouse/gamepad input, optional PCM audio, a
   bottom-right control strip, and a client-side metrics overlay. With `--apps`,
-  `/?app=NAME` launches that server-defined app and ties it to the browser
-  session. Chrome/Chromium is recommended; the endpoint has no auth/TLS and is
-  intended for local/LAN use.
+  `/?app=NAME` launches that server-defined app. A browser pairs once with a
+  one-time PIN printed by the server and is remembered with an HttpOnly cookie.
+  Chrome/Chromium is recommended; the built-in listener is plain HTTP, so use
+  HTTPS when browsing from another machine.
 - **Input forwarding**: keyboard, absolute + relative pointer, and gamepads
   (rumble back-channel). A `Ctrl+Alt+G` grab (or `-g`) hands the desktop's own
   shortcuts to the remote side.
@@ -91,8 +92,9 @@ local/LAN use, not a replacement for the native zero-copy client.
 - **Browser client (optional)**: Chrome/Chromium recommended (Firefox works but
   may use a slower WebCodecs H.264 path). WebCodecs needs a secure context
   (`http://localhost` or HTTPS, or a browser insecure-origin exception), and the
-  server needs H.264 Vulkan Video encoding. The web listener is plain HTTP with
-  no authentication or TLS.
+  server needs H.264 Vulkan Video encoding. Browsers pair with a one-time PIN
+  and keep an HttpOnly cookie; the built-in listener has no TLS, so use HTTPS
+  from another machine.
 
 ## Building
 
@@ -162,20 +164,29 @@ For a QEMU guest instead of the host:
 ### Browser client
 
 `arsa-server --web` also starts a browser endpoint on `127.0.0.1:4792` by
-default (override with `--web-listen`). For another machine:
+default (override with `--web-listen`). On the same machine:
 
 ```bash
-./target/release/arsa-server --source drm --web --web-listen 0.0.0.0:4792
-# then open http://SERVER:4792/
+./target/release/arsa-server --source drm --web
+# open http://localhost:4792/ and enter the PIN printed by the server
+```
+
+For another machine, put it behind a TLS reverse proxy such as
+[`docs/nginx-web.conf.example`](docs/nginx-web.conf.example):
+
+```bash
+# server stays on localhost:
+./target/release/arsa-server --source drm --web --web-listen 127.0.0.1:4792
+# browser: https://play.example.com/
 ```
 
 With an app catalog:
 
 ```bash
-./target/release/arsa-server --source drm --web --web-listen 0.0.0.0:4792 \
+./target/release/arsa-server --source drm --web \
     --apps ~/.config/sunshine/apps.json
-# open http://SERVER:4792/?app=Steam%20Big%20Picture
-# list the allowlisted app names at http://SERVER:4792/apps
+# open https://play.example.com/?app=Steam%20Big%20Picture
+# list the allowlisted app names at https://play.example.com/apps
 ```
 
 The app is launched when the browser WebSocket connects. Its process group is
@@ -185,18 +196,48 @@ closes the stream. A name that is not in the catalog is rejected; the web page
 still only streams the server's current desktop, so this is an app launch
 mechanism, not window-level isolation.
 
-For Mandala-style library launches, the web endpoint also accepts
-`source=lutris&key=<slug>` or `source=steam&key=<appid>` in place of `app`.
-These synthesize launch wrappers internally (Steam tracks its `SteamLaunch`
-reaper; Lutris prefers `lutris -b` to run the game without the client). A
-`return=<url>` query redirects back after the game exits or the user presses
-End, which lets Mandala provide a Play button without building an app list.
+For standalone/direct browser launches, the web endpoint also accepts
+`source=lutris&key=<slug>` or `source=steam&key=<appid>` in place of `app`
+(after the browser is paired). These synthesize launch wrappers internally
+(Steam tracks its `SteamLaunch` reaper; Lutris prefers `lutris -b` to run the
+game without the client). A `return=<url>` query redirects back after the game
+exits or the user presses End.
+
+For Mandala, start arsa with `--web --web-control` (the controller is disabled
+by default). arsa creates/reads a dedicated bearer token at
+`$XDG_DATA_HOME/arsa/controller_token` (default
+`~/.local/share/arsa/controller_token`, mode 0600). Mandala reads that file and
+calls arsa's loopback-only `POST /controller/launch` endpoint with
+`Authorization: Bearer ...`; arsa returns a 60-second, single-use grant. The
+browser opens `/play?grant=...`, arsa consumes the grant, sets a five-minute
+stream cookie (`arsa_play`, also `HttpOnly`/`SameSite=Lax`), and redirects to
+`/`. The WebSocket consumes that session once, so raw `source`/`key`/`return`
+never appear in the browser URL and the controller token never reaches the
+browser. The controller endpoint rejects non-loopback peers/Hosts and is not
+proxied by the nginx example. Delete/restart the token file to rotate it.
 
 It serves an H.264 all-intra stream over WebSocket to a WebCodecs/Canvas client,
-with keyboard/mouse/gamepad input and optional PCM audio. The endpoint has **no
-authentication and no TLS**; use it on a trusted local/LAN network, or put it
-behind an authenticating HTTPS proxy. A ready-to-adapt nginx TLS + WebSocket
-example is in [`docs/nginx-web.conf.example`](docs/nginx-web.conf.example).
+with keyboard/mouse/gamepad input and optional PCM audio. The built-in listener
+is plain HTTP, so use it on localhost or behind a TLS reverse proxy. A
+ready-to-adapt nginx TLS + WebSocket example is in
+[`docs/nginx-web.conf.example`](docs/nginx-web.conf.example).
+
+The first browser visit shows a pairing page. The page asks the server for a
+one-time 6-digit PIN, which arsa prints in its console/log:
+
+```text
+[web] pairing requested for web-chrome-1a2b3c4d — enter PIN 483102 in the browser
+```
+
+Enter the PIN in the browser. arsa then sets an `HttpOnly`, `SameSite=Lax`
+cookie (`arsa_web`, marked `Secure` over HTTPS) and stores only the SHA-256 hash
+of the browser token in `~/.config/arsa/authorized_browsers`. Subsequent visits
+load the stream directly. All web pages, `/apps`, and `/ws` require this
+cookie. Pairing requests expire after 5 minutes, allow 5 PIN attempts, and
+require HTTPS or a localhost `Host` (the TLS proxy must set
+`X-Forwarded-Proto: https`). WebSocket connections also validate `Origin`.
+Revoke a browser by deleting its `web-*` entry from `authorized_browsers` and
+restarting arsa-server (also clear the browser's `arsa_web` cookie).
 
 The built-in listener is plain HTTP. WebCodecs requires a secure context:
 `http://localhost:4792` works, but a plain-HTTP origin on another host may not
@@ -337,8 +378,10 @@ sudo nft add rule inet filter input tcp dport 4791 accept
 
 `--web` adds a **separate** HTTP/WebSocket listener, `127.0.0.1:4792` by
 default. If you intentionally expose the browser client on the LAN, bind it
-with `--web-listen 0.0.0.0:4792` and allow 4792/tcp. That listener has no auth
-or TLS; keep it local or put it behind an authenticating HTTPS proxy.
+with `--web-listen 0.0.0.0:4792` and allow 4792/tcp. Browser access requires
+one-time PIN pairing (or a Mandala launch grant when `--web-control` is set),
+but the listener still has no TLS; keep it local or put it behind a TLS
+reverse proxy.
 
 If you use the **RDMA** transport, the endpoints (QPN/PSN/GID) are exchanged
 over the control TCP connection, so there is **no extra TCP port** — but the
@@ -360,8 +403,9 @@ both ends.
 | `--transport auto\|rdma\|tcp` | Video transport (default `auto`: RDMA when possible). |
 | `--apps FILE` | Enable Sunshine-style `apps.json`; native clients use `--app`/`--list-apps`, and browser clients use `/?app=NAME` or `/ws?app=NAME` (`/apps` lists names). Only name/id, command, and cwd are used. |
 | `--app-kill-grace SECS` | SIGTERM grace before SIGKILL for a launched app’s process group on disconnect (default 5). |
-| `--web` | Also serve the browser H.264/WebCodecs client over HTTP/WebSocket; `/?source=lutris&key=<slug>` and `/?source=steam&key=<appid>` launch games directly, and `return=` redirects after the session. |
-| `--web-listen ADDR:PORT` | Browser listener address (default `127.0.0.1:4792`); no auth/TLS. |
+| `--web` | Also serve the browser H.264/WebCodecs client over HTTP/WebSocket; browsers PIN-pair first, then `/?source=lutris&key=<slug>` and `/?source=steam&key=<appid>` launch games directly, and `return=` redirects after the session. |
+| `--web-control` | Enable the loopback Mandala controller endpoint and generate/read `$XDG_DATA_HOME/arsa/controller_token`; disabled by default, requires `--web`. |
+| `--web-listen ADDR:PORT` | Browser listener address (default `127.0.0.1:4792`); standalone PIN cookie auth, no TLS. |
 | `--fps N` | Pacing cap; `0` = consumer-paced by client credits (default). |
 | `--pace auto\|latency\|smooth` | Frame pacing: how many frames the server keeps in flight ahead of the client's display (the flow-control window). `auto` (default) sizes it from the measured link; `latency` = 1 (present-paced, lowest latency); `smooth` = the transport maximum (smoothest). |
 | `--capture-sync MODE` | When to capture, on top of the 1 ms poll that emits only when the plane's fb changes: `auto` (default) = read the current frame when the compositor's per-frame completion fence signals, falling back to `settle:2ms` while the watch calibrates; `settle[:ms]` = read the current frame `ms` after its commit (default 2 ms); `fence` = the same as `auto`, forcing the fence path. |
@@ -426,10 +470,15 @@ with per-connection keys derived from that secret. RDMA video is plaintext (the
 verbs data plane cannot be encrypted without a copy), and `--no-encrypt`
 disables stream encryption on the TCP transport.
 
-The **browser endpoint is not part of this system**: `--web` serves plain
-HTTP/WebSocket with no authentication or encryption. Keep it on localhost or a
-trusted network, or terminate HTTPS and auth in a reverse proxy. Do not expose
-port 4792 directly to the internet.
+The **browser endpoint has its own standalone pairing**: the first visit asks
+for a one-time PIN printed in the server log, then stores a random browser
+token in an `HttpOnly` cookie (only its SHA-256 hash is kept in
+`~/.config/arsa/authorized_browsers`). Pairing requires HTTPS or localhost and
+is rate-limited by attempts/TTL. It is separate from the native Noise/SPAKE2
+identity. With `--web-control`, Mandala can instead redeem a one-time launch
+grant using the controller token at `~/.local/share/arsa/controller_token`
+(see the browser section above). The built-in listener is still plain HTTP;
+terminate TLS in a reverse proxy before exposing it beyond localhost.
 
 **Shortcut:** `Ctrl+Alt+G` (or `-g` at startup) grabs keyboard+mouse for the
 remote side — the local compositor's own shortcuts (Alt+F4, Alt+Tab, …) are
@@ -446,7 +495,7 @@ bottom-right controls.
 | `--source qemu` | `--input qemu` | `--output vk` | Guest over QEMU's D-Bus display. |
 | `--source qemu` | `--input qemu` | `--output none` | Guest, headless. |
 | `--source portal` | `--input uinput` | `--output vk` | Compositor capture (no root). |
-| `--source drm\|qemu\|portal` | paired input | `--web` + browser | H.264/WebCodecs only, no auth/TLS; exclusive with native. Chrome/Chromium recommended. |
+| `--source drm\|qemu\|portal` | paired input | `--web` + browser | H.264/WebCodecs only, PIN-paired browser, no TLS on listener; exclusive with native. Chrome/Chromium recommended. |
 
 Transport, codec, and presenter are independent axes:
 

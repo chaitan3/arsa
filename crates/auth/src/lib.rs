@@ -11,12 +11,15 @@
 //!   its paired list — giving mutual authentication, forward secrecy and an
 //!   encrypted channel in one round trip.
 //!
-//! Files (under `~/.config/arsa/`):
+//! Files (under `~/.config/arsa/`, except the controller token under
+//! `~/.local/share/arsa/`):
 //!
 //! | end | file | contents |
 //! |-----|------|----------|
+//! | server | `$XDG_DATA_HOME/arsa/controller_token` | Mandala controller bearer token (mode 0600) |
 //! | server | `host.key` | this server's X25519 static private key |
 //! | server | `authorized_clients` | one line per paired client (`name key`) |
+//! | server | `authorized_browsers` | one line per paired browser (`name sha256(token)`) |
 //! | client | `id.key` | this client's X25519 static private key |
 //! | client | `known_servers` | pinned servers (`name key`), SSH `known_hosts`-style |
 //!
