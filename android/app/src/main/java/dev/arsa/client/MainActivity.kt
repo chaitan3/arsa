@@ -146,7 +146,7 @@ class MainActivity : Activity(), NativeCallback {
         form.setPadding(dp(24), dp(18), dp(24), dp(18))
 
         val title = TextView(this)
-        title.text = "arsa"
+        title.text = "Arsa"
         title.textSize = 28f
         title.setTextColor(Color.WHITE)
         form.addView(title)
