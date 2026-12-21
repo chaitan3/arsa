@@ -53,6 +53,7 @@ pub(crate) struct AndroidVideoDecoder {
     slot_len: usize,
     width: u32,
     height: u32,
+    logged_first_input: bool,
 }
 
 impl AndroidVideoDecoder {
@@ -63,6 +64,7 @@ impl AndroidVideoDecoder {
             width,
             height,
             codec: None,
+            logged_first_input: false,
         }
     }
 
@@ -123,6 +125,14 @@ impl VideoDecoder for AndroidVideoDecoder {
                     codec
                         .queue_input_buffer(input, 0, data.len(), timestamp_us, 0)
                         .context("queue_input_buffer")?;
+                    if !self.logged_first_input {
+                        self.logged_first_input = true;
+                        log::info!(
+                            "[media] first H.264 access unit queued ({} B, pts {} us)",
+                            data.len(),
+                            timestamp_us
+                        );
+                    }
                     queued = true;
                     break;
                 }
@@ -212,6 +222,7 @@ fn decode_inner(
         }
         let Some(mut frame) = receiver.recv_timeout(Duration::from_millis(50)) else {
             if receiver.is_closed() {
+                log::info!("[media] video stream closed; stopping decoder");
                 break;
             }
             continue;
@@ -334,26 +345,91 @@ fn configure_decoder(
         .clamp(256 * 1024, 4 * 1024 * 1024)
         .min(slot_len.max(1))
         .min(i32::MAX as usize);
-    let mut format = MediaFormat::new();
-    format.set_str("mime", "video/avc");
-    format.set_i32("width", width as i32);
-    format.set_i32("height", height as i32);
-    format.set_buffer("csd-0", &csd_sps);
-    format.set_buffer("csd-1", &csd_pps);
-    format.set_i32("max-input-size", max_input as i32);
-    let codec = MediaCodec::from_decoder_type("video/avc")
-        .context("MediaCodec H.264 decoder unavailable")?;
-    codec
-        .configure(&format, Some(window), MediaCodecDirection::Decoder)
-        .context("MediaCodec configure")?;
-    codec.start().context("MediaCodec start")?;
-    let description = format!(
-        "SPS {} B, PPS {} B, max-input {} B",
-        sps.len(),
-        pps.len(),
-        max_input
-    );
-    Ok((codec, description))
+    let base_format = |low_latency: Option<&str>| {
+        let mut format = MediaFormat::new();
+        format.set_str("mime", "video/avc");
+        format.set_i32("width", width as i32);
+        format.set_i32("height", height as i32);
+        format.set_buffer("csd-0", &csd_sps);
+        format.set_buffer("csd-1", &csd_pps);
+        format.set_i32("max-input-size", max_input as i32);
+        if let Some(label) = low_latency {
+            format.set_i32("low-latency", 1);
+            if label.contains("exynos") {
+                format.set_i32("vendor.rtc-ext-dec-low-latency.enable", 1);
+            }
+        }
+        format
+    };
+    // API 30+ decoders expose the official low-latency key; Exynos C2
+    // components also support the older vendor switch. Request both first,
+    // then each fallback, rather than failing the stream if a codec rejects a
+    // key. Other decoders ignore an undeclared vendor key or fall through.
+    let attempts: &[Option<&str>] = if device_sdk_int() >= 30 {
+        &[Some("low-latency+exynos"), Some("low-latency"), None]
+    } else {
+        &[None]
+    };
+    let mut last_err: Option<anyhow::Error> = None;
+    for (i, option) in attempts.iter().copied().enumerate() {
+        let format = base_format(option);
+        let Some(codec) = MediaCodec::from_decoder_type("video/avc") else {
+            anyhow::bail!("MediaCodec H.264 decoder unavailable");
+        };
+        let result = (|| -> Result<()> {
+            codec
+                .configure(&format, Some(window), MediaCodecDirection::Decoder)
+                .context("MediaCodec configure")?;
+            codec.start().context("MediaCodec start")
+        })();
+        match result {
+            Ok(()) => {
+                let description = format!(
+                    "SPS {} B, PPS {} B, max-input {} B{}",
+                    sps.len(),
+                    pps.len(),
+                    max_input,
+                    option.map(|o| format!(", {o}")).unwrap_or_default()
+                );
+                return Ok((codec, description));
+            }
+            Err(e) => {
+                if i + 1 < attempts.len() {
+                    log::warn!(
+                        "[media] MediaCodec configure with {} failed ({e:#}); retrying without it",
+                        option.unwrap_or("low-latency")
+                    );
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("MediaCodec configure failed")))
+}
+
+/// Device SDK level from the always-available system property (the NDK's
+/// `android_get_device_api_level` symbol is only present on API 29+).
+fn device_sdk_int() -> i32 {
+    extern "C" {
+        fn __system_property_get(
+            name: *const libc::c_char,
+            value: *mut libc::c_char,
+        ) -> libc::c_int;
+    }
+    let mut value = [0u8; 16];
+    let len = unsafe {
+        __system_property_get(
+            b"ro.build.version.sdk\0".as_ptr().cast(),
+            value.as_mut_ptr().cast(),
+        )
+    };
+    if len <= 0 {
+        return 0;
+    }
+    std::str::from_utf8(&value[..len as usize])
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
 }
 
 fn monotonic_us() -> u64 {

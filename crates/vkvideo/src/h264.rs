@@ -207,6 +207,13 @@ impl H264Params {
             let mut vui_flags: StdVideoH264SpsVuiFlags = std::mem::zeroed();
             vui_flags.set_timing_info_present_flag(1);
             vui_flags.set_fixed_frame_rate_flag(1);
+            // Signal the all-intra, zero-reorder stream properties. Without
+            // this flag the VUI max_num_reorder_frames/max_dec_frame_buffering
+            // fields are not emitted, and some hardware decoders (notably
+            // Exynos c2.exynos.h264.decoder) assume the H.264 maximum output
+            // delay (18 frames) and hold the first frames indefinitely on a
+            // low-FPS stream.
+            vui_flags.set_bitstream_restriction_flag(1);
             let mut vui: StdVideoH264SequenceParameterSetVui = std::mem::zeroed();
             vui.flags = vui_flags;
             vui.num_units_in_tick = 1;
@@ -1580,6 +1587,9 @@ mod tests {
         assert_eq!(p.sps.pic_height_in_map_units_minus1, 15);
         assert_eq!(p.sps.flags.frame_cropping_flag(), 0);
         assert_eq!(p.sps.flags.frame_mbs_only_flag(), 1);
+        assert_eq!(p._vui.flags.bitstream_restriction_flag(), 1);
+        assert_eq!(p._vui.max_num_reorder_frames, 0);
+        assert_eq!(p._vui.max_dec_frame_buffering, 1);
         let q = H264Params::new(250, 130, 30).unwrap();
         assert_eq!(q.sps.pic_width_in_mbs_minus1, 15);
         assert_eq!(q.sps.pic_height_in_map_units_minus1, 8);

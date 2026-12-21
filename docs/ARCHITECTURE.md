@@ -858,14 +858,19 @@ The Android client is a native Rust client with a thin Kotlin shell:
   (primary) and `x86_64-linux-android` (emulator) with the NDK clang linker
   configured by Gradle.
 - `android/` is a dependency-light Kotlin/Views application (`minSdk 26`,
-  landscape, phone/tablet/TV launcher). It provides server host/port, pairing
-  PIN dialog, resolution/FPS/bitrate/frame-pacing settings, desktop/app
-  selection via `--apps` (`--list-apps` handshake), touch/mouse/keyboard/gamepad
-  forwarding, metrics and disconnect.
+  sensor orientation on the setup screen, forced landscape only while
+  connecting/streaming, phone/tablet/TV launcher). It provides server
+  host/port, pairing PIN dialog, resolution/FPS/bitrate/frame-pacing settings,
+  desktop/app selection via `--apps` (`--list-apps` handshake),
+  touch/mouse/keyboard/gamepad forwarding, metrics and disconnect.
 - H.264 all-intra is the only codec for v1; the client requests codec id 3 and
   rejects any other server choice. Raw/lossless/PyroWave are not requested.
   The server picks an H.264 level from the negotiated resolution/FPS and the
-  H.264 bitrate target drives the encoder QP closed loop.
+  H.264 bitrate target drives the encoder QP closed loop. The encoder's SPS
+  signals `bitstream_restriction_flag` with `max_num_reorder_frames=0` and
+  `max_dec_frame_buffering=1` so hardware decoders do not assume a large
+  reorder delay for the all-intra stream; the Android decoder also requests
+  low-latency mode on API 30+ (with the Exynos vendor switch as fallback).
 - No multi-touch, clipboard, or IME text events in v1. Touch is a single
   absolute pointer; physical keyboards and gamepads use the shared keymap and
   gamepad code space. Android has no RDMA path; it always negotiates TCP.

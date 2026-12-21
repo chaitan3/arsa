@@ -17,6 +17,22 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 network/auth/protocol/media/input logic is Rust in `crates/client-core` and
 `crates/client-android`.
 
+The setup screen follows the device orientation; landscape is forced only
+while connecting/streaming. For startup/decoder diagnostics, filter logcat to
+the Rust session logs:
+
+```bash
+adb logcat -s arsa-client
+```
+
+A healthy stream logs `[media] first H.264 access unit queued`, then
+`[media] MediaCodec output format changed` and
+`[media] first decoded frame released to surface`. `ExynosC2H264DecComponent`
+should not report `output delay(18)` (that means the server sent an old H.264
+SPS without bitstream restrictions; rebuild/restart the server). AAudio writes
+returning a positive frame count are normal and no longer terminate the audio
+loop.
+
 ## Branding
 
 The launcher icon and Android TV banner are a gold hand-mirror mark over a

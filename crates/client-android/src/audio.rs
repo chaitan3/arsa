@@ -116,8 +116,20 @@ fn write_all(stream: &AudioStream, pcm: &[u8]) -> Result<()> {
     let mut offset = 0usize;
     while frames_left > 0 {
         let ptr = unsafe { pcm.as_ptr().add(offset) } as *const c_void;
-        let n = unsafe { stream.write(ptr, frames_left as i32, 20_000_000) }
-            .context("AAudio write")? as usize;
+        let n = match unsafe { stream.write(ptr, frames_left as i32, 20_000_000) } {
+            Ok(n) => n as usize,
+            // ndk 0.9.0 treats the positive `AAudioStream_write` return value
+            // (frames written) as an AudioError::__Unknown(n); a negative value
+            // is a real error. `i32::from` exposes both cases.
+            Err(e) => {
+                let code = i32::from(e);
+                if code > 0 {
+                    code as usize
+                } else {
+                    return Err(anyhow::Error::new(e)).context("AAudio write");
+                }
+            }
+        };
         if n == 0 {
             break;
         }
