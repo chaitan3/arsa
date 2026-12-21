@@ -525,7 +525,7 @@ SPS/PPS (sent with every access unit) and `Surface` lifetime; if video stops,
 check `[media]`/`decoder` lines in logcat and ensure the server advertises
 `H.264` (`--codec auto` or `--codec h264`). Stream quality is controlled by
 the app's resolution/FPS/bitrate/frame-pacing fields, which are sent in
-`Hello` as `stream_fps`/`stream_bitrate_kbps`/`frame_pacing` (protocol v20).
+`Hello` as `stream_fps`/`stream_bitrate_kbps`/`frame_pacing` (protocol v21).
 The server logs `[server] stream options: fps=... bitrate=... pacing=...`.
 
 **Handshake rejects the peer.** The wire format is versioned

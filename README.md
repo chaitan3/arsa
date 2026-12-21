@@ -316,7 +316,7 @@ subsequent connections use Noise IK. Stream settings mirror Moonlight Android:
 resolution, FPS (30/60/90/120), bitrate (1–150 Mbit/s, default from the
 Moonlight resolution/FPS table), frame pacing (Lowest latency, Balanced,
 Cap FPS, Smoothest), and audio on/off. Frame pacing and stream options are sent
-to the server per session in `Hello` (protocol v20).
+to the server per session in `Hello` (protocol v21).
 
 V1 limitations: H.264 only (no H.265/AV1/raw/lossless/PyroWave), single-touch
 absolute pointer (no multi-touch, clipboard, or IME text), no HDR, no
