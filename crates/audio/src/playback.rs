@@ -26,7 +26,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-use super::pulse::{Pulse, SampleSpec};
+use super::pulse::{Pulse, PulseAudioSink};
+use rdma_display_client_core::platform::{AudioFormat, AudioSink};
 use super::stats::AudioStats;
 use super::wire;
 
@@ -347,12 +348,8 @@ fn session(
     wire::decode_format(&fmt)?;
 
     let pulse = Pulse::dlopen()?;
-    let stream = pulse.open_playback(
-        None,
-        SampleSpec { rate: wire::RATE, channels: wire::CHANNELS },
-        buffer_ms,
-        wire::PACKET_BYTES as u32,
-    )?;
+    let mut stream = PulseAudioSink::new(pulse, buffer_ms, wire::PACKET_BYTES as u32);
+    stream.start(AudioFormat::default())?;
     log::info!(
         "[audio] playing (f32le {} Hz, {}ch, {} ms buffer via the default sink)",
         wire::RATE,
@@ -424,7 +421,7 @@ fn session(
                 g = g2;
             }
         };
-        stream.write_all(&payload)?;
+        stream.write(&payload)?;
         if let Some(s) = &stats {
             s.record(host_us, recv_us, wire::unix_now_us());
         }

@@ -310,3 +310,63 @@ impl Drop for Simple {
         unsafe { (self.pulse.simple_free)(self.s) };
     }
 }
+
+/// Native `AudioSink` adapter over libpulse-simple, used by the Linux client.
+pub struct PulseAudioSink {
+    stream: Option<Simple>,
+    pulse: Pulse,
+    buffer_ms: u32,
+    minreq_bytes: u32,
+}
+
+impl PulseAudioSink {
+    pub fn new(pulse: Pulse, buffer_ms: u32, minreq_bytes: u32) -> Self {
+        Self {
+            stream: None,
+            pulse,
+            buffer_ms,
+            minreq_bytes,
+        }
+    }
+}
+
+impl rdma_display_client_core::platform::AudioSink for PulseAudioSink {
+    fn start(&mut self, format: rdma_display_client_core::platform::AudioFormat) -> Result<()> {
+        let stream = self.pulse.open_playback(
+            None,
+            SampleSpec {
+                rate: format.rate,
+                channels: format.channels as u32,
+            },
+            self.buffer_ms,
+            self.minreq_bytes,
+        )?;
+        self.stream = Some(stream);
+        Ok(())
+    }
+
+    fn write(&mut self, pcm: &[u8]) -> Result<()> {
+        if let Some(stream) = self.stream.as_ref() {
+            stream.write_all(pcm)?;
+        }
+        Ok(())
+    }
+
+    fn latency_us(&self) -> Result<u64> {
+        match self.stream.as_ref() {
+            Some(stream) => stream.latency_us(),
+            None => Ok(0),
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if let Some(stream) = self.stream.as_ref() {
+            stream.flush()?;
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        self.stream.take();
+    }
+}

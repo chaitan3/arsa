@@ -14,4 +14,6 @@ libc = "0.2"
 libloading = "0.8"
 rdma-display-lifecycle = { path = "../lifecycle" }
 rdma-display-auth = { path = "../auth" }
+rdma-display-audio-wire = { path = "../audio-wire" }
+rdma-display-client-core = { path = "../client-core" }
 log.workspace = true

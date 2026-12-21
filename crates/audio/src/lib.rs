@@ -46,4 +46,4 @@ pub mod playback;
 #[cfg(feature = "native")]
 pub mod pulse;
 pub mod stats;
-pub mod wire;
+pub use rdma_display_audio_wire as wire;

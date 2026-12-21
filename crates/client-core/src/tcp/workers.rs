@@ -259,7 +259,7 @@ fn audio_session(
     closed: &Arc<AtomicBool>,
     stop: &Arc<AtomicBool>,
 ) -> Result<()> {
-    use rdma_display_audio::wire;
+    use rdma_display_audio_wire as wire;
     let mut s = open_tagged(addr, wire::TAG_AUDIO, &secret)?;
     s.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut fmt = [0u8; wire::FORMAT_LEN];

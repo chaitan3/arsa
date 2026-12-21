@@ -7,15 +7,78 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use ndk::audio::{
-    AudioDirection, AudioFormat, AudioPerformanceMode, AudioSharingMode, AudioStreamBuilder,
+    AudioDirection, AudioFormat as NdkAudioFormat, AudioPerformanceMode, AudioSharingMode,
+    AudioStream, AudioStreamBuilder,
 };
+use rdma_display_client_core::platform::{AudioFormat, AudioSink};
 use rdma_display_client_core::tcp::AudioReceiver;
 
-pub fn audio_loop(
-    receiver: AudioReceiver,
-    stop: Arc<AtomicBool>,
+pub(crate) struct AaudioSink {
+    stream: Option<AudioStream>,
     muted: Arc<AtomicBool>,
-) {
+    silence: Vec<u8>,
+}
+
+// `AudioStream` is only moved to (and used by) the dedicated audio thread; the
+// NDK wrapper does not mark its raw pointer Send itself.
+unsafe impl Send for AaudioSink {}
+
+impl AaudioSink {
+    pub(crate) fn new(muted: Arc<AtomicBool>) -> Self {
+        Self {
+            stream: None,
+            muted,
+            silence: Vec::new(),
+        }
+    }
+}
+
+impl AudioSink for AaudioSink {
+    fn start(&mut self, format: AudioFormat) -> Result<()> {
+        let stream = AudioStreamBuilder::new()
+            .context("AAudio_createStreamBuilder")?
+            .direction(AudioDirection::Output)
+            .sharing_mode(AudioSharingMode::Shared)
+            .performance_mode(AudioPerformanceMode::LowLatency)
+            .format(NdkAudioFormat::PCM_Float)
+            .sample_rate(format.rate as i32)
+            .channel_count(format.channels as i32)
+            .buffer_capacity_in_frames(((format.rate / 100) as i32 * 2).max(480))
+            .open_stream()
+            .context("AAudio open output stream")?;
+        stream.request_start().context("AAudio start")?;
+        log::info!(
+            "[audio] AAudio started: {} Hz, {} ch, {} frames capacity",
+            stream.sample_rate(),
+            stream.channel_count(),
+            stream.buffer_capacity_in_frames()
+        );
+        self.stream = Some(stream);
+        Ok(())
+    }
+
+    fn write(&mut self, pcm: &[u8]) -> Result<()> {
+        let Some(stream) = self.stream.as_ref() else {
+            return Ok(());
+        };
+        let data = if self.muted.load(Ordering::Relaxed) {
+            self.silence.clear();
+            self.silence.resize(pcm.len(), 0);
+            self.silence.as_slice()
+        } else {
+            pcm
+        };
+        write_all(stream, data)
+    }
+
+    fn stop(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            let _ = stream.request_stop();
+        }
+    }
+}
+
+pub fn audio_loop(receiver: AudioReceiver, stop: Arc<AtomicBool>, muted: Arc<AtomicBool>) {
     if let Err(e) = audio_inner(receiver, stop, muted) {
         log::error!("audio loop ended: {e:#}");
     }
@@ -26,49 +89,26 @@ fn audio_inner(
     stop: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
 ) -> Result<()> {
-    let stream = AudioStreamBuilder::new()
-        .context("AAudio_createStreamBuilder")?
-        .direction(AudioDirection::Output)
-        .sharing_mode(AudioSharingMode::Shared)
-        .performance_mode(AudioPerformanceMode::LowLatency)
-        .format(AudioFormat::PCM_Float)
-        .sample_rate(48_000)
-        .channel_count(2)
-        .buffer_capacity_in_frames(2 * 240)
-        .open_stream()
-        .context("AAudio open output stream")?;
-    stream.request_start().context("AAudio start")?;
-    log::info!(
-        "[audio] AAudio started: {} Hz, {} ch, {} frames capacity",
-        stream.sample_rate(),
-        stream.channel_count(),
-        stream.buffer_capacity_in_frames()
-    );
-    let mut silence = vec![0u8; 480 * 8]; // 10 ms stereo f32
+    let mut sink = AaudioSink::new(muted);
+    sink.start(AudioFormat::default())?;
+    let silence = vec![0u8; 480 * 8]; // 10 ms stereo f32
     loop {
         if stop.load(Ordering::SeqCst) {
             break;
         }
         let Some(chunk) = receiver.recv_timeout(Duration::from_millis(100)) else {
-            // Underrun: write a small silence chunk so AAudio does not spin.
             if receiver.recv_timeout(Duration::ZERO).is_none() {
-                let _ = write_all(&stream, &silence);
+                let _ = sink.write(&silence);
             }
             continue;
         };
-        let pcm = if muted.load(Ordering::Relaxed) {
-            silence.resize(chunk.pcm.len(), 0);
-            &silence[..chunk.pcm.len()]
-        } else {
-            &chunk.pcm
-        };
-        write_all(&stream, pcm)?;
+        sink.write(&chunk.pcm)?;
     }
-    let _ = stream.request_stop();
+    sink.stop();
     Ok(())
 }
 
-fn write_all(stream: &ndk::audio::AudioStream, pcm: &[u8]) -> Result<()> {
+fn write_all(stream: &AudioStream, pcm: &[u8]) -> Result<()> {
     if pcm.len() % 8 != 0 {
         return Ok(());
     }

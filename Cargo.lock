@@ -2608,8 +2608,17 @@ dependencies = [
  "libc",
  "libloading",
  "log 0.4.34",
+ "rdma-display-audio-wire",
  "rdma-display-auth",
+ "rdma-display-client-core",
  "rdma-display-lifecycle",
+]
+
+[[package]]
+name = "rdma-display-audio-wire"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
 ]
 
 [[package]]
@@ -2676,7 +2685,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "log 0.4.34",
- "rdma-display-audio",
+ "rdma-display-audio-wire",
  "rdma-display-auth",
  "rdma-display-codec",
  "rdma-display-proto",

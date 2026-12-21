@@ -8,7 +8,7 @@ publish = false
 rdma-display-proto.workspace = true
 rdma-display-auth = { path = "../auth" }
 rdma-display-codec.workspace = true
-rdma-display-audio = { path = "../audio", default-features = false }
+rdma-display-audio-wire = { path = "../audio-wire" }
 anyhow.workspace = true
 log.workspace = true
 serde = { version = "1", features = ["derive"] }
