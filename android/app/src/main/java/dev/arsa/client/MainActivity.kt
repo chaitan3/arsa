@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
@@ -511,6 +512,15 @@ class MainActivity : Activity(), NativeCallback {
 
     private fun updateModeUi() {
         val connected = lastStatus == "connected"
+        val streamActive = connected || lastStatus == "connecting" || lastStatus == "pairing"
+        // The setup screen follows the device orientation; only an active
+        // connection/stream forces landscape.
+        val orientation = if (streamActive) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR
+        }
+        if (requestedOrientation != orientation) requestedOrientation = orientation
         setupScroll.visibility = if (connected) View.GONE else View.VISIBLE
         streamBar.visibility = if (connected) View.VISIBLE else View.GONE
         metricsView.visibility = if (connected) View.VISIBLE else View.GONE
@@ -518,6 +528,11 @@ class MainActivity : Activity(), NativeCallback {
             hideKeyboard()
             applyImmersive()
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (lastStatus == "connected") applyImmersive()
     }
 
     private fun hideKeyboard() {
