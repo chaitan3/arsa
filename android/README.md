@@ -16,3 +16,15 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 `libarsa_android.so` into the APK. The Kotlin shell is deliberately small; all
 network/auth/protocol/media/input logic is Rust in `crates/client-core` and
 `crates/client-android`.
+
+## Branding
+
+The launcher icon and Android TV banner are a gold hand-mirror mark over a
+dark navy/teal background. Authoring SVGs live in `branding/`; the adaptive
+icon vectors live in `app/src/main/res/drawable/ic_launcher_{background,foreground}.xml`.
+After editing the SVGs, regenerate the raster mipmaps and banner (requires
+`rsvg-convert`):
+
+```bash
+./branding/render.sh
+```
