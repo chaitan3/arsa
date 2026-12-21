@@ -1,8 +1,10 @@
 //! Android `MediaCodec` H.264 decoder adapter.
 //!
-//! The shared core hands us decrypted Annex-B access units. We configure a
-//! hardware decoder with the SPS/PPS from the first frame and render each
-//! decoded frame directly to the Activity's `Surface` via `ANativeWindow`.
+//! The shared core hands us decrypted Annex-B access units. The
+//! `AndroidVideoDecoder` implementation of the platform `VideoDecoder` trait
+//! configures a hardware decoder with the SPS/PPS from the first frame and
+//! renders each decoded frame directly to the Activity's `Surface` via
+//! `ANativeWindow`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,10 +15,13 @@ use anyhow::{Context, Result};
 use jni::objects::GlobalRef;
 use jni::JavaVM;
 use ndk::media::media_codec::{
-    DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection, MediaFormat,
+    DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection,
+    MediaFormat,
 };
 use ndk::native_window::NativeWindow;
+use rdma_display_client_core::platform::{VideoConfig, VideoDecoder};
 use rdma_display_client_core::tcp::{SessionStats, VideoReceiver};
+use rdma_display_codec::Codec;
 
 #[derive(Default)]
 pub struct DecodeMetrics {
@@ -36,6 +41,111 @@ impl DecodeMetrics {
     }
     pub fn fps(&self) -> f64 {
         self.fps_x100.load(Ordering::Relaxed) as f64 / 100.0
+    }
+}
+
+/// MediaCodec-backed implementation of the shared platform video contract.
+pub(crate) struct AndroidVideoDecoder {
+    window: NativeWindow,
+    slot_len: usize,
+    width: u32,
+    height: u32,
+    codec: Option<MediaCodec>,
+}
+
+impl AndroidVideoDecoder {
+    pub(crate) fn new(window: NativeWindow, slot_len: usize, width: u32, height: u32) -> Self {
+        Self {
+            window,
+            slot_len,
+            width,
+            height,
+            codec: None,
+        }
+    }
+
+    pub(crate) fn codec_ref(&self) -> Option<&MediaCodec> {
+        self.codec.as_ref()
+    }
+}
+
+impl VideoDecoder for AndroidVideoDecoder {
+    fn configure(&mut self, config: &VideoConfig) -> Result<()> {
+        if config.codec != Codec::H264 {
+            anyhow::bail!("Android v1 decoder only supports H.264, got {}", config.codec.name());
+        }
+        self.width = config.width;
+        self.height = config.height;
+        if let Some(codec) = self.codec.take() {
+            let _ = codec.stop();
+        }
+        Ok(())
+    }
+
+    fn decode(&mut self, access_unit: &[u8], timestamp_us: u64) -> Result<()> {
+        if self.codec.is_none() {
+            self.codec = Some(configure_decoder(
+                &self.window,
+                access_unit,
+                self.slot_len,
+                self.width,
+                self.height,
+            )?);
+            log::info!(
+                "[media] MediaCodec H.264 {}x{} configured",
+                self.width,
+                self.height
+            );
+        }
+        let codec = self.codec.as_ref().expect("codec configured");
+        // CSD owns SPS/PPS after configure; feed the decoder only VCL NALs.
+        let mut data = strip_parameter_sets(access_unit);
+        let mut queued = false;
+        let deadline = Instant::now() + Duration::from_millis(200);
+        loop {
+            match codec.dequeue_input_buffer(Duration::from_millis(2)) {
+                Ok(DequeuedInputBufferResult::Buffer(mut input)) => {
+                    let dst = input.buffer_mut();
+                    if dst.len() < data.len() {
+                        data = strip_parameter_sets(&data);
+                    }
+                    if dst.len() < data.len() {
+                        log::warn!(
+                            "[media] input buffer {} < frame {}",
+                            dst.len(),
+                            data.len()
+                        );
+                        break;
+                    }
+                    for (i, b) in data.iter().enumerate() {
+                        dst[i].write(*b);
+                    }
+                    codec
+                        .queue_input_buffer(input, 0, data.len(), timestamp_us, 0)
+                        .context("queue_input_buffer")?;
+                    queued = true;
+                    break;
+                }
+                Ok(DequeuedInputBufferResult::TryAgainLater) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => return Err(e).context("dequeue_input_buffer"),
+            }
+        }
+        if !queued {
+            log::warn!("[media] dropped frame {timestamp_us}: no input buffer");
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if let Some(codec) = self.codec.take() {
+            let _ = codec.stop();
+        }
+        Ok(())
     }
 }
 
@@ -81,8 +191,13 @@ fn decode_inner(
         NativeWindow::from_surface(env.get_raw(), surface.as_obj().as_raw())
             .context("ANativeWindow_fromSurface")?
     };
-    // `NativeWindow` is Send/Sync; keep it alive for MediaCodec's lifetime.
-    let mut codec: Option<MediaCodec> = None;
+    let mut decoder = AndroidVideoDecoder::new(window, slot_len, width, height);
+    decoder.configure(&VideoConfig {
+        codec: Codec::H264,
+        width,
+        height,
+        chroma: 0,
+    })?;
     let mut in_flight: HashMap<i64, Instant> = HashMap::new();
     let mut last_stats = Instant::now();
     let mut outputs_since_stats: u64 = 0;
@@ -93,73 +208,23 @@ fn decode_inner(
             break;
         }
         // Drain any decoded output first so the codec can reuse buffers.
-        if let Some(c) = codec.as_ref() {
+        if let Some(c) = decoder.codec_ref() {
             drain_output(c, &mut in_flight, &metrics, &mut outputs_since_stats, &mut decode_ema_us)?;
         }
-        let Some(frame) = receiver.recv_timeout(Duration::from_millis(50)) else {
+        let Some(mut frame) = receiver.recv_timeout(Duration::from_millis(50)) else {
             if receiver.is_closed() {
                 break;
             }
             continue;
         };
-        if codec.is_none() {
-            codec = Some(configure_decoder(&window, &frame.data, slot_len, width, height)?);
-            log::info!("[media] MediaCodec H.264 {}x{} configured", width, height);
-        }
-        let c = codec.as_ref().unwrap();
         let queued_at = Instant::now();
-        let mut frame = frame;
         let seq = frame.seq;
-        let seq_i = seq as i64;
-        // CSD owns SPS/PPS after configure; feed the decoder only VCL NALs.
-        let mut data = strip_parameter_sets(&std::mem::take(&mut frame.data));
-        // Feed the complete access unit (server prepends SPS/PPS). If the
-        // decoder rejects in-band parameter sets on a device, the CSD is also
-        // configured above; most Android decoders accept both.
-        let mut queued = false;
-        let deadline = Instant::now() + Duration::from_millis(200);
-        loop {
-            match c.dequeue_input_buffer(Duration::from_millis(2)) {
-                Ok(DequeuedInputBufferResult::Buffer(mut input)) => {
-                    let dst = input.buffer_mut();
-                    if dst.len() < data.len() {
-                        data = strip_parameter_sets(&data);
-                    }
-                    if dst.len() < data.len() {
-                        log::warn!(
-                            "[media] input buffer {} < frame {}",
-                            dst.len(),
-                            data.len()
-                        );
-                        break;
-                    }
-                    for (i, b) in data.iter().enumerate() {
-                        dst[i].write(*b);
-                    }
-                    c.queue_input_buffer(input, 0, data.len(), seq, 0)
-                        .context("queue_input_buffer")?;
-                    queued = true;
-                    break;
-                }
-                Ok(DequeuedInputBufferResult::TryAgainLater) => {
-                    if Instant::now() >= deadline || stop.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Err(e) => return Err(e).context("dequeue_input_buffer"),
-            }
-        }
-        if queued {
-            in_flight.insert(seq_i, queued_at);
-        } else {
-            log::warn!("[media] dropped frame {seq}: no input buffer");
-        }
+        let data = std::mem::take(&mut frame.data);
+        decoder.decode(&strip_parameter_sets(&data), seq)?;
+        in_flight.insert(seq as i64, queued_at);
         // FramePacket drops here and returns a credit to the server.
         drop(frame);
-        let _ = &data;
-        // Drain outputs again promptly.
-        if let Some(c) = codec.as_ref() {
+        if let Some(c) = decoder.codec_ref() {
             drain_output(c, &mut in_flight, &metrics, &mut outputs_since_stats, &mut decode_ema_us)?;
         }
         if last_stats.elapsed() >= Duration::from_secs(1) {
@@ -171,11 +236,7 @@ fn decode_inner(
             last_stats = Instant::now();
         }
     }
-    if let Some(c) = codec.as_ref() {
-        let _ = c.stop();
-    }
-    drop(codec);
-    drop(window);
+    let _ = decoder.flush();
     Ok(())
 }
 

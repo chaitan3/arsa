@@ -42,6 +42,8 @@ pub(crate) fn input_thread(
     rx: std::sync::mpsc::Receiver<rdma_display_proto::InputEvent>,
 ) {
     use std::io::Write as _;
+    let mut source =
+        rdma_display_client_core::platform::ChannelInputSource::new(rx);
     let mut backoff = std::time::Duration::from_millis(200);
     loop {
         let sock = match TcpStream::connect(addr) {
@@ -80,14 +82,19 @@ pub(crate) fn input_thread(
             Conn::new(sock)
         };
         loop {
-            match rx.recv() {
-                Ok(ev) => {
+            use rdma_display_client_core::platform::InputSource;
+            match source.next_event(std::time::Duration::from_millis(150)) {
+                Some(ev) => {
                     if conn.send(&rdma_display_proto::Message::Input(ev)).is_err() {
                         log::warn!("[input] send failed; reconnecting");
                         break;
                     }
                 }
-                Err(_) => return, // presenter gone: stop the thread
+                None => {
+                    if source.is_closed() {
+                        return; // presenter gone: stop the thread
+                    }
+                }
             }
         }
         std::thread::sleep(backoff);

@@ -14,6 +14,7 @@ libloading = "0.8"
 rdma-display-proto.workspace = true
 rdma-display-codec.workspace = true
 rdma-display-auth = { path = "../auth" }
+rdma-display-client-core = { path = "../client-core" }
 ibverbs.workspace = true
 anyhow.workspace = true
 log.workspace = true

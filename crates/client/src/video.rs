@@ -123,3 +123,22 @@ mod tests {
         assert!(out.chunks_exact(4).all(|p| p == [0, 0, 0, 255]));
     }
 }
+
+impl rdma_display_client_core::platform::VideoDecoder for HeadlessVideo {
+    fn configure(
+        &mut self,
+        config: &rdma_display_client_core::platform::VideoConfig,
+    ) -> Result<()> {
+        *self = HeadlessVideo::new(config.codec, config.width, config.height)?;
+        Ok(())
+    }
+
+    fn decode(&mut self, access_unit: &[u8], _timestamp_us: u64) -> Result<()> {
+        HeadlessVideo::decode(self, access_unit)?;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+}

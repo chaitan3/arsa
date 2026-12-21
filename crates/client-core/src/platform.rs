@@ -49,15 +49,42 @@ pub struct VideoConfig {
 /// Decoder-facing video contract. Linux implements this over Vulkan Video and
 /// the Android adapter over MediaCodec; the session core deals only in access
 /// units and observed output/release events.
-pub trait VideoDecoder: Send {
+pub trait VideoDecoder {
     fn configure(&mut self, config: &VideoConfig) -> Result<()>;
     fn decode(&mut self, access_unit: &[u8], timestamp_us: u64) -> Result<()>;
     fn flush(&mut self) -> Result<()>;
 }
 
-/// Pull-style input adapter used by platform event loops. The Linux Wayland /
-/// evdev adapter and Android view/InputDevice adapter translate platform events
-/// into shared `InputEvent`s.
-pub trait InputSource: Send {
+/// Pull-style input source used by platform input threads.
+pub trait InputSource {
     fn next_event(&mut self, timeout: Duration) -> Option<InputEvent>;
+}
+
+/// A simple channel-backed `InputSource`, useful for adapters whose native
+/// event callbacks already translate events into the shared `InputEvent` type.
+pub struct ChannelInputSource {
+    rx: std::sync::mpsc::Receiver<InputEvent>,
+    closed: bool,
+}
+
+impl ChannelInputSource {
+    pub fn new(rx: std::sync::mpsc::Receiver<InputEvent>) -> Self {
+        Self { rx, closed: false }
+    }
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+}
+
+impl InputSource for ChannelInputSource {
+    fn next_event(&mut self, timeout: Duration) -> Option<InputEvent> {
+        match self.rx.recv_timeout(timeout) {
+            Ok(ev) => Some(ev),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                self.closed = true;
+                None
+            }
+        }
+    }
 }

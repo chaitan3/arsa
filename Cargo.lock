@@ -2733,6 +2733,7 @@ dependencies = [
  "libloading",
  "log 0.4.34",
  "rdma-display-auth",
+ "rdma-display-client-core",
  "rdma-display-codec",
  "rdma-display-proto",
 ]
