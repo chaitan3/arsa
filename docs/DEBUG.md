@@ -540,6 +540,14 @@ positive frame count correctly. The decoder logs `[media] first H.264 access
 unit queued` and `[media] first decoded frame released to surface (… pts … us)`
 to separate "no frame arrived/queued" from "decoder held the output".
 
+**Server fails to start with `authorized_clients: bad key` /
+`Invalid character 'P' at position 0`.** A client display name containing
+spaces (for example `Google Pixel 8 Pro`) was previously split at the first
+space and the rest of the name was parsed as hex. The trust-file loader now
+treats the 64-hex key as the last whitespace-separated token and the preceding
+text as the name, so both old `<name> <key>` lines and names with spaces load
+correctly.
+
 **Handshake rejects the peer.** The wire format is versioned
 (`VERSION`, currently 21). Rebuild the server and client together. The browser
 endpoint does not use this handshake and is not covered by the native auth

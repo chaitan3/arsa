@@ -39,7 +39,11 @@ impl TrustFile {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let (name, key) = line.split_once(char::is_whitespace).with_context(|| {
+            // The key is always the final whitespace-separated token; the
+            // name may contain spaces (e.g. "Google Pixel 8 Pro"). Looking
+            // from the right keeps existing files compatible while allowing
+            // client model names to round-trip through Pairing.
+            let (name, key) = line.rsplit_once(char::is_whitespace).with_context(|| {
                 format!("{}:{}: expected `name public-key`", path.display(), n + 1)
             })?;
             let public =
@@ -120,6 +124,18 @@ mod tests {
         assert!(back.contains_key(&[9u8; 32]));
         assert!(!back.contains_key(&[1u8; 32]));
         assert_eq!(back.iter().count(), 2);
+    }
+
+    #[test]
+    fn round_trips_names_with_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authorized_clients");
+        let mut t = TrustFile::default();
+        assert!(t.upsert("Google Pixel 8 Pro", &[3u8; 32]));
+        t.save(&path).unwrap();
+        let back = TrustFile::load(&path).unwrap();
+        let peer = back.get("Google Pixel 8 Pro").expect("spaced name");
+        assert_eq!(peer.public, vec![3u8; 32]);
     }
 
     #[test]

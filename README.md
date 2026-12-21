@@ -492,7 +492,9 @@ both ends.
 
 Auth is **required for native sessions**. On first run the server generates a
 long-term X25519 key (`~/.config/arsa/host.key`) and only admits clients listed
-in `~/.config/arsa/authorized_clients`. **Pairing is automatic**: the first
+in `~/.config/arsa/authorized_clients` (one `<name> <64-hex key>` per line; the
+key is the last token, so the display name may contain spaces).
+**Pairing is automatic**: the first
 time a client connects it has no pinned key for that server, so it asks to pair,
 the server prints a 6-digit PIN, and the client prompts for it.
 

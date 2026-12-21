@@ -956,7 +956,8 @@ adds an optional audio-only delay for manual A/V alignment (default 0), and
 Auth is required **for native sessions**. Each end has a long-term **X25519
 static key** (server `host.key`, client `id.key`); the server keeps an
 `authorized_clients` list and the client a `known_servers` pin list (both
-`name key` text files).
+`name key` text files; the 64-hex key is the final whitespace-separated token,
+so display names such as `Google Pixel 8 Pro` may contain spaces).
 
 The browser endpoint has a separate standalone pairing on the same server:
 a browser gets a one-time 6-digit PIN printed in the log, verifies it over
