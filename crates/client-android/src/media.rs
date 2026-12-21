@@ -86,15 +86,16 @@ impl VideoDecoder for AndroidVideoDecoder {
 
     fn decode(&mut self, access_unit: &[u8], timestamp_us: u64) -> Result<()> {
         if self.codec.is_none() {
-            self.codec = Some(configure_decoder(
+            let (codec, description) = configure_decoder(
                 &self.window,
                 access_unit,
                 self.slot_len,
                 self.width,
                 self.height,
-            )?);
+            )?;
+            self.codec = Some(codec);
             log::info!(
-                "[media] MediaCodec H.264 {}x{} configured",
+                "[media] MediaCodec H.264 {}x{} configured ({description})",
                 self.width,
                 self.height
             );
@@ -197,6 +198,7 @@ fn decode_inner(
     })?;
     let mut in_flight: HashMap<i64, Instant> = HashMap::new();
     let mut last_stats = Instant::now();
+    let mut last_pts_us: u64 = 0;
     let mut outputs_since_stats: u64 = 0;
     let mut decode_ema_us: f64 = 0.0;
 
@@ -215,13 +217,17 @@ fn decode_inner(
             continue;
         };
         let queued_at = Instant::now();
-        let seq = frame.seq;
         // Keep SPS/PPS in the access unit: MediaCodec needs them when the
         // codec is configured from the first frame. The decoder strips them
         // afterwards once CSD has been set.
         let data = std::mem::take(&mut frame.data);
-        decoder.decode(&data, seq)?;
-        in_flight.insert(seq as i64, queued_at);
+        // MediaCodec forwards PTS to SurfaceFlinger for releaseOutputBuffer;
+        // normalize it to CLOCK_MONOTONIC (System.nanoTime) like Android
+        // expects, while keeping it strictly increasing for in-flight timing.
+        let pts_us = monotonic_us().max(last_pts_us.saturating_add(1));
+        last_pts_us = pts_us;
+        decoder.decode(&data, pts_us)?;
+        in_flight.insert(pts_us as i64, queued_at);
         // FramePacket drops here and returns a credit to the server.
         drop(frame);
         if let Some(c) = decoder.codec_ref() {
@@ -276,14 +282,24 @@ fn drain_output(
                         .release_output_buffer(buf, true)
                         .context("release_output_buffer")?;
                     *outputs += 1;
-                    metrics.frames.fetch_add(1, Ordering::Relaxed);
+                    let total = metrics.frames.fetch_add(1, Ordering::Relaxed);
+                    if total == 0 {
+                        log::info!(
+                            "[media] first decoded frame released to surface (size {} B, flags {:#x}, pts {} us)",
+                            info.size(),
+                            flags,
+                            ts
+                        );
+                    }
                 } else {
                     codec
                         .release_output_buffer(buf, false)
                         .context("release empty output")?;
                 }
             }
-            Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {}
+            Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {
+                log::info!("[media] MediaCodec output format changed");
+            }
             Ok(DequeuedOutputBufferInfoResult::OutputBuffersChanged) => {}
             Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => break,
             Err(e) => return Err(e).context("dequeue_output_buffer"),
@@ -298,7 +314,7 @@ fn configure_decoder(
     slot_len: usize,
     width: u32,
     height: u32,
-) -> Result<MediaCodec> {
+) -> Result<(MediaCodec, String)> {
     let nals = annexb_nals(first);
     let sps = nals
         .iter()
@@ -310,25 +326,48 @@ fn configure_decoder(
         .context("first frame has no H.264 PPS")?;
     let csd_sps = with_start_code(sps);
     let csd_pps = with_start_code(pps);
+    // The wire slot is sized for a raw BGRA frame (width*height*4), which is
+    // far larger than an H.264 access unit. Keep the decoder's announced input
+    // buffer bounded so hardware codecs don't allocate huge input queues.
+    let max_input = (width as usize)
+        .saturating_mul(height as usize)
+        .clamp(256 * 1024, 4 * 1024 * 1024)
+        .min(slot_len.max(1))
+        .min(i32::MAX as usize);
     let mut format = MediaFormat::new();
     format.set_str("mime", "video/avc");
     format.set_i32("width", width as i32);
     format.set_i32("height", height as i32);
     format.set_buffer("csd-0", &csd_sps);
     format.set_buffer("csd-1", &csd_pps);
-    format.set_i32("max-input-size", slot_len.min(i32::MAX as usize) as i32);
+    format.set_i32("max-input-size", max_input as i32);
     let codec = MediaCodec::from_decoder_type("video/avc")
         .context("MediaCodec H.264 decoder unavailable")?;
     codec
         .configure(&format, Some(window), MediaCodecDirection::Decoder)
         .context("MediaCodec configure")?;
     codec.start().context("MediaCodec start")?;
-    log::info!(
-        "[media] MediaCodec H.264 decoder configured (SPS {} B, PPS {} B)",
+    let description = format!(
+        "SPS {} B, PPS {} B, max-input {} B",
         sps.len(),
-        pps.len()
+        pps.len(),
+        max_input
     );
-    Ok(codec)
+    Ok((codec, description))
+}
+
+fn monotonic_us() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid timespec and CLOCK_MONOTONIC is always present.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+        return 0;
+    }
+    (ts.tv_sec as u64)
+        .saturating_mul(1_000_000)
+        .saturating_add(ts.tv_nsec as u64 / 1_000)
 }
 
 fn with_start_code(nal: &[u8]) -> Vec<u8> {

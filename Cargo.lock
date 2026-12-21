@@ -165,6 +165,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "jni",
+ "libc",
  "log 0.4.34",
  "ndk",
  "rdma-display-auth",
