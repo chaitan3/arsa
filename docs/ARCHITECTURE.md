@@ -364,7 +364,11 @@ nothing queues and no GPU work is spent on a frame that will not be shown.
 `arsa-server --web` starts a separate HTTP/WebSocket listener (default
 `127.0.0.1:4792`, `--web-listen ADDR:PORT`) after the startup preflight. It
 serves a self-contained page at `/` (`Cache-Control: no-store`) and upgrades
-`/ws` to a WebSocket. The listener is plain HTTP/WS, so bind it only to a
+`/ws` to a WebSocket. Same-origin branding assets embedded in the server
+binary (`/favicon.ico`, `/favicon.svg`, `/favicon-32.png`,
+`/apple-touch-icon.png`, `/icon-192.png`, `/icon-512.png`, and
+`/site.webmanifest`) are served without pairing and cached for one day. The
+listener is plain HTTP/WS, so bind it only to a
 trusted interface or put it behind a TLS reverse proxy. Browser requests are
 protected by standalone one-time PIN pairing: `GET /` without a valid
 `arsa_web` cookie serves a pairing page, `POST /auth/pair/start` prints a

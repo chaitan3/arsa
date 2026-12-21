@@ -20,11 +20,12 @@ network/auth/protocol/media/input logic is Rust in `crates/client-core` and
 ## Branding
 
 The launcher icon and Android TV banner are a gold hand-mirror mark over a
-dark navy/teal background. Authoring SVGs live in `branding/`; the adaptive
-icon vectors live in `app/src/main/res/drawable/ic_launcher_{background,foreground}.xml`.
-After editing the SVGs, regenerate the raster mipmaps and banner (requires
-`rsvg-convert`):
+dark navy/teal background. Authoring SVGs live in the shared top-level
+`branding/` directory; the adaptive icon vectors live in
+`app/src/main/res/drawable/ic_launcher_{background,foreground}.xml`. After
+editing the SVGs, regenerate the Android raster mipmaps/banner and the
+embedded web icons (`crates/server/assets/`) with (requires `rsvg-convert`):
 
 ```bash
-./branding/render.sh
+../branding/render.sh
 ```

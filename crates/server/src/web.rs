@@ -180,6 +180,20 @@ fn handle_http(
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     log::info!("[web] HTTP {method} {path}");
 
+    if method == "GET" {
+        if let Some(asset) = web_asset(path) {
+            write_http_response_cached(
+                stream,
+                "200 OK",
+                asset.content_type,
+                "public, max-age=86400",
+                &asset.extra_headers,
+                asset.body,
+            )?;
+            return Ok(());
+        }
+    }
+
     let browser_authenticated = cookie_value(&head, WEB_COOKIE)
         .is_some_and(|token| web_auth.is_authorized(token));
     let play_token = cookie_value(&head, PLAY_COOKIE).map(str::to_owned);
@@ -904,6 +918,53 @@ fn render_index_page(launch: Option<&LaunchSession>) -> String {
     )
 }
 
+struct WebAsset {
+    content_type: &'static str,
+    extra_headers: &'static str,
+    body: &'static [u8],
+}
+
+const FAVICON_ICO: &[u8] = include_bytes!("../assets/favicon.ico");
+const FAVICON_SVG: &[u8] = include_bytes!("../assets/favicon.svg");
+const FAVICON_32: &[u8] = include_bytes!("../assets/favicon-32.png");
+const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../assets/apple-touch-icon.png");
+const ICON_192: &[u8] = include_bytes!("../assets/icon-192.png");
+const ICON_512: &[u8] = include_bytes!("../assets/icon-512.png");
+
+const WEB_MANIFEST: &str = r##"{
+  "name": "arsa web",
+  "short_name": "arsa",
+  "description": "Mirror your desktop in the browser.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#050913",
+  "theme_color": "#0b1328",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}
+"##;
+
+fn web_asset(path: &str) -> Option<WebAsset> {
+    const ICON_HEADERS: &str = "Cross-Origin-Resource-Policy: same-origin\r\n";
+    let (content_type, body) = match path {
+        "/favicon.ico" => ("image/x-icon", FAVICON_ICO),
+        "/favicon.svg" => ("image/svg+xml", FAVICON_SVG),
+        "/favicon-32.png" => ("image/png", FAVICON_32),
+        "/apple-touch-icon.png" => ("image/png", APPLE_TOUCH_ICON),
+        "/icon-192.png" => ("image/png", ICON_192),
+        "/icon-512.png" => ("image/png", ICON_512),
+        "/site.webmanifest" => ("application/manifest+json", WEB_MANIFEST.as_bytes()),
+        _ => return None,
+    };
+    Some(WebAsset {
+        content_type,
+        extra_headers: ICON_HEADERS,
+        body,
+    })
+}
+
 fn write_http_response(
     stream: &mut TcpStream,
     status: &str,
@@ -911,9 +972,27 @@ fn write_http_response(
     extra_headers: &str,
     body: &[u8],
 ) -> std::io::Result<()> {
+    write_http_response_cached(
+        stream,
+        status,
+        content_type,
+        "no-store",
+        extra_headers,
+        body,
+    )
+}
+
+fn write_http_response_cached(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    cache_control: &str,
+    extra_headers: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
     write!(
         stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nCache-Control: {cache_control}\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
     stream.write_all(body)
@@ -1535,7 +1614,13 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
-const INDEX_HTML: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>arsa web</title>
+const INDEX_HTML: &str = r##"<!doctype html><html><head><meta charset="utf-8"><title>arsa web</title>
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
+<meta name="theme-color" content="#0b1328">
 <style>
 html,body{margin:0;background:#000;color:#e8e8e8;font:12px system-ui,sans-serif;height:100%;overflow:hidden}
 canvas{display:block;width:100vw;height:100vh;object-fit:contain;background:#000}
@@ -1831,9 +1916,15 @@ ws.onclose=()=>{
  updateControls();
 };
 updateControls();
-</script></body></html>"#;
+</script></body></html>"##;
 
-const PAIR_HTML: &str = r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>arsa web — pair browser</title>
+const PAIR_HTML: &str = r##"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>arsa web — pair browser</title>
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
+<meta name="theme-color" content="#0b1328">
 <style>
 :root{color-scheme:dark}
 *{box-sizing:border-box}
@@ -1900,7 +1991,7 @@ form.addEventListener('submit',async e=>{
 });
 newCode.addEventListener('click',start);
 start();
-</script></body></html>"#;
+</script></body></html>"##;
 
 #[cfg(test)]
 mod tests {
@@ -1930,6 +2021,41 @@ mod tests {
         assert!(!valid_return_url("https://example.com/a b"));
         assert_eq!(render_index_page(None), INDEX_HTML);
         assert!(INDEX_HTML.contains("window.__ARSA_LAUNCH__||null"));
+    }
+
+    #[test]
+    fn web_branding_assets_are_embedded_and_linked() {
+        for path in [
+            "/favicon.ico",
+            "/favicon.svg",
+            "/favicon-32.png",
+            "/apple-touch-icon.png",
+            "/icon-192.png",
+            "/icon-512.png",
+            "/site.webmanifest",
+        ] {
+            let asset = web_asset(path).unwrap_or_else(|| panic!("missing {path}"));
+            assert!(!asset.body.is_empty(), "{path}");
+        }
+        for path in [
+            "/favicon-32.png",
+            "/apple-touch-icon.png",
+            "/icon-192.png",
+            "/icon-512.png",
+        ] {
+            assert!(web_asset(path).unwrap().body.starts_with(b"\x89PNG\r\n\x1a\n"));
+        }
+        let manifest_bytes = web_asset("/site.webmanifest").unwrap().body;
+        let manifest: serde_json::Value =
+            serde_json::from_str(std::str::from_utf8(manifest_bytes).unwrap()).unwrap();
+        assert_eq!(manifest["name"], "arsa web");
+        assert_eq!(manifest["icons"].as_array().unwrap().len(), 2);
+        assert!(web_asset("/nope").is_none());
+        for html in [INDEX_HTML, PAIR_HTML] {
+            assert!(html.contains(r#"rel="manifest" href="/site.webmanifest""#));
+            assert!(html.contains(r#"rel="icon" type="image/svg+xml" href="/favicon.svg""#));
+            assert!(html.contains(r#"rel="apple-touch-icon" sizes="180x180""#));
+        }
     }
 
     #[test]
