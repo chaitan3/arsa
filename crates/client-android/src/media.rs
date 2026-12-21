@@ -46,11 +46,13 @@ impl DecodeMetrics {
 
 /// MediaCodec-backed implementation of the shared platform video contract.
 pub(crate) struct AndroidVideoDecoder {
+    // Declare codec first so it is dropped before the ANativeWindow it was
+    // configured with (Rust drops struct fields in declaration order).
+    codec: Option<MediaCodec>,
     window: NativeWindow,
     slot_len: usize,
     width: u32,
     height: u32,
-    codec: Option<MediaCodec>,
 }
 
 impl AndroidVideoDecoder {
@@ -99,16 +101,13 @@ impl VideoDecoder for AndroidVideoDecoder {
         }
         let codec = self.codec.as_ref().expect("codec configured");
         // CSD owns SPS/PPS after configure; feed the decoder only VCL NALs.
-        let mut data = strip_parameter_sets(access_unit);
+        let data = strip_parameter_sets(access_unit);
         let mut queued = false;
         let deadline = Instant::now() + Duration::from_millis(200);
         loop {
             match codec.dequeue_input_buffer(Duration::from_millis(2)) {
                 Ok(DequeuedInputBufferResult::Buffer(mut input)) => {
                     let dst = input.buffer_mut();
-                    if dst.len() < data.len() {
-                        data = strip_parameter_sets(&data);
-                    }
                     if dst.len() < data.len() {
                         log::warn!(
                             "[media] input buffer {} < frame {}",
@@ -159,8 +158,8 @@ pub fn decode_loop(
     width: u32,
     height: u32,
     stop: Arc<std::sync::atomic::AtomicBool>,
-) {
-    if let Err(e) = decode_inner(
+) -> Result<()> {
+    decode_inner(
         vm,
         surface,
         receiver,
@@ -170,9 +169,7 @@ pub fn decode_loop(
         width,
         height,
         stop,
-    ) {
-        log::error!("decode loop ended: {e:#}");
-    }
+    )
 }
 
 fn decode_inner(
@@ -219,8 +216,11 @@ fn decode_inner(
         };
         let queued_at = Instant::now();
         let seq = frame.seq;
+        // Keep SPS/PPS in the access unit: MediaCodec needs them when the
+        // codec is configured from the first frame. The decoder strips them
+        // afterwards once CSD has been set.
         let data = std::mem::take(&mut frame.data);
-        decoder.decode(&strip_parameter_sets(&data), seq)?;
+        decoder.decode(&data, seq)?;
         in_flight.insert(seq as i64, queued_at);
         // FramePacket drops here and returns a credit to the server.
         drop(frame);
@@ -232,6 +232,9 @@ fn decode_inner(
             let fps = outputs_since_stats as f64 / dt;
             metrics.fps_x100.store((fps * 100.0) as u64, Ordering::Relaxed);
             metrics.decode_us.store(decode_ema_us as u64, Ordering::Relaxed);
+            // Drop stale in-flight entries (frames dropped before reaching the
+            // decoder would otherwise accumulate indefinitely).
+            in_flight.retain(|_, start| start.elapsed() < Duration::from_secs(2));
             outputs_since_stats = 0;
             last_stats = Instant::now();
         }
@@ -247,11 +250,19 @@ fn drain_output(
     outputs: &mut u64,
     ema_us: &mut f64,
 ) -> Result<()> {
+    const BUFFER_FLAG_CODEC_CONFIG: u32 = 2;
+    const BUFFER_FLAG_END_OF_STREAM: u32 = 4;
     loop {
         match codec.dequeue_output_buffer(Duration::ZERO) {
             Ok(DequeuedOutputBufferInfoResult::Buffer(buf)) => {
                 let info = *buf.info();
-                if info.size() > 0 {
+                let flags = info.flags();
+                let config = flags & BUFFER_FLAG_CODEC_CONFIG != 0;
+                let empty_eos =
+                    flags & BUFFER_FLAG_END_OF_STREAM != 0 && info.size() == 0;
+                // Surface decoders may report size 0 for valid frames; render
+                // every real frame, not only buffers with a non-zero byte size.
+                if !config && !empty_eos {
                     let ts = info.presentation_time_us();
                     if let Some(start) = in_flight.remove(&ts) {
                         let us = start.elapsed().as_micros() as f64;

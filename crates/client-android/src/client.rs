@@ -185,14 +185,20 @@ fn spawn_session(inner: Arc<Inner>, host: String, port: u16, settings: StreamSet
                         thread::Builder::new()
                             .name("arsa-decode".into())
                             .spawn(move || {
-                                media::decode_loop(
+                                let result = media::decode_loop(
                                     vm, surface, video, stats2, decode, slot_len, width, height, stop,
                                 );
+                                if let Err(e) = &result {
+                                    log::error!("decode loop ended: {e:#}");
+                                }
                                 if inner3.generation.load(Ordering::SeqCst) == gen {
                                     let mut ui = inner3.ui.lock().unwrap();
                                     if ui.status == "connected" {
                                         ui.status = "ended".into();
-                                        ui.message = "video decoder stopped".into();
+                                        ui.message = match result {
+                                            Ok(()) => "video decoder stopped".into(),
+                                            Err(e) => format!("video decoder stopped: {e:#}"),
+                                        };
                                     }
                                 }
                             })
