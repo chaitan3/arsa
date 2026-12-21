@@ -152,6 +152,7 @@ fn hello_client<T: std::io::Read + std::io::Write>(
     game_source: Option<&str>,
     game_key: Option<&str>,
     list_apps: bool,
+    stream: proto::StreamOptions,
 ) -> Result<(u64, u8)> {
     conn.send(&Message::Hello(proto::Hello {
         magic: proto::MAGIC,
@@ -164,6 +165,9 @@ fn hello_client<T: std::io::Read + std::io::Write>(
         game_source: game_source.map(str::to_owned),
         game_key: game_key.map(str::to_owned),
         list_apps,
+        stream_fps: stream.fps,
+        stream_bitrate_kbps: stream.bitrate_kbps,
+        frame_pacing: stream.frame_pacing,
     }))?;
     match conn.recv()? {
         Message::Hello(h) if h.magic == proto::MAGIC => {
@@ -193,6 +197,7 @@ fn hello_server<T: std::io::Read + std::io::Write>(
     Option<String>,
     Option<String>,
     bool,
+    proto::StreamOptions,
 )> {
     let ch = match conn.recv()? {
         Message::Hello(h) if h.magic == proto::MAGIC => h,
@@ -234,6 +239,9 @@ fn hello_server<T: std::io::Read + std::io::Write>(
         game_source: None,
         game_key: None,
         list_apps: false,
+        stream_fps: 0,
+        stream_bitrate_kbps: 0,
+        frame_pacing: 0,
     }))?;
     Ok((
         transport,
@@ -244,6 +252,11 @@ fn hello_server<T: std::io::Read + std::io::Write>(
         ch.game_source,
         ch.game_key,
         ch.list_apps,
+        proto::StreamOptions {
+            fps: ch.stream_fps,
+            bitrate_kbps: ch.stream_bitrate_kbps,
+            frame_pacing: ch.frame_pacing,
+        },
     ))
 }
 
@@ -457,6 +470,7 @@ pub fn handshake_server(
     Option<String>,
     Option<String>,
     bool,
+    proto::StreamOptions,
 )> {
     let mut conn = match (ctrl_seal, ctrl_open) {
         (Some(seal), Some(open)) => Conn::encrypted(
@@ -475,6 +489,7 @@ pub fn handshake_server(
         game_source,
         game_key,
         list_apps,
+        stream,
     ) = hello_server(&mut conn, session_nonce, pref, server_has_rdma, server_has_apps)?;
     log::info!(
         "[rdma] video transport: {}{}",
@@ -499,6 +514,7 @@ pub fn handshake_server(
         game_source,
         game_key,
         list_apps,
+        stream,
     ))
 }
 
@@ -560,6 +576,7 @@ pub fn list_apps(
         None,
         None,
         true,
+        proto::StreamOptions::default(),
     )?;
     if caps & proto::CAP_APPS == 0 {
         anyhow::bail!("server does not have an apps.json configured (--apps)");
@@ -2070,6 +2087,7 @@ impl ClientLink {
         app: Option<&str>,
         game_source: Option<&str>,
         game_key: Option<&str>,
+        stream_options: proto::StreamOptions,
         metrics: bool,
         session_secret: [u8; rdma_display_auth::SECRET_LEN],
         encrypt: bool,
@@ -2131,6 +2149,7 @@ impl ClientLink {
             game_source,
             game_key,
             false,
+            stream_options,
         )?;
         let transport = if server_caps & proto::CAP_RDMA != 0 {
             Transport::Rdma

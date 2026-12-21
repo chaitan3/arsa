@@ -513,8 +513,23 @@ is tied to the browser WebSocket. Add `return=<url>` to redirect back after the
 game exits or End.
 App stdout/stderr goes to the server log; there is no app log directory.
 
+**Android client builds or fails to connect.** The Rust adapter is built for
+`aarch64-linux-android` and `x86_64-linux-android` against NDK
+`ANDROID_NDK_HOME` (defaults to `~/root-my-galaxy/android-ndk-r27d` in
+`android/app/build.gradle.kts`). A
+release/debug APK is written to `android/app/build/outputs/apk/debug/`.
+`AndroidRuntime` logcat tag `arsa-client` contains the Rust session logs. The
+client is H.264-only and TCP-only; if the server forces another codec the app
+reports an unsupported-codec error. Android MediaCodec needs the server's
+SPS/PPS (sent with every access unit) and `Surface` lifetime; if video stops,
+check `[media]`/`decoder` lines in logcat and ensure the server advertises
+`H.264` (`--codec auto` or `--codec h264`). Stream quality is controlled by
+the app's resolution/FPS/bitrate/frame-pacing fields, which are sent in
+`Hello` as `stream_fps`/`stream_bitrate_kbps`/`frame_pacing` (protocol v20).
+The server logs `[server] stream options: fps=... bitrate=... pacing=...`.
+
 **Handshake rejects the peer.** The wire format is versioned
-(`VERSION`, currently 19). Rebuild the server and client together. The browser
+(`VERSION`, currently 20). Rebuild the server and client together. The browser
 endpoint does not use this handshake and is not covered by the native auth
 preamble.
 

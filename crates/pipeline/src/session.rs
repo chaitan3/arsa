@@ -4,7 +4,7 @@
 //! `FrameCodec`, and returns encoded access units to the backend thread.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rdma_display_capture::{CaptureEvent, CaptureSource, ScreenSize};
@@ -22,10 +22,12 @@ pub struct VideoSession {
     source: Running,
     rx: std::sync::mpsc::Receiver<CaptureEvent>,
     codec: Codec,
+    stream: rdma_display_proto::StreamOptions,
     geometry: Option<(u32, u32, u32, usize)>,
     screen: Arc<ScreenSize>,
     stop: Stop,
     out: Vec<u8>,
+    last_output: Option<Instant>,
 }
 
 impl VideoSession {
@@ -33,6 +35,7 @@ impl VideoSession {
         source: Box<dyn CaptureSource>,
         gpu: Arc<Gpu>,
         codec: Codec,
+        stream: rdma_display_proto::StreamOptions,
         screen: Arc<ScreenSize>,
         stop: Stop,
     ) -> Result<Self> {
@@ -45,10 +48,12 @@ impl VideoSession {
             source,
             rx,
             codec,
+            stream,
             geometry: None,
             screen,
             stop,
             out: Vec::new(),
+            last_output: None,
         })
     }
 
@@ -66,6 +71,17 @@ impl VideoSession {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
             };
+            if self.stream.fps > 0 {
+                let period = Duration::from_secs_f64(1.0 / self.stream.fps as f64);
+                // Small tolerance so a 60 Hz source isn't halved by a 16.0 ms
+                // capture interval when the client asks for 60 FPS.
+                let threshold = period.mul_f64(0.90);
+                if let Some(last) = self.last_output {
+                    if last.elapsed() < threshold {
+                        continue;
+                    }
+                }
+            }
             let f = &d.format;
             let key = (f.width, f.height, f.stride, f.frame_bytes() as usize);
             if self.geometry != Some(key) {
@@ -78,6 +94,8 @@ impl VideoSession {
                     f.height,
                     f.stride,
                     key.3,
+                    self.stream.fps as u32,
+                    self.stream.bitrate_kbps,
                 )?;
                 self.geometry = Some(key);
             }
@@ -87,6 +105,7 @@ impl VideoSession {
                 continue;
             }
             self.screen.set(f.width, f.height);
+            self.last_output = Some(Instant::now());
             return Ok(Some(EncodedVideo {
                 codec: self.codec.id(),
                 data: self.out[..n].to_vec(),

@@ -16,6 +16,8 @@ use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use rdma_display_proto::Conn;
+use rdma_display_client_core::auth::{authenticate_tcp, AuthPaths};
+use rdma_display_client_core::settings::{FramePacing, StreamSettings};
 
 mod lossy;
 mod video;
@@ -64,6 +66,7 @@ fn main() -> Result<()> {
     let mut app: Option<String> = None;
     let mut game: Option<(String, String)> = None;
     let mut list_apps = false;
+    let mut stream_settings = StreamSettings::native_defaults();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -146,6 +149,29 @@ fn main() -> Result<()> {
                 game = Some((source.to_string(), key.to_string()));
             }
             "--list-apps" => list_apps = true,
+            "--fps" => {
+                stream_settings.fps = args
+                    .next()
+                    .expect("--fps needs a value")
+                    .parse()
+                    .context("--fps must be a number")?
+            }
+            "--bitrate" | "--bitrate-mbps" => {
+                let mbps: f64 = args
+                    .next()
+                    .expect("--bitrate needs a value")
+                    .parse()
+                    .context("--bitrate must be Mbit/s (e.g. 20)")?;
+                if !(0.1..=2500.0).contains(&mbps) {
+                    anyhow::bail!("--bitrate must be 0.1..=2500 Mbit/s");
+                }
+                stream_settings.bitrate_kbps = (mbps * 1000.0).round() as u32;
+            }
+            "--frame-pacing" => {
+                let v = args.next().expect("--frame-pacing needs a value");
+                stream_settings.frame_pacing = FramePacing::parse(&v)
+                    .with_context(|| format!("--frame-pacing must be auto|latency|balanced|cap-fps|smoothness, got {v:?}"))?;
+            }
             "--native" => native = true,
             "--set-mode" => set_mode = Some(args.next().expect("--set-mode needs a value")),
             "--codec" => {
@@ -180,6 +206,9 @@ fn main() -> Result<()> {
                 println!("  --native              ask the server to set its output to this client's monitor mode (read from wl_output) before the session starts");
                 println!("  --set-mode WxH[@R]    ask the server to set its output to this size/refresh before the session starts (R in Hz; omitted = any)");
                 println!("  --codec auto|raw|lossless|lossy|h264|h265|av1  codec to request from the server (honoured under the server's --codec auto). Default auto: the server picks");
+                println!("  --fps N               request a capture/encoder frame-rate cap (0 = server default)");
+                println!("  --bitrate MBPS        request an H.264 target bitrate in Mbit/s (0 = server default)");
+                println!("  --frame-pacing MODE   auto|latency|balanced|cap-fps|smoothness (Moonlight-style server pacing)");
                 println!("  --lossy-bitrate MBPS  lossy: ask the server for this bitstream budget in Mbit/s (e.g. 100); 0 = use the server's default. The server converts it to a per-frame byte cap at a nominal 60 fps");
                 println!("  --app NAME            launch a server-defined Sunshine apps.json entry (name or id, case-insensitive); the session ends when the app exits");
                 println!("  --game SOURCE:KEY     launch a Lutris game (lutris:<slug>) or Steam game (steam:<appid>) using the server's built-in launcher; the session ends when the game exits");
@@ -230,34 +259,19 @@ fn main() -> Result<()> {
 
     // auth preamble: authenticate the control connection and collect the
     // session secret the secondary sockets (video/input/audio) prove possession
-    // of. Runs before the protocol handshake, on the same socket.
-    let (stream, session_secret, stream_encrypt) = {
-        let id = rdma_display_auth::Identity::load_or_generate(&rdma_display_auth::paths::id_key())
-            .context("load client identity")?;
-        let mut known =
-            rdma_display_auth::KnownServers::load(&rdma_display_auth::paths::known_servers())?;
-        let name = client_name.clone().unwrap_or_else(default_client_name);
-        // not pinned yet? client_auth auto-pairs, prompting via prompt_pin
-        let (stream, auth) =
-            rdma_display_auth::client_auth(stream, &id, &known, &server, &name, prompt_pin)
-                .context("authentication failed")?;
-        if let Some(paired) = &auth.paired {
-            known.upsert(&server, &paired.public);
-            known.save(&rdma_display_auth::paths::known_servers())?;
-            log::info!(
-                "[auth] paired with {:?} ({})",
-                paired.name,
-                rdma_display_auth::fingerprint(&paired.public)
-            );
-        }
-        log::info!(
-            "[auth] authenticated as {:?} (server {:?}); stream encryption {}",
-            name,
-            auth.server_name,
-            if auth.encrypt { "on" } else { "off" }
-        );
-        (stream, auth.secret, auth.encrypt)
-    };
+    // of. Runs before the protocol handshake, on the same socket. Shared with
+    // the Android client through rdma-display-client-core.
+    let name = client_name.clone().unwrap_or_else(default_client_name);
+    let auth = authenticate_tcp(
+        stream,
+        &server,
+        &name,
+        &AuthPaths::from_xdg(),
+        prompt_pin,
+    )?;
+    let stream = auth.stream;
+    let session_secret = auth.secret;
+    let stream_encrypt = auth.encrypt;
 
     if list_apps {
         let names = rdma_display_rdma::list_apps(
@@ -308,6 +322,7 @@ fn main() -> Result<()> {
         app.as_deref(),
         game.as_ref().map(|(source, _)| source.as_str()),
         game.as_ref().map(|(_, key)| key.as_str()),
+        stream_settings.to_proto_options(),
         metrics_on,
         session_secret,
         stream_encrypt,

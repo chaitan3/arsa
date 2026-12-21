@@ -39,8 +39,11 @@
 //! user, so reuse the setuid-down helper machinery in `capture.rs`. Switch on
 //! session start, restore on session end + via `server::signals`.
 
+#[cfg(feature = "native")]
 pub mod capture;
+#[cfg(feature = "native")]
 pub mod playback;
+#[cfg(feature = "native")]
 pub mod pulse;
 pub mod stats;
 pub mod wire;

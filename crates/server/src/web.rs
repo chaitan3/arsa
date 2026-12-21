@@ -640,6 +640,7 @@ fn handle_http(
             codec: Codec::H264,
             connector: None,
             rumble: rdma_display_proto::gamepad::RumbleHub::new(),
+            stream: rdma_display_proto::StreamOptions::default(),
         },
     ) {
         Ok(lease) => lease,

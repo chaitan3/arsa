@@ -120,6 +120,8 @@ impl FrameCodec {
         height: u32,
         stride: u32,
         frame_bytes: usize,
+        requested_fps: u32,
+        bitrate_kbps: u32,
     ) -> Result<()> {
         self.staging = staging.clone();
         self.frame_bytes = frame_bytes;
@@ -149,14 +151,15 @@ impl FrameCodec {
                 self.geom = Some(geom);
                 let ctx = rdma_display_vkvideo::VideoContext::from_core(gpu.core.clone())
                     .context("Vulkan Video shared device")?;
-                let fps = 60;
+                let fps = if requested_fps == 0 { 60 } else { requested_fps };
                 let max_packet = frame_bytes as u64;
                 self.video = Some(match codec {
                     rdma_display_codec::Codec::H264 => VideoEncoder::H264(
                         rdma_display_vkvideo::H264Encoder::new(
                             ctx.clone(),
                             rdma_display_vkvideo::H264Config::new(width, height, fps)
-                                .with_max_packet_size(max_packet),
+                                .with_max_packet_size(max_packet)
+                                .with_bitrate_kbps(bitrate_kbps),
                         )?,
                     ),
                     rdma_display_codec::Codec::H265 => VideoEncoder::H265(

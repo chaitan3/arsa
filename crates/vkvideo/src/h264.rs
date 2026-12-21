@@ -20,7 +20,6 @@ use crate::video::{
 };
 
 const PROFILE_MAIN: StdVideoH264ProfileIdc = StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_MAIN;
-const LEVEL_5_2: StdVideoH264LevelIdc = StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_5_2;
 const CHROMA_420: StdVideoH264ChromaFormatIdc =
     StdVideoH264ChromaFormatIdc_STD_VIDEO_H264_CHROMA_FORMAT_IDC_420;
 const POC_TYPE_0: StdVideoH264PocType = StdVideoH264PocType_STD_VIDEO_H264_POC_TYPE_0;
@@ -47,6 +46,10 @@ pub struct H264Config {
     /// The default is `max(1 MiB, width * height * 4)`; all-intra streams of
     /// noisy content can grow, so callers may raise it.
     pub max_packet_size: u64,
+    /// Target bitrate in kbit/s. Zero keeps the encoder at a fixed QP; a
+    /// non-zero target enables a per-frame closed-loop QP adjustment (the
+    /// all-intra Vulkan path has no hardware rate-control mode configured).
+    pub bitrate_kbps: u32,
 }
 
 impl H264Config {
@@ -61,11 +64,17 @@ impl H264Config {
             fps,
             qp: 26,
             max_packet_size,
+            bitrate_kbps: 0,
         }
     }
 
     pub fn with_qp(mut self, qp: u32) -> Self {
         self.qp = qp;
+        self
+    }
+
+    pub fn with_bitrate_kbps(mut self, bitrate_kbps: u32) -> Self {
+        self.bitrate_kbps = bitrate_kbps;
         self
     }
 
@@ -189,6 +198,29 @@ struct H264Params {
     pps: StdVideoH264PictureParameterSet,
 }
 
+/// Pick the smallest H.264 level that covers the frame size and macroblock
+/// rate (Main profile levels 3.0..5.2). Android/TV decoders advertise a max
+/// level, so advertising 5.2 for a 720p stream needlessly breaks them.
+fn choose_level(frame_mbs: u32, mbps: u32) -> u32 {
+    // (level_idc, max frame_size_in_mbs, max_mbps)
+    const LEVELS: &[(u32, u32, u32)] = &[
+        (30, 1620, 40500),
+        (31, 3600, 108000),
+        (32, 5120, 216000),
+        (40, 8192, 245760),
+        (41, 8192, 245760),
+        (42, 8704, 522240),
+        (50, 22080, 589824),
+        (51, 36864, 983040),
+        (52, 36864, 2073600),
+    ];
+    LEVELS
+        .iter()
+        .find(|&&(_, max_fs, max_mbps)| frame_mbs <= max_fs && mbps <= max_mbps)
+        .map(|&(level, _, _)| level)
+        .unwrap_or(52)
+}
+
 impl H264Params {
     fn new(width: u32, height: u32, fps: u32) -> Result<Self> {
         unsafe {
@@ -220,7 +252,10 @@ impl H264Params {
             let mut sps: StdVideoH264SequenceParameterSet = std::mem::zeroed();
             sps.flags = sps_flags;
             sps.profile_idc = PROFILE_MAIN;
-            sps.level_idc = LEVEL_5_2;
+            sps.level_idc = choose_level(
+                (mb_w / 16) * (mb_h / 16),
+                (mb_w / 16) * (mb_h / 16) * fps.max(1),
+            );
             sps.chroma_format_idc = CHROMA_420;
             sps.seq_parameter_set_id = 0;
             sps.bit_depth_luma_minus8 = 0;
@@ -952,6 +987,27 @@ impl H264Encoder {
             is_keyframe,
             "all-intra encoder produced a packet without an IDR NAL unit"
         );
+        if self.config.bitrate_kbps > 0 {
+            let target_bytes = (self.config.bitrate_kbps as f64 * 1000.0
+                / 8.0
+                / self.config.fps.max(1) as f64)
+                .max(1.0);
+            let ratio = data.len() as f64 / target_bytes;
+            if !(0.90..=1.10).contains(&ratio) {
+                let step = ((ratio - 1.0) * 3.0).round().clamp(-2.0, 2.0) as i32;
+                let next = (self.config.qp as i32 + step).clamp(1, 51) as u32;
+                if next != self.config.qp {
+                    log::debug!(
+                        "[h264] bitrate control: frame {} B, target {:.0} B, QP {} -> {}",
+                        data.len(),
+                        target_bytes,
+                        self.config.qp,
+                        next
+                    );
+                    self.config.qp = next;
+                }
+            }
+        }
         self.frame_index += 1;
         Ok(EncodedFrame {
             data,

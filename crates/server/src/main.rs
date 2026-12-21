@@ -456,6 +456,7 @@ fn run_testcard_server(
             _game_source,
             _game_key,
             _list_apps,
+            _stream,
         ) = rdma_display_rdma::handshake_server(
             stream,
             rdma_display_rdma::random_nonce(),
@@ -1222,11 +1223,13 @@ fn run_capture(
     // fps cap: `--fps 0` = uncapped (consumer-paced via slot credits).
     // Otherwise it is only a safety ceiling — the real pacing is the client's
     // credit/compositor rate; the gate merely bounds the worst case.
-    let cap_period: Option<std::time::Duration> = if fps == 0 {
+    let mut cap_period: Option<std::time::Duration> = if fps == 0 {
         None
     } else {
         Some(std::time::Duration::from_millis(1000 / fps.max(1)))
     };
+    // Per-session frame pacing; Reset to the server CLI policy at each accept.
+    let mut session_pace = pace;
     let mut last_send: Option<std::time::Instant> = None;
     let mut frame_dirty = false;
     // t0 of the most recent frame event (pipeline stamp origin)
@@ -1295,6 +1298,7 @@ fn run_capture(
     // codec resolved for the active session (from --codec + the client's
     // preference); the startup `codec` is the fallback used for gl/mat/preflight
     let mut session_codec = codec;
+    let mut session_stream = rdma_display_proto::StreamOptions::default();
     let mut native_lease: Option<MediaLease> = None;
     let mut legacy_lease: Option<MediaLease> = None;
     let mut native_last_seq = 0u64;
@@ -1399,7 +1403,7 @@ fn run_capture(
         if let Some(link) = session.as_mut() {
             let (t, iv, max) = (link.turnaround_us(), link.send_interval_us(), link.max_window());
             let src = src_period.period_us();
-            let target = pace_window(pace, t, src, max);
+            let target = pace_window(session_pace, t, src, max);
             let changed = target != link.window();
             if changed || last_pace_log.elapsed() >= std::time::Duration::from_secs(2) {
                 last_pace_log = std::time::Instant::now();
@@ -1415,13 +1419,13 @@ fn run_capture(
                         None => "n/a".to_string(),
                     };
                     log::debug!(
-                        "[server] pacing {pace:?}: window {applied} of max {max} \
+                        "[server] pacing {session_pace:?}: window {applied} of max {max} \
                          (turnaround {t} us, source period {src} us, send interval {iv} us) \
                          | inflight {inflight} | coded p50 {c50} KiB p95 {c95} KiB | sockout {sockout}"
                     );
                 } else {
                     log::debug!(
-                        "[server] pacing {pace:?}: window {applied} of max {max} \
+                        "[server] pacing {session_pace:?}: window {applied} of max {max} \
                          (turnaround {t} us, source period {src} us, send interval {iv} us)"
                     );
                 }
@@ -1758,6 +1762,7 @@ fn run_capture(
                     requested_source,
                     requested_key,
                     list_apps,
+                    client_stream,
                 ) = match rdma_display_rdma::handshake_server(
                     stream,
                     nonce,
@@ -1863,6 +1868,35 @@ fn run_capture(
                 // resolve the session codec from --codec (auto/forced) + the
                 // client's preference, before sizing slots / building the encoder
                 session_codec = resolve_codec(codec_auto, codec, client_codec_pref);
+                // Per-session Moonlight-style stream options from Hello.
+                session_stream = client_stream;
+                let eff_fps = if client_stream.fps > 0 {
+                    client_stream.fps as u64
+                } else {
+                    fps
+                };
+                cap_period = if eff_fps == 0 {
+                    None
+                } else {
+                    Some(std::time::Duration::from_millis(1000 / eff_fps.max(1)))
+                };
+                session_pace = match client_stream.frame_pacing {
+                    rdma_display_proto::StreamOptions::PACING_LATENCY => Pace::Latency,
+                    rdma_display_proto::StreamOptions::PACING_BALANCED => Pace::Auto,
+                    rdma_display_proto::StreamOptions::PACING_CAP_FPS => Pace::Auto,
+                    rdma_display_proto::StreamOptions::PACING_SMOOTH => Pace::Smooth,
+                    _ => pace,
+                };
+                if client_stream.fps > 0 || client_stream.bitrate_kbps > 0 || client_stream.frame_pacing != 0 {
+                    log::info!(
+                        "[server] stream options: fps={} bitrate={} kbps pacing={} (server fps={} pace={:?})",
+                        client_stream.fps,
+                        client_stream.bitrate_kbps,
+                        client_stream.frame_pacing,
+                        fps,
+                        session_pace
+                    );
+                }
                 // the materializer must match the session codec: raw/lossless
                 // share the Vulkan/plain one, lossy needs its own (rebuild on change)
                 let want_lossy = session_codec == rdma_display_codec::Codec::Lossy;
@@ -1953,6 +1987,7 @@ fn run_capture(
                                 codec: session_codec,
                                 connector: capture_connector.clone(),
                                 rumble: rumble_hub.clone(),
+                                stream: session_stream,
                             },
                         ) {
                             Ok(lease) => lease,
@@ -2161,6 +2196,8 @@ fn run_capture(
                                     meta.height,
                                     meta.stride,
                                     meta.frame_bytes as usize,
+                                    session_stream.fps as u32,
+                                    session_stream.bitrate_kbps,
                                 )?;
                                 frame_dirty = true;
                                 if let Some(g) = gpu_direct.as_ref() {
@@ -2337,6 +2374,8 @@ fn run_capture(
                                 fmt.height,
                                 fmt.stride,
                                 fmt.frame_bytes() as usize,
+                                session_stream.fps as u32,
+                                session_stream.bitrate_kbps,
                             )?;
                         }
                         // Lossless and Vulkan Video can import the scanout
@@ -3164,7 +3203,7 @@ mod codec_tests {
         let staging: gpu::SharedStaging =
             std::sync::Arc::new(std::sync::Mutex::new(None));
         let mut fc = FrameCodec::new();
-        fc.configure(&gpu, &staging, Codec::Lossless, w, h, stride, fb).unwrap();
+        fc.configure(&gpu, &staging, Codec::Lossless, w, h, stride, fb, 0, 0).unwrap();
         let mut dec = Decoder::new(geom).unwrap();
         let mut slot = vec![0u8; geom.max_coded_len()];
         let base = synthetic(w, h, 1);
@@ -3201,7 +3240,7 @@ mod codec_tests {
             }
         };
         let mut fc = FrameCodec::new();
-        fc.configure(&gpu, &staging, Codec::H264, w, h, stride, fb).unwrap();
+        fc.configure(&gpu, &staging, Codec::H264, w, h, stride, fb, 0, 0).unwrap();
         let mut out = vec![0u8; fb];
         let input = synthetic(w, h, 9);
         out.copy_from_slice(&input);
@@ -3234,7 +3273,7 @@ mod codec_tests {
             }
         };
         let mut fc = FrameCodec::new();
-        fc.configure(&gpu, &staging, Codec::H265, w, h, stride, fb).unwrap();
+        fc.configure(&gpu, &staging, Codec::H265, w, h, stride, fb, 0, 0).unwrap();
         let mut out = vec![0u8; fb];
         let input = synthetic(w, h, 11);
         out.copy_from_slice(&input);
@@ -3268,7 +3307,7 @@ mod codec_tests {
         let ptr = staging.lock().unwrap().as_ref().unwrap().buffers[0].ptr;
         let slot = unsafe { std::slice::from_raw_parts_mut(ptr, slot_len) };
         let mut fc = FrameCodec::new();
-        fc.configure(&gpu, &staging, Codec::Lossless, w, h, stride, fb).unwrap();
+        fc.configure(&gpu, &staging, Codec::Lossless, w, h, stride, fb, 0, 0).unwrap();
         let mut dec = Decoder::new(geom).unwrap();
         let base = synthetic(w, h, 7);
         for i in 0..3u32 {

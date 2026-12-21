@@ -11,7 +11,7 @@ pub mod gamepad;
 pub mod keymap;
 
 pub const MAGIC: u32 = 0x5244_4453; // "RDDS"
-pub const VERSION: u32 = 19; // v19: Hello carries optional Lutris/Steam game source+key; v18: Sunshine-style app list (`--apps`) + app selection; v17: arsa rename (protocol/crypto labels); v16: auth preamble (method byte + handshake) on the control connection; v15: Hello carries the client's lossy bitrate; v14: codec preference
+pub const VERSION: u32 = 20; // v20: Hello carries per-session stream fps/bitrate/frame-pacing; v19: optional Lutris/Steam game source+key; v18: Sunshine-style app list (`--apps`) + app selection; v17: arsa rename (protocol/crypto labels); v16: auth preamble (method byte + handshake) on the control connection; v15: Hello carries the client's lossy bitrate; v14: codec preference
 
 /// First byte of every connection, so the server routes by an explicit tag
 /// rather than by guessing protocol bytes. Audio uses
@@ -213,6 +213,26 @@ impl MatTimes {
     }
 }
 
+/// Moonlight-style per-session stream options negotiated in `Hello`.
+/// Zero values mean "use the server default".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamOptions {
+    /// Capture/encoder frame-rate cap in frames per second.
+    pub fps: u16,
+    /// Target H.264 bitrate in kbit/s.
+    pub bitrate_kbps: u32,
+    /// 0 = default, 1 = latency, 2 = balanced, 3 = cap-fps, 4 = smoothness.
+    pub frame_pacing: u8,
+}
+
+impl StreamOptions {
+    pub const PACING_DEFAULT: u8 = 0;
+    pub const PACING_LATENCY: u8 = 1;
+    pub const PACING_BALANCED: u8 = 2;
+    pub const PACING_CAP_FPS: u8 = 3;
+    pub const PACING_SMOOTH: u8 = 4;
+}
+
 #[derive(Debug, Clone)]
 pub struct Hello {
     pub magic: u32,
@@ -248,6 +268,15 @@ pub struct Hello {
     /// server replies with [`Message::AppList`] after the mode reply. Ignored in
     /// the server's reply.
     pub list_apps: bool,
+    /// Client → server: requested capture/encoder frame rate (0 = server
+    /// default). Ignored in the server's reply.
+    pub stream_fps: u16,
+    /// Client → server: requested H.264 target bitrate in kbit/s (0 = default).
+    /// Ignored in the server's reply.
+    pub stream_bitrate_kbps: u32,
+    /// Client → server: frame-pacing policy (0 = server default, 1 = latency,
+    /// 2 = balanced, 3 = cap-fps, 4 = smoothness). Ignored in the server reply.
+    pub frame_pacing: u8,
 }
 
 /// Display format metadata, sent by the server for the current scanout.
@@ -529,7 +558,7 @@ pub fn encode_msg(msg: &Message) -> std::io::Result<(u32, Vec<u8>)> {
                 let n = app.len().min(u16::MAX as usize);
                 let sn = source.len().min(u16::MAX as usize);
                 let kn = key.len().min(u16::MAX as usize);
-                let mut v = Vec::with_capacity(27 + n + sn + kn);
+                let mut v = Vec::with_capacity(34 + n + sn + kn);
                 v.extend_from_slice(&h.magic.to_le_bytes());
                 v.extend_from_slice(&h.version.to_le_bytes());
                 v.extend_from_slice(&h.nonce.to_le_bytes());
@@ -543,6 +572,9 @@ pub fn encode_msg(msg: &Message) -> std::io::Result<(u32, Vec<u8>)> {
                 v.extend_from_slice(&source[..sn]);
                 v.extend_from_slice(&(kn as u16).to_le_bytes());
                 v.extend_from_slice(&key[..kn]);
+                v.extend_from_slice(&h.stream_fps.to_le_bytes());
+                v.extend_from_slice(&h.stream_bitrate_kbps.to_le_bytes());
+                v.push(h.frame_pacing);
                 v
             },
         ),
@@ -831,6 +863,17 @@ impl<T: Read + Write> Conn<T> {
                 };
                 let game_source = take_string(&mut off);
                 let game_key = take_string(&mut off);
+                let stream_fps = payload
+                    .get(off..off.saturating_add(2))
+                    .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
+                    .unwrap_or(0);
+                off = off.saturating_add(2);
+                let stream_bitrate_kbps = payload
+                    .get(off..off.saturating_add(4))
+                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                    .unwrap_or(0);
+                off = off.saturating_add(4);
+                let frame_pacing = payload.get(off).copied().unwrap_or(0);
                 Message::Hello(Hello {
                     magic: u32_at(&payload, 0)?,
                     version: u32_at(&payload, 4)?,
@@ -856,6 +899,9 @@ impl<T: Read + Write> Conn<T> {
                     game_source,
                     game_key,
                     list_apps,
+                    stream_fps,
+                    stream_bitrate_kbps,
+                    frame_pacing,
                 })
             }
             t if t == MsgType::Meta as u32 => {
@@ -1119,6 +1165,9 @@ mod tests {
                 game_source: Some("steam".into()),
                 game_key: Some("242550".into()),
                 list_apps: true,
+                stream_fps: 60,
+                stream_bitrate_kbps: 20_000,
+                frame_pacing: 1,
             }),
             Message::Meta(DisplayMeta {
                 width: 3840,

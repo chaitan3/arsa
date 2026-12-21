@@ -1,0 +1,313 @@
+//! Android `MediaCodec` H.264 decoder adapter.
+//!
+//! The shared core hands us decrypted Annex-B access units. We configure a
+//! hardware decoder with the SPS/PPS from the first frame and render each
+//! decoded frame directly to the Activity's `Surface` via `ANativeWindow`.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use jni::objects::GlobalRef;
+use jni::JavaVM;
+use ndk::media::media_codec::{
+    DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection, MediaFormat,
+};
+use ndk::native_window::NativeWindow;
+use rdma_display_client_core::tcp::{SessionStats, VideoReceiver};
+
+#[derive(Default)]
+pub struct DecodeMetrics {
+    pub decode_us: AtomicU64,
+    pub fps_x100: AtomicU64,
+    pub frames: AtomicU64,
+}
+
+impl DecodeMetrics {
+    pub fn reset(&self) {
+        self.decode_us.store(0, Ordering::Relaxed);
+        self.fps_x100.store(0, Ordering::Relaxed);
+        self.frames.store(0, Ordering::Relaxed);
+    }
+    pub fn decode_ms(&self) -> f64 {
+        self.decode_us.load(Ordering::Relaxed) as f64 / 1000.0
+    }
+    pub fn fps(&self) -> f64 {
+        self.fps_x100.load(Ordering::Relaxed) as f64 / 100.0
+    }
+}
+
+pub fn decode_loop(
+    vm: JavaVM,
+    surface: GlobalRef,
+    receiver: VideoReceiver,
+    session_stats: Arc<SessionStats>,
+    metrics: Arc<DecodeMetrics>,
+    slot_len: usize,
+    width: u32,
+    height: u32,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) {
+    if let Err(e) = decode_inner(
+        vm,
+        surface,
+        receiver,
+        session_stats,
+        metrics,
+        slot_len,
+        width,
+        height,
+        stop,
+    ) {
+        log::error!("decode loop ended: {e:#}");
+    }
+}
+
+fn decode_inner(
+    vm: JavaVM,
+    surface: GlobalRef,
+    receiver: VideoReceiver,
+    _session_stats: Arc<SessionStats>,
+    metrics: Arc<DecodeMetrics>,
+    slot_len: usize,
+    width: u32,
+    height: u32,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<()> {
+    let env = vm.attach_current_thread().context("attach decoder thread")?;
+    let window = unsafe {
+        NativeWindow::from_surface(env.get_raw(), surface.as_obj().as_raw())
+            .context("ANativeWindow_fromSurface")?
+    };
+    // `NativeWindow` is Send/Sync; keep it alive for MediaCodec's lifetime.
+    let mut codec: Option<MediaCodec> = None;
+    let mut in_flight: HashMap<i64, Instant> = HashMap::new();
+    let mut last_stats = Instant::now();
+    let mut outputs_since_stats: u64 = 0;
+    let mut decode_ema_us: f64 = 0.0;
+
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        // Drain any decoded output first so the codec can reuse buffers.
+        if let Some(c) = codec.as_ref() {
+            drain_output(c, &mut in_flight, &metrics, &mut outputs_since_stats, &mut decode_ema_us)?;
+        }
+        let Some(frame) = receiver.recv_timeout(Duration::from_millis(50)) else {
+            if receiver.is_closed() {
+                break;
+            }
+            continue;
+        };
+        if codec.is_none() {
+            codec = Some(configure_decoder(&window, &frame.data, slot_len, width, height)?);
+            log::info!("[media] MediaCodec H.264 {}x{} configured", width, height);
+        }
+        let c = codec.as_ref().unwrap();
+        let queued_at = Instant::now();
+        let mut frame = frame;
+        let seq = frame.seq;
+        let seq_i = seq as i64;
+        // CSD owns SPS/PPS after configure; feed the decoder only VCL NALs.
+        let mut data = strip_parameter_sets(&std::mem::take(&mut frame.data));
+        // Feed the complete access unit (server prepends SPS/PPS). If the
+        // decoder rejects in-band parameter sets on a device, the CSD is also
+        // configured above; most Android decoders accept both.
+        let mut queued = false;
+        let deadline = Instant::now() + Duration::from_millis(200);
+        loop {
+            match c.dequeue_input_buffer(Duration::from_millis(2)) {
+                Ok(DequeuedInputBufferResult::Buffer(mut input)) => {
+                    let dst = input.buffer_mut();
+                    if dst.len() < data.len() {
+                        data = strip_parameter_sets(&data);
+                    }
+                    if dst.len() < data.len() {
+                        log::warn!(
+                            "[media] input buffer {} < frame {}",
+                            dst.len(),
+                            data.len()
+                        );
+                        break;
+                    }
+                    for (i, b) in data.iter().enumerate() {
+                        dst[i].write(*b);
+                    }
+                    c.queue_input_buffer(input, 0, data.len(), seq, 0)
+                        .context("queue_input_buffer")?;
+                    queued = true;
+                    break;
+                }
+                Ok(DequeuedInputBufferResult::TryAgainLater) => {
+                    if Instant::now() >= deadline || stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => return Err(e).context("dequeue_input_buffer"),
+            }
+        }
+        if queued {
+            in_flight.insert(seq_i, queued_at);
+        } else {
+            log::warn!("[media] dropped frame {seq}: no input buffer");
+        }
+        // FramePacket drops here and returns a credit to the server.
+        drop(frame);
+        let _ = &data;
+        // Drain outputs again promptly.
+        if let Some(c) = codec.as_ref() {
+            drain_output(c, &mut in_flight, &metrics, &mut outputs_since_stats, &mut decode_ema_us)?;
+        }
+        if last_stats.elapsed() >= Duration::from_secs(1) {
+            let dt = last_stats.elapsed().as_secs_f64().max(0.001);
+            let fps = outputs_since_stats as f64 / dt;
+            metrics.fps_x100.store((fps * 100.0) as u64, Ordering::Relaxed);
+            metrics.decode_us.store(decode_ema_us as u64, Ordering::Relaxed);
+            outputs_since_stats = 0;
+            last_stats = Instant::now();
+        }
+    }
+    if let Some(c) = codec.as_ref() {
+        let _ = c.stop();
+    }
+    drop(codec);
+    drop(window);
+    Ok(())
+}
+
+fn drain_output(
+    codec: &MediaCodec,
+    in_flight: &mut HashMap<i64, Instant>,
+    metrics: &Arc<DecodeMetrics>,
+    outputs: &mut u64,
+    ema_us: &mut f64,
+) -> Result<()> {
+    loop {
+        match codec.dequeue_output_buffer(Duration::ZERO) {
+            Ok(DequeuedOutputBufferInfoResult::Buffer(buf)) => {
+                let info = *buf.info();
+                if info.size() > 0 {
+                    let ts = info.presentation_time_us();
+                    if let Some(start) = in_flight.remove(&ts) {
+                        let us = start.elapsed().as_micros() as f64;
+                        *ema_us = if *ema_us == 0.0 {
+                            us
+                        } else {
+                            *ema_us * 0.9 + us * 0.1
+                        };
+                    }
+                    codec
+                        .release_output_buffer(buf, true)
+                        .context("release_output_buffer")?;
+                    *outputs += 1;
+                    metrics.frames.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    codec
+                        .release_output_buffer(buf, false)
+                        .context("release empty output")?;
+                }
+            }
+            Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {}
+            Ok(DequeuedOutputBufferInfoResult::OutputBuffersChanged) => {}
+            Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => break,
+            Err(e) => return Err(e).context("dequeue_output_buffer"),
+        }
+    }
+    Ok(())
+}
+
+fn configure_decoder(
+    window: &NativeWindow,
+    first: &[u8],
+    slot_len: usize,
+    width: u32,
+    height: u32,
+) -> Result<MediaCodec> {
+    let nals = annexb_nals(first);
+    let sps = nals
+        .iter()
+        .find(|n| n.len() >= 4 && n[0] & 0x1f == 7)
+        .context("first frame has no H.264 SPS")?;
+    let pps = nals
+        .iter()
+        .find(|n| n.len() >= 2 && n[0] & 0x1f == 8)
+        .context("first frame has no H.264 PPS")?;
+    let csd_sps = with_start_code(sps);
+    let csd_pps = with_start_code(pps);
+    let mut format = MediaFormat::new();
+    format.set_str("mime", "video/avc");
+    format.set_i32("width", width as i32);
+    format.set_i32("height", height as i32);
+    format.set_buffer("csd-0", &csd_sps);
+    format.set_buffer("csd-1", &csd_pps);
+    format.set_i32("max-input-size", slot_len.min(i32::MAX as usize) as i32);
+    let codec = MediaCodec::from_decoder_type("video/avc")
+        .context("MediaCodec H.264 decoder unavailable")?;
+    codec
+        .configure(&format, Some(window), MediaCodecDirection::Decoder)
+        .context("MediaCodec configure")?;
+    codec.start().context("MediaCodec start")?;
+    log::info!(
+        "[media] MediaCodec H.264 decoder configured (SPS {} B, PPS {} B)",
+        sps.len(),
+        pps.len()
+    );
+    Ok(codec)
+}
+
+fn with_start_code(nal: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(nal.len() + 4);
+    v.extend_from_slice(&[0, 0, 0, 1]);
+    v.extend_from_slice(nal);
+    v
+}
+
+fn strip_parameter_sets(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    for nal in annexb_nals(data) {
+        let ty = nal[0] & 0x1f;
+        if ty == 7 || ty == 8 || ty == 9 {
+            continue;
+        }
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(nal);
+    }
+    if out.is_empty() {
+        data.to_vec()
+    } else {
+        out
+    }
+}
+
+fn annexb_nals(data: &[u8]) -> Vec<&[u8]> {
+    // Record (payload_start, start_code_pos) for every Annex-B start code.
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 <= data.len() {
+        if i + 4 <= data.len() && data[i..i + 4] == [0, 0, 0, 1] {
+            starts.push((i + 4, i));
+            i += 4;
+        } else if data[i..i + 3] == [0, 0, 1] {
+            starts.push((i + 3, i));
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = Vec::new();
+    for (k, &(start, _)) in starts.iter().enumerate() {
+        let end = starts
+            .get(k + 1)
+            .map(|&(_, code_pos)| code_pos)
+            .unwrap_or(data.len());
+        if end > start {
+            out.push(&data[start..end]);
+        }
+    }
+    out
+}
+

@@ -45,6 +45,11 @@ local/LAN use, not a replacement for the native zero-copy client.
   additional video queues on that same device; the server converts scanout to
   NV12 on the GPU and the decoded NV12 stays on the GPU for presentation.
   No EGL/GL.
+- **Android client**: native Rust core + NDK `MediaCodec`/AAudio adapters in a
+  thin Kotlin shell for phones, tablets and Android TV. H.264 over TCP,
+  pairing/PIN auth, touch/mouse/keyboard/gamepad input, audio, desktop and
+  `--apps` app selection, and Moonlight-style resolution/FPS/bitrate/frame
+  pacing controls. Built at `android/`.
 - **Browser client** (`--web`): H.264 all-intra over WebSocket to
   WebCodecs/Canvas, with keyboard/mouse/gamepad input, optional PCM audio, a
   bottom-right control strip, and a client-side metrics overlay. With `--apps`,
@@ -89,6 +94,11 @@ local/LAN use, not a replacement for the native zero-copy client.
 - **Vulkan Video codecs (optional)**: a Vulkan driver exposing the matching
   H.264/H.265/AV1 encode extensions on the server and decode extensions on the
   client. These are hardware all-intra 4:2:0 paths.
+- **Android client (optional)**: Android 8.0+ (API 26) device, NDK r27d (or
+  newer) and Rust Android targets (`rustup target add aarch64-linux-android
+  x86_64-linux-android`). The Gradle build also needs the Android SDK
+  (`ANDROID_HOME`). Server must expose H.264 Vulkan Video encoding; the app
+  builds for `arm64-v8a` (primary) and `x86_64` (emulator).
 - **Browser client (optional)**: Chrome/Chromium recommended (Firefox works but
   may use a slower WebCodecs H.264 path). WebCodecs needs a secure context
   (`http://localhost` or HTTPS, or a browser insecure-origin exception), and the
@@ -280,6 +290,39 @@ drawing and is not comparable to the native server-pipeline metrics.
 When the native client or server ends the session, the browser shows the session
 ended state and the End button becomes Reload.
 
+### Android client
+
+The Android app is in `android/` (Rust core in `crates/client-core`, NDK/JNI
+adapter in `crates/client-android`). Build a debug APK:
+
+```bash
+rustup target add aarch64-linux-android x86_64-linux-android
+cd android
+ANDROID_HOME="$HOME/.mozbuild/android-sdk-linux" \
+ANDROID_NDK_HOME="$HOME/root-my-galaxy/android-ndk-r27d" \
+JAVA_HOME=/usr/lib/jvm/java-27-openjdk \
+./gradlew :app:assembleDebug --no-daemon
+# APK: android/app/build/outputs/apk/debug/app-debug.apk
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+The Gradle task builds `crates/client-android` for `aarch64-linux-android`
+(primary) and `x86_64-linux-android` (emulator) and packages
+`libarsa_android.so`. The app connects over TCP to `HOST:4791`
+(server must use `--codec auto` or `--codec h264`), pairs with the one-time PIN
+printed by the server, and remembers the server in app-private storage. It
+offers Desktop or any `--apps` entry; first connection to a server pairs, then
+subsequent connections use Noise IK. Stream settings mirror Moonlight Android:
+resolution, FPS (30/60/90/120), bitrate (1–150 Mbit/s, default from the
+Moonlight resolution/FPS table), frame pacing (Lowest latency, Balanced,
+Cap FPS, Smoothest), and audio on/off. Frame pacing and stream options are sent
+to the server per session in `Hello` (protocol v20).
+
+V1 limitations: H.264 only (no H.265/AV1/raw/lossless/PyroWave), single-touch
+absolute pointer (no multi-touch, clipboard, or IME text), no HDR, no
+multi-channel audio, and no RDMA (TCP only). Press Back or End to leave the
+stream.
+
 ### Client
 
 ```bash
@@ -432,6 +475,9 @@ both ends.
 | `-g`/`--grab` | Start with the input grab on (same as `Ctrl+Alt+G`). |
 | `--native` / `--set-mode WxH[@R]` | Ask the server to change its output resolution. |
 | `--codec auto\|raw\|lossless\|h264\|h265\|av1\|lossy` | Request a codec. `lossy`/`pyrowave` selects PyroWave; `h264`/`h265`/`av1` use Vulkan Video. |
+| `--fps N` | Request a capture/encoder frame-rate cap for the session (0 = server default). |
+| `--bitrate MBPS` | Request an H.264 target bitrate in Mbit/s (0 = fixed default QP). |
+| `--frame-pacing auto\|latency\|balanced\|cap-fps\|smoothness` | Moonlight-style server frame pacing for the session. |
 | `--metrics` | Latency overlay + clock-sync pings, plus audio e2e split / A/V offset. |
 | `--scale-filter auto\|nearest\|linear\|cubic\|area` | Letterbox sampler. |
 | `--transport auto\|rdma\|tcp` | Video transport preference. |
@@ -496,6 +542,7 @@ bottom-right controls.
 | `--source qemu` | `--input qemu` | `--output none` | Guest, headless. |
 | `--source portal` | `--input uinput` | `--output vk` | Compositor capture (no root). |
 | `--source drm\|qemu\|portal` | paired input | `--web` + browser | H.264/WebCodecs only, PIN-paired browser, no TLS on listener; exclusive with native. Chrome/Chromium recommended. |
+| `--source drm\|qemu\|portal` | paired input | Android app (TCP) | H.264/MediaCodec only; PIN pairing; desktop/apps; phone/tablet/TV. |
 
 Transport, codec, and presenter are independent axes:
 

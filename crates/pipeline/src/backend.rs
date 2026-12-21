@@ -55,6 +55,8 @@ pub struct MediaConfig {
     /// Force-feedback door for the active control stream. Native sessions pass
     /// the server's hub; a browser session can use a fresh one.
     pub rumble: rdma_display_proto::gamepad::RumbleHub,
+    /// Per-session Moonlight-style stream options from `Hello`.
+    pub stream: rdma_display_proto::StreamOptions,
 }
 
 /// Resources built for one acquisition. The backend takes ownership of all of
@@ -182,6 +184,7 @@ impl MediaBackend {
             resources.audio,
             input,
             config.codec,
+            config.stream,
             screen,
             stop.clone(),
         ) {
@@ -344,6 +347,7 @@ fn spawn_worker(
     audio: Option<AudioCapture>,
     input: Option<rdma_display_capture::Running>,
     codec: Codec,
+    stream: rdma_display_proto::StreamOptions,
     screen: Arc<ScreenSize>,
     stop: Stop,
 ) -> Result<(Worker, mpsc::Receiver<std::result::Result<(), String>>)> {
@@ -360,6 +364,7 @@ fn spawn_worker(
                 source,
                 backend.gpu.clone(),
                 codec,
+                stream,
                 screen,
                 worker_stop.clone(),
             ) {
@@ -447,6 +452,7 @@ mod tests {
                     codec: Codec::H264,
                     connector: None,
                     rumble: rdma_display_proto::gamepad::RumbleHub::new(),
+                    stream: rdma_display_proto::StreamOptions::default(),
                 },
             )
             .expect("browser acquire");
@@ -458,6 +464,7 @@ mod tests {
                     codec: Codec::H264,
                     connector: None,
                     rumble: rdma_display_proto::gamepad::RumbleHub::new(),
+                    stream: rdma_display_proto::StreamOptions::default(),
                 },
             )
             .is_err());
@@ -472,6 +479,7 @@ mod tests {
                     codec: Codec::H264,
                     connector: None,
                     rumble: rdma_display_proto::gamepad::RumbleHub::new(),
+                    stream: rdma_display_proto::StreamOptions::default(),
                 },
             )
             .expect("native acquire after handoff");
@@ -489,6 +497,7 @@ mod tests {
                     codec: Codec::H264,
                     connector: None,
                     rumble: rdma_display_proto::gamepad::RumbleHub::new(),
+                    stream: rdma_display_proto::StreamOptions::default(),
                 },
             )
             .is_err());

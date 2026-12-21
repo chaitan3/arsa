@@ -26,7 +26,7 @@ client frees slots. Input events, audio, and control messages ride separate
 tagged TCP connections to the same server port.
 
 The protocol crate (`rdma-display-proto`) is the single source of truth for
-the wire format and is versioned (`VERSION`, currently 19). **Build the server
+the wire format and is versioned (`VERSION`, currently 20). **Build the server
 and client together** — a mismatch is rejected at `Hello`.
 
 ## 2. Data path
@@ -246,6 +246,14 @@ has `--apps`, and `CAP_GAMES` advertises built-in Lutris/Steam launching.
 `AppList` returns the names in file order and ends the connection before
 capture; `AppError` rejects an unknown/unlaunchable app. Version 18 introduced
 the app fields and messages; version 19 added game source/key.
+
+Version 20 adds Moonlight-style per-session stream options to `Hello`:
+`stream_fps` (capture/encoder cap; 0 = server default),
+`stream_bitrate_kbps` (H.264 target bitrate, adjusted by a closed-loop QP
+controller; 0 = fixed default QP), and `frame_pacing` (0 server default,
+1 lowest latency, 2 balanced, 3 cap-FPS, 4 smoothest). The server applies
+these to the session's capture pacing and encoder; `--fps`/`--pace` remain the
+defaults when a client sends zeros.
 
 `Stamp` carries the per-frame server pipeline timestamps (`t0`, `t0d`, `t0p`,
 `t1s`, `t1`, `t2`, `t2c`, …) on a cross-host comparable wall clock; `Ping`/
@@ -825,6 +833,36 @@ buttons are flushed on focus loss so the guest never keeps a key down.
 Gamepads are read from `/dev/input/event*` (filtered by `BTN_GAMEPAD`),
 optionally `EVIOCGRAB`ed so the local compositor does not double-consume them,
 and forwarded as `InputEvent::GamepadBtn/Axis`. Rumble returns from the server.
+
+### 7.6 Android client (`android/`, `crates/client-android`, `crates/client-core`)
+
+The Android client is a native Rust client with a thin Kotlin shell:
+
+- `crates/client-core` is shared by `arsa-client` and Android. It owns the
+  Moonlight-style `StreamSettings` (resolution, FPS, target bitrate, frame
+  pacing, audio), auth preamble wrapper, and the portable authenticated TCP
+  session (control handshake, video/audio/input streams, credits, latest-wins
+  video queue, audio packet queue). The Linux client uses the shared auth and
+  stream-settings pieces while retaining its Wayland/Vulkan/RDMA adapters; the
+  Android adapter uses the shared TCP session.
+- `crates/client-android` is a Rust `cdylib` with JNI entry points and NDK
+  adapters: `AMediaCodec` H.264 decode straight to an `ANativeWindow`
+  (`SurfaceView`), AAudio low-latency PCM playback, Android input/gamepad
+  mapping, and Android logging. It is built for `aarch64-linux-android`
+  (primary) and `x86_64-linux-android` (emulator) with the NDK clang linker
+  configured by Gradle.
+- `android/` is a dependency-light Kotlin/Views application (`minSdk 26`,
+  landscape, phone/tablet/TV launcher). It provides server host/port, pairing
+  PIN dialog, resolution/FPS/bitrate/frame-pacing settings, desktop/app
+  selection via `--apps` (`--list-apps` handshake), touch/mouse/keyboard/gamepad
+  forwarding, metrics and disconnect.
+- H.264 all-intra is the only codec for v1; the client requests codec id 3 and
+  rejects any other server choice. Raw/lossless/PyroWave are not requested.
+  The server picks an H.264 level from the negotiated resolution/FPS and the
+  H.264 bitrate target drives the encoder QP closed loop.
+- No multi-touch, clipboard, or IME text events in v1. Touch is a single
+  absolute pointer; physical keyboards and gamepads use the shared keymap and
+  gamepad code space. Android has no RDMA path; it always negotiates TCP.
 
 ## 8. Input injection (server, `crates/capture/src/input.rs`)
 
