@@ -43,6 +43,7 @@ mod frame;
 mod h264;
 mod h265;
 mod nal;
+mod rate_control;
 mod nv12;
 mod surface;
 mod video;

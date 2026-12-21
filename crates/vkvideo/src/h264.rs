@@ -198,29 +198,6 @@ struct H264Params {
     pps: StdVideoH264PictureParameterSet,
 }
 
-/// Pick the smallest H.264 level that covers the frame size and macroblock
-/// rate (Main profile levels 3.0..5.2). Android/TV decoders advertise a max
-/// level, so advertising 5.2 for a 720p stream needlessly breaks them.
-fn choose_level(frame_mbs: u32, mbps: u32) -> u32 {
-    // (level_idc, max frame_size_in_mbs, max_mbps)
-    const LEVELS: &[(u32, u32, u32)] = &[
-        (30, 1620, 40500),
-        (31, 3600, 108000),
-        (32, 5120, 216000),
-        (40, 8192, 245760),
-        (41, 8192, 245760),
-        (42, 8704, 522240),
-        (50, 22080, 589824),
-        (51, 36864, 983040),
-        (52, 36864, 2073600),
-    ];
-    LEVELS
-        .iter()
-        .find(|&&(_, max_fs, max_mbps)| frame_mbs <= max_fs && mbps <= max_mbps)
-        .map(|&(level, _, _)| level)
-        .unwrap_or(52)
-}
-
 impl H264Params {
     fn new(width: u32, height: u32, fps: u32) -> Result<Self> {
         unsafe {
@@ -252,7 +229,7 @@ impl H264Params {
             let mut sps: StdVideoH264SequenceParameterSet = std::mem::zeroed();
             sps.flags = sps_flags;
             sps.profile_idc = PROFILE_MAIN;
-            sps.level_idc = choose_level(
+            sps.level_idc = crate::rate_control::choose_h264_level(
                 (mb_w / 16) * (mb_h / 16),
                 (mb_w / 16) * (mb_h / 16) * fps.max(1),
             );
@@ -455,6 +432,7 @@ impl Session {
 /// Hardware H.264 all-intra encoder.
 pub struct H264Encoder {
     config: H264Config,
+    rate: crate::rate_control::RateController,
     queue: VideoQueue,
     session: Session,
     header: Vec<u8>,
@@ -621,8 +599,10 @@ impl H264Encoder {
             caps.rate_control_modes,
         )?;
 
+        let rate = crate::rate_control::RateController::new(config.qp, config.bitrate_kbps, config.fps);
         Ok(Self {
             config,
+            rate,
             queue,
             session,
             header,
@@ -734,7 +714,7 @@ impl H264Encoder {
         let queue = self.queue;
         let width = self.config.width;
         let height = self.config.height;
-        let qp = self.config.qp as i32;
+        let qp = self.rate.qp() as i32;
         let query_pool = self.query_pool.pool;
 
         // H.264 all-intra picture and slice parameters.
@@ -987,27 +967,7 @@ impl H264Encoder {
             is_keyframe,
             "all-intra encoder produced a packet without an IDR NAL unit"
         );
-        if self.config.bitrate_kbps > 0 {
-            let target_bytes = (self.config.bitrate_kbps as f64 * 1000.0
-                / 8.0
-                / self.config.fps.max(1) as f64)
-                .max(1.0);
-            let ratio = data.len() as f64 / target_bytes;
-            if !(0.90..=1.10).contains(&ratio) {
-                let step = ((ratio - 1.0) * 3.0).round().clamp(-2.0, 2.0) as i32;
-                let next = (self.config.qp as i32 + step).clamp(1, 51) as u32;
-                if next != self.config.qp {
-                    log::debug!(
-                        "[h264] bitrate control: frame {} B, target {:.0} B, QP {} -> {}",
-                        data.len(),
-                        target_bytes,
-                        self.config.qp,
-                        next
-                    );
-                    self.config.qp = next;
-                }
-            }
-        }
+        self.rate.observe(data.len());
         self.frame_index += 1;
         Ok(EncodedFrame {
             data,

@@ -1,0 +1,249 @@
+//! Session queues and shared stats/channel handles.
+//!
+//! These types are transport-neutral hand-off points between the socket
+//! workers and a platform adapter.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use rdma_display_proto::{InputEvent, Message};
+
+const SLOT_POOL_SIZE: usize = 2;
+const AUDIO_QUEUE_DEPTH: usize = 32;
+
+#[derive(Default)]
+pub struct SessionStats {
+    frames_received: AtomicU64,
+    frames_dropped: AtomicU64,
+    bytes_received: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StatsSnapshot {
+    pub frames_received: u64,
+    pub frames_dropped: u64,
+    pub bytes_received: u64,
+}
+
+impl SessionStats {
+    pub(super) fn add_frame(&self, bytes: usize) {
+        self.frames_received.fetch_add(1, Ordering::Relaxed);
+        self.bytes_received.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+    pub(super) fn add_dropped(&self, n: u64) {
+        self.frames_dropped.fetch_add(n, Ordering::Relaxed);
+    }
+    pub fn snapshot(&self) -> StatsSnapshot {
+        StatsSnapshot {
+            frames_received: self.frames_received.load(Ordering::Relaxed),
+            frames_dropped: self.frames_dropped.load(Ordering::Relaxed),
+            bytes_received: self.bytes_received.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ControlSender {
+    pub(super) tx: mpsc::Sender<Message>,
+}
+
+impl ControlSender {
+    fn send(&self, msg: Message) -> bool {
+        self.tx.send(msg).is_ok()
+    }
+    pub fn credit(&self) -> bool {
+        self.send(Message::Credit(0))
+    }
+}
+
+#[derive(Clone)]
+pub struct InputSender {
+    pub(super) tx: mpsc::Sender<InputEvent>,
+}
+
+impl InputSender {
+    pub fn send(&self, ev: InputEvent) -> bool {
+        self.tx.send(ev).is_ok()
+    }
+}
+
+pub struct FramePacket {
+    pub seq: u64,
+    pub data: Vec<u8>,
+    pub received_at: Instant,
+    pub(super) credit: Option<ControlSender>,
+}
+
+impl Drop for FramePacket {
+    fn drop(&mut self) {
+        if let Some(credit) = &self.credit {
+            credit.credit();
+        }
+    }
+}
+
+pub(super) struct VideoQueue {
+    q: Mutex<VecDeque<FramePacket>>,
+    cv: Condvar,
+    closed: AtomicBool,
+}
+
+pub struct VideoReceiver {
+    pub(super) inner: Arc<VideoQueue>,
+}
+
+impl VideoReceiver {
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<FramePacket> {
+        let deadline = Instant::now() + timeout;
+        let mut q = self.inner.q.lock().unwrap();
+        loop {
+            if let Some(f) = q.pop_front() {
+                return Some(f);
+            }
+            if self.inner.closed.load(Ordering::SeqCst) {
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (guard, _) = self
+                .inner
+                .cv
+                .wait_timeout(q, deadline.saturating_duration_since(now))
+                .unwrap();
+            q = guard;
+        }
+    }
+
+    pub fn recv(&self) -> Option<FramePacket> {
+        let mut q = self.inner.q.lock().unwrap();
+        loop {
+            if let Some(f) = q.pop_front() {
+                return Some(f);
+            }
+            if self.inner.closed.load(Ordering::SeqCst) {
+                return None;
+            }
+            q = self.inner.cv.wait(q).unwrap();
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::SeqCst)
+    }
+}
+
+pub struct AudioChunk {
+    pub host_unix_us: u64,
+    pub pcm: Vec<u8>,
+}
+
+pub(super) struct AudioQueue {
+    q: Mutex<VecDeque<AudioChunk>>,
+    cv: Condvar,
+    closed: AtomicBool,
+}
+
+pub struct AudioReceiver {
+    pub(super) inner: Arc<AudioQueue>,
+}
+
+impl AudioReceiver {
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<AudioChunk> {
+        let deadline = Instant::now() + timeout;
+        let mut q = self.inner.q.lock().unwrap();
+        loop {
+            if let Some(c) = q.pop_front() {
+                return Some(c);
+            }
+            if self.inner.closed.load(Ordering::SeqCst) {
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (guard, _) = self
+                .inner
+                .cv
+                .wait_timeout(q, deadline.saturating_duration_since(now))
+                .unwrap();
+            q = guard;
+        }
+    }
+
+    pub fn recv(&self) -> Option<AudioChunk> {
+        let mut q = self.inner.q.lock().unwrap();
+        loop {
+            if let Some(c) = q.pop_front() {
+                return Some(c);
+            }
+            if self.inner.closed.load(Ordering::SeqCst) {
+                return None;
+            }
+            q = self.inner.cv.wait(q).unwrap();
+        }
+    }
+}
+
+impl VideoQueue {
+    pub(super) fn new() -> Self {
+        Self {
+            q: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            closed: AtomicBool::new(false),
+        }
+    }
+    pub(super) fn push(&self, frame: FramePacket, stats: &SessionStats) {
+        let dropped = {
+            let mut q = self.q.lock().unwrap();
+            if self.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            let mut dropped = None;
+            if q.len() >= SLOT_POOL_SIZE {
+                dropped = q.pop_front();
+            }
+            q.push_back(frame);
+            self.cv.notify_one();
+            dropped
+        };
+        if let Some(old) = dropped {
+            stats.add_dropped(1);
+            drop(old);
+        }
+    }
+    pub(super) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+}
+
+impl AudioQueue {
+    pub(super) fn new() -> Self {
+        Self {
+            q: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            closed: AtomicBool::new(false),
+        }
+    }
+    pub(super) fn push(&self, chunk: AudioChunk) {
+        let mut q = self.q.lock().unwrap();
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        while q.len() >= AUDIO_QUEUE_DEPTH {
+            q.pop_front();
+        }
+        q.push_back(chunk);
+        self.cv.notify_one();
+    }
+    pub(super) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+}
+
