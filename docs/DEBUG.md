@@ -529,7 +529,7 @@ the app's resolution/FPS/bitrate/frame-pacing fields, which are sent in
 The server logs `[server] stream options: fps=... bitrate=... pacing=...`.
 
 **Handshake rejects the peer.** The wire format is versioned
-(`VERSION`, currently 20). Rebuild the server and client together. The browser
+(`VERSION`, currently 21). Rebuild the server and client together. The browser
 endpoint does not use this handshake and is not covered by the native auth
 preamble.
 

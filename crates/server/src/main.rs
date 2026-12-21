@@ -15,7 +15,7 @@
 //!             tile-delta against the previous frame; raw = unchanged wire;
 //!             lossy = PyroWave; see docs/ARCHITECTURE.md). Client negotiates.
 //!     --capture-sync auto (default) = fence, fallback settle:2ms
-//!     --fps 0 (default) = uncapped, consumer-paced; --audio on by default
+//!     --audio on by default; per-session fps/pacing come from Hello
 //!   --mode testcard   synthetic frames (validates the transport end-to-end)
 
 use std::net::TcpListener;
@@ -93,7 +93,6 @@ fn main() -> Result<()> {
     // the listen address: `--listen ADDR:PORT` or the first positional argument
     let mut listen: Option<String> = None;
     let mut slots: usize = 5;
-    let mut fps: u64 = 0;
     let mut source = "drm".to_string();
     let mut input: Option<String> = None; // None = paired default for the source
     let mut dbus_socket: Option<String> = None;
@@ -109,16 +108,14 @@ fn main() -> Result<()> {
     // to the client inside the authenticated preamble.
     let mut no_encrypt = false;
     let mut capture_sync = CaptureSync::Auto;
-    // frame-pacing policy: how the server sizes its flow-control window
-    let mut pace = Pace::Auto;
     let mut codec = rdma_display_codec::Codec::Lossless;
     // `--codec auto` (default): honour the client's codec preference, falling
     // back to `codec` when the client has none. A specific `--codec` forces it.
     let mut codec_auto = true;
-    // lossy bitstream budget in Mbit/s; the encoder only takes a per-frame byte
-    // cap, so it is converted at a nominal 60 fps (see `lossy_budget_bytes`).
-    // The client may override it via its Hello preference.
-    let mut lossy_mbps: u16 = 480;
+    // Optional server-wide default stream bitrate target (kbit/s); 0 means
+    // codec default (lossy: 480 Mbit/s, H.264: fixed QP). A client's Hello
+    // `stream_bitrate_kbps` overrides it per session.
+    let mut bitrate_kbps: u32 = 0;
     let mut lossy_chroma444 = false;
     let mut transport = rdma_display_rdma::TransportPref::Auto;
     let mut gpu_power = GpuPower::Off;
@@ -150,8 +147,6 @@ fn main() -> Result<()> {
                     .expect("--frame-slots needs a value")
                     .parse()?
             }
-            "--fps" => fps = args.next().expect("--fps needs a value").parse()?,
-
             "--source" => source = args.next().expect("--source needs a value"),
             "--input" => input = Some(args.next().expect("--input needs a value")),
             "--dbus-socket" => {
@@ -169,11 +164,6 @@ fn main() -> Result<()> {
                 })?;
             }
             "--input-test" => input_test = true,
-            "--pace" => {
-                let v = args.next().expect("--pace needs a value");
-                pace = Pace::parse(&v)
-                    .with_context(|| format!("--pace must be auto|latency|smooth, got {v:?}"))?;
-            }
             "--codec" => {
                 let v = args.next().expect("--codec needs a value");
                 if v == "auto" {
@@ -191,15 +181,15 @@ fn main() -> Result<()> {
                     }
                 }
             }
-            "--lossy-bitrate" => {
-                lossy_mbps = args
-                    .next()
-                    .expect("--lossy-bitrate needs a value")
+            "--bitrate" => {
+                let v = args.next().expect("--bitrate needs a value");
+                let mbps: f64 = v
                     .parse()
-                    .with_context(|| "--lossy-bitrate must be Mbit/s (e.g. 100)")?;
-                if lossy_mbps == 0 {
-                    bail!("--lossy-bitrate must be > 0 Mbit/s");
+                    .with_context(|| "--bitrate must be Mbit/s (e.g. 20)")?;
+                if !(0.1..=2500.0).contains(&mbps) {
+                    bail!("--bitrate must be 0.1..=2500 Mbit/s");
                 }
+                bitrate_kbps = (mbps * 1000.0).round() as u32;
             }
             "--lossy-chroma" => {
                 let v = args.next().expect("--lossy-chroma needs a value");
@@ -246,18 +236,17 @@ fn main() -> Result<()> {
             }
             "-v" | "--verbose" => verbose = true,
             "--help" | "-h" => {
-                println!("usage: arsa-server [ADDR[:PORT]] [--mode capture|testcard] [--device mlx5_0] [--listen 0.0.0.0:4791] [--frame-slots 5] [--fps N]\n  \
+                println!("usage: arsa-server [ADDR[:PORT]] [--mode capture|testcard] [--device mlx5_0] [--listen 0.0.0.0:4791] [--frame-slots 5]\n  \
   ADDR[:PORT]  listen address, the same as --listen (default 0.0.0.0:4791; the port defaults to 4791 when omitted)\n  \
-  defaults: --mode capture --source drm --fps 0 --codec auto --audio on --capture-sync auto --pace auto (a bare command is a root KMS capture of the host)\n  \
+  defaults: --mode capture --source drm --codec auto --audio on --capture-sync auto (a bare command is a root KMS capture of the host)\n  \
 capture: --source qemu|drm (qemu = QEMU dbus-display, the guest; drm = KMS capture, the host — requires sudo/CAP_SYS_ADMIN, kernel >= 5.8; portal = XDG Desktop Portal ScreenCast over PipeWire — needs a session bus and a portal backend, and needs no root)\n  \
   --input qemu|uinput (default auto: qemu↔qemu-dbus, drm↔uinput, portal↔uinput)\n  \
   qemu: [--dbus-socket /path/dbus.sock] [--console 0]   drm: [--drm-card /dev/dri/cardN] (default: first card0..card8 with an active scanout)\n  \
   [--materialize vk|plain] [--input-test]\n  \
   --materialize vk (default) imports the dmabuf into Vulkan; RDMA prefers dma-buf MRs (lossless coded GPU buffer, raw linear scanout) and falls back to host staging, where raw copies and lossless encodes. plain = D-Bus host-memory scanouts (qemu gl=off).\n  \
   --capture-sync auto|settle[:ms]|fence  (drm) when to capture, on top of the 1 ms poll that emits only when the plane's fb changes: auto (default) and fence read the current frame when the compositor's per-frame completion fence signals (tracefs; ~1 ms, tear-free, needs root), falling back to settle:2ms while the watch calibrates or if tracefs is unavailable; settle[:ms] = emit the current fb ms after its commit (default 2 ms; usually complete, but frames whose render outlasts the window tear)\n  \
-  --pace auto|latency|smooth  frame pacing: the server's flow-control window — how many frames it keeps in flight ahead of the client's display. The client credits one frame per present, which paces both TCP and RDMA. auto (default) sizes the window from the measured link (ceil(turnaround / source frame period): keeps the pipe full without queueing); latency = 1 (present-paced, lowest latency, may stall if the link is slower than the display); smooth = the transport maximum (smoothest cadence, highest latency).\n  \
   --codec auto|raw|lossless|lossy|h264|h265|av1  frame coding for the whole session (default auto = honour the client's Hello preference, else lossless). raw = unchanged wire; lossless = v2 tile-delta against the previous frame (desktop-friendly); lossy = PyroWave; h264/h265/av1 = Vulkan Video hardware all-intra codecs. A non-auto value forces the codec. Build server and client together (lossless v2 is a wire-format version).\n  \
-  --lossy-bitrate MBPS  lossy: bitstream budget in Mbit/s, converted to the encoder's per-frame byte cap at a nominal 60 fps (default 480 ~= the old 1 MB/frame; the slot size sent to the client is derived from it). The client can override it via --lossy-bitrate.\n  \
+  --bitrate MBPS  default stream bitrate target in Mbit/s (lossy: per-frame bitstream cap at nominal 60 fps; H.264: adaptive QP target; default 0 = codec default: lossy 480, H.264 fixed QP). A client's Hello bitrate overrides it per session.\n  \
   --lossy-chroma 420|444  lossy: chroma subsampling (default 420).\n  \
   --gpu-power off|p5|p0|max|<sm>[,<mem>]  floor the NVIDIA GPU clocks with nvidia-smi, still allowing boost above the floor (needs root; warns and continues if unavailable). p5 = the measured fast floor (sm 435 / mem 810 MHz), p0/max = floor at the card's maximum (i.e. pinned), <sm>[,<mem>] = explicit MHz floors. Default off. GeForce cards reject the memory-clock floor.\n  \
   --transport auto|rdma|tcp  video transport (default auto: RDMA/RoCE when available, else TCP). Negotiated with the client; TCP sends length-prefixed coded frames on a TAG_VIDEO connection.\n  \
@@ -270,7 +259,6 @@ capture: --source qemu|drm (qemu = QEMU dbus-display, the guest; drm = KMS captu
   -v, --verbose  debug-level logging (per-frame/per-event detail; RUST_LOG overrides)\n  \
   --display-control auto|hyprctl|kscreen|none  apply the client's pre-session resolution request (--native / --set-mode) to this compositor's output before capture starts, so the scanout and the session slots match (--source drm; default auto = Hyprland via hyprctl, KDE via kscreen-doctor).\n  \
   --display-output NAME  DRM connector name (e.g. DP-1, HDMI-A-1, eDP-1) to capture and to apply the client's resolution request to (default: the compositor's primary output; with no compositor backend, the first active output).\n  \
-  --fps N (capture): pacing cap; 0 = uncapped, consumer-paced by client credits (default 0).\n  \
   --frame-slots N  receive/staging slots, each holding one coded frame: sets the client's receive-buffer pool and the maximum flow-control window (default 5; --slots is accepted as an alias).\n  \
   --audio | --no-audio [--audio-device my-sink.monitor]  audio side-channel (default on; --no-audio disables): capture the named source's PCM through the pipewire-pulse\n  \
   --no-encrypt  leave the TCP streams in the clear (default: AES-256-GCM). RDMA video is always unencrypted.\n  \
@@ -347,12 +335,12 @@ capture: --source qemu|drm (qemu = QEMU dbus-display, the guest; drm = KMS captu
     let rdma_ref = rdma.as_ref().map(|(c, p)| (c, p));
 
     match mode.as_str() {
-        "testcard" => run_testcard_server(rdma_ref, transport, &listen, slots, fps),
+        "testcard" => run_testcard_server(rdma_ref, transport, &listen, slots),
         "capture" => run_capture(
             rdma_ref, transport, &source, input.as_deref(), &dbus_socket, console, &drm_card,
-            &materialize, &listen, slots, fps, input_test,
-            capture_sync, audio, audio_device.as_deref(), codec, codec_auto, lossy_mbps,
-            lossy_chroma444, &display_control, display_output.as_deref(), idle_metrics, pace,
+            &materialize, &listen, slots, input_test,
+            capture_sync, audio, audio_device.as_deref(), codec, codec_auto, bitrate_kbps,
+            lossy_chroma444, &display_control, display_output.as_deref(), idle_metrics,
             no_encrypt, web, &web_listen, web_control,
             app_catalog, app_kill_grace,
         ),
@@ -398,7 +386,6 @@ fn run_testcard_server(
     transport: rdma_display_rdma::TransportPref,
     listen: &str,
     slots: usize,
-    fps: u64,
 ) -> Result<()> {
     const W: u32 = 1280;
     const H: u32 = 800;
@@ -450,13 +437,12 @@ fn run_testcard_server(
             neg,
             _mode,
             _codec_pref,
-            _lossy_mbps,
             _client_caps,
             _app,
             _game_source,
             _game_key,
             _list_apps,
-            _stream,
+            stream_opts,
         ) = rdma_display_rdma::handshake_server(
             stream,
             rdma_display_rdma::random_nonce(),
@@ -498,7 +484,8 @@ fn run_testcard_server(
             wait_for_video(&mut link, &listener)?;
         }
         log::info!("session up: {slots} slots, {} frame bytes", link.frame_bytes());
-        run_testcard(&mut link, fps)?;
+        let test_fps = if stream_opts.fps > 0 { stream_opts.fps as u64 } else { 60 };
+        run_testcard(&mut link, test_fps)?;
     }
 }
 
@@ -711,17 +698,6 @@ enum Pace {
     Smooth,
     /// Size the window from the measured link (default).
     Auto,
-}
-
-impl Pace {
-    fn parse(s: &str) -> Option<Self> {
-        Some(match s {
-            "latency" => Pace::Latency,
-            "smooth" => Pace::Smooth,
-            "auto" => Pace::Auto,
-            _ => return None,
-        })
-    }
 }
 
 /// Flow-control window for `pace`, derived from the measured link.
@@ -981,19 +957,17 @@ fn run_capture(
     materialize: &str,
     listen: &str,
     slots: usize,
-    fps: u64,
     input_test: bool,
     capture_sync: CaptureSync,
     audio: bool,
     audio_device: Option<&str>,
     codec: rdma_display_codec::Codec,
     codec_auto: bool,
-    lossy_mbps: u16,
+    server_bitrate_kbps: u32,
     lossy_chroma444: bool,
     display_control: &str,
     display_output: Option<&str>,
     idle_metrics: u64,
-    pace: Pace,
     no_encrypt: bool,
     web_enabled: bool,
     web_listen: &str,
@@ -1116,9 +1090,15 @@ fn run_capture(
     // startup preflight: validate/probe each element once; the heavy pipeline
     // is (re)started on demand per client (Phase 2). The probed geometry lets
     // a client connect negotiate slots before the first captured frame.
-    // server-default lossy budget (bytes/frame) from the Mbit/s target; a
-    // client may override it per session via its Hello preference
-    let lossy_budget = lossy_budget_bytes(lossy_mbps);
+    // Server-default lossy budget (bytes/frame). Lossy keeps its old 480
+    // Mbit/s default unless --bitrate is set; a client may override per session
+    // via Hello.stream_bitrate_kbps.
+    let default_lossy_mbps: u16 = if server_bitrate_kbps > 0 {
+        ((server_bitrate_kbps + 999) / 1000).max(1) as u16
+    } else {
+        480
+    };
+    let lossy_budget = lossy_budget_bytes(default_lossy_mbps);
     let mut geometry = preflight(
         source_name,
         input_name,
@@ -1220,16 +1200,10 @@ fn run_capture(
     // the session ends so an idle server holds none of them
     let mut workers: Option<SessionWorkers> = None;
     let mut pending_meta: Option<DisplayMeta> = None;
-    // fps cap: `--fps 0` = uncapped (consumer-paced via slot credits).
-    // Otherwise it is only a safety ceiling — the real pacing is the client's
-    // credit/compositor rate; the gate merely bounds the worst case.
-    let mut cap_period: Option<std::time::Duration> = if fps == 0 {
-        None
-    } else {
-        Some(std::time::Duration::from_millis(1000 / fps.max(1)))
-    };
-    // Per-session frame pacing; Reset to the server CLI policy at each accept.
-    let mut session_pace = pace;
+    // Per-session FPS cap and frame pacing come from Hello; with no request the
+    // stream is consumer/credit-paced and uses the balanced (Auto) window.
+    let mut cap_period: Option<std::time::Duration> = None;
+    let mut session_pace = Pace::Auto;
     let mut last_send: Option<std::time::Instant> = None;
     let mut frame_dirty = false;
     // t0 of the most recent frame event (pipeline stamp origin)
@@ -1756,7 +1730,6 @@ fn run_capture(
                     neg,
                     mode_req,
                     client_codec_pref,
-                    client_lossy_mbps,
                     client_caps,
                     requested_app,
                     requested_source,
@@ -1870,43 +1843,44 @@ fn run_capture(
                 session_codec = resolve_codec(codec_auto, codec, client_codec_pref);
                 // Per-session Moonlight-style stream options from Hello.
                 session_stream = client_stream;
-                let eff_fps = if client_stream.fps > 0 {
-                    client_stream.fps as u64
-                } else {
-                    fps
-                };
-                cap_period = if eff_fps == 0 {
+                cap_period = if client_stream.fps == 0 {
                     None
                 } else {
-                    Some(std::time::Duration::from_millis(1000 / eff_fps.max(1)))
+                    Some(std::time::Duration::from_millis(1000 / client_stream.fps as u64))
                 };
                 session_pace = match client_stream.frame_pacing {
                     rdma_display_proto::StreamOptions::PACING_LATENCY => Pace::Latency,
-                    rdma_display_proto::StreamOptions::PACING_BALANCED => Pace::Auto,
-                    rdma_display_proto::StreamOptions::PACING_CAP_FPS => Pace::Auto,
                     rdma_display_proto::StreamOptions::PACING_SMOOTH => Pace::Smooth,
-                    _ => pace,
+                    // Balanced and Cap-FPS both use the measured-BDP window; the
+                    // latter additionally carries an explicit Hello.stream_fps.
+                    _ => Pace::Auto,
                 };
-                if client_stream.fps > 0 || client_stream.bitrate_kbps > 0 || client_stream.frame_pacing != 0 {
+                let eff_bitrate_kbps = if client_stream.bitrate_kbps > 0 {
+                    client_stream.bitrate_kbps
+                } else {
+                    server_bitrate_kbps
+                };
+                session_stream.bitrate_kbps = eff_bitrate_kbps;
+                if client_stream.fps > 0 || eff_bitrate_kbps > 0 || client_stream.frame_pacing != 0 {
                     log::info!(
-                        "[server] stream options: fps={} bitrate={} kbps pacing={} (server fps={} pace={:?})",
+                        "[server] stream options: fps={} bitrate={} kbps pacing={} ({:?})",
                         client_stream.fps,
-                        client_stream.bitrate_kbps,
+                        eff_bitrate_kbps,
                         client_stream.frame_pacing,
-                        fps,
                         session_pace
                     );
                 }
                 // the materializer must match the session codec: raw/lossless
                 // share the Vulkan/plain one, lossy needs its own (rebuild on change)
                 let want_lossy = session_codec == rdma_display_codec::Codec::Lossy;
-                // the client's Hello preference overrides the server default
-                let eff_mbps = if client_lossy_mbps > 0 {
-                    client_lossy_mbps
+                // Lossy uses the same effective bitrate; 0 falls back to the
+                // legacy 480 Mbit/s PyroWave default.
+                let eff_lossy_mbps: u16 = if eff_bitrate_kbps > 0 {
+                    ((eff_bitrate_kbps + 999) / 1000).max(1) as u16
                 } else {
-                    lossy_mbps
+                    480
                 };
-                let eff_budget = lossy_budget_bytes(eff_mbps);
+                let eff_budget = lossy_budget_bytes(eff_lossy_mbps);
                 if want_lossy != mat_is_lossy || (want_lossy && eff_budget != mat_lossy_budget) {
                     mat = build_materializer(
                         session_codec,
@@ -1922,11 +1896,11 @@ fn run_capture(
                         "[server] materializer for this session: {} (lossy budget {} B/frame = {} Mbit/s @60fps{})",
                         mat.name(),
                         eff_budget,
-                        eff_mbps,
-                        if client_lossy_mbps > 0 {
-                            ", client-requested"
+                        eff_lossy_mbps,
+                        if client_stream.bitrate_kbps > 0 || server_bitrate_kbps > 0 {
+                            ", requested"
                         } else {
-                            ""
+                            ", default"
                         }
                     );
                 }

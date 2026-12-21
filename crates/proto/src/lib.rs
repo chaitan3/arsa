@@ -11,7 +11,7 @@ pub mod gamepad;
 pub mod keymap;
 
 pub const MAGIC: u32 = 0x5244_4453; // "RDDS"
-pub const VERSION: u32 = 20; // v20: Hello carries per-session stream fps/bitrate/frame-pacing; v19: optional Lutris/Steam game source+key; v18: Sunshine-style app list (`--apps`) + app selection; v17: arsa rename (protocol/crypto labels); v16: auth preamble (method byte + handshake) on the control connection; v15: Hello carries the client's lossy bitrate; v14: codec preference
+pub const VERSION: u32 = 21; // v21: Hello carries per-session stream fps/bitrate/frame-pacing (single --bitrate); v20: initial stream options; v19: optional Lutris/Steam game source+key; v18: Sunshine-style app list (`--apps`) + app selection; v17: arsa rename (protocol/crypto labels); v16: auth preamble (method byte + handshake) on the control connection; v15: lossy bitrate; v14: codec preference
 
 /// First byte of every connection, so the server routes by an explicit tag
 /// rather than by guessing protocol bytes. Audio uses
@@ -250,11 +250,6 @@ pub struct Hello {
     /// choice and reports it in the `Codec` message; the field is ignored in
     /// the server's reply.
     pub codec_pref: u8,
-    /// Client → server: the lossy bitstream budget the client would like, in
-    /// Mbit/s (0 = no preference; use the server's default). The server turns it
-    /// into the encoder's per-frame byte cap at a nominal 60 fps and reports the
-    /// resulting slot size in the `Codec` message. Ignored in the reply.
-    pub lossy_mbps: u16,
     /// Client → server: select a Sunshine apps.json entry by its `name` (or an
     /// optional `id`), case-insensitively. `None` streams the current desktop.
     /// Ignored in the server's reply.
@@ -271,8 +266,9 @@ pub struct Hello {
     /// Client → server: requested capture/encoder frame rate (0 = server
     /// default). Ignored in the server's reply.
     pub stream_fps: u16,
-    /// Client → server: requested H.264 target bitrate in kbit/s (0 = default).
-    /// Ignored in the server's reply.
+    /// Client → server: requested stream bitrate target in kbit/s (0 =
+    /// server/codec default). Used as the H.264 target and as the lossy
+    /// bitstream budget. Ignored in the server's reply.
     pub stream_bitrate_kbps: u32,
     /// Client → server: frame-pacing policy (0 = server default, 1 = latency,
     /// 2 = balanced, 3 = cap-fps, 4 = smoothness). Ignored in the server reply.
@@ -564,7 +560,6 @@ pub fn encode_msg(msg: &Message) -> std::io::Result<(u32, Vec<u8>)> {
                 v.extend_from_slice(&h.nonce.to_le_bytes());
                 v.push(h.caps);
                 v.push(h.codec_pref);
-                v.extend_from_slice(&h.lossy_mbps.to_le_bytes());
                 v.extend_from_slice(&(n as u16).to_le_bytes());
                 v.extend_from_slice(&app[..n]);
                 v.push(h.list_apps as u8);
@@ -836,12 +831,12 @@ impl<T: Read + Write> Conn<T> {
         let msg = match ty {
             t if t == MsgType::Hello as u32 => {
                 let app_len = payload
-                    .get(20..22)
+                    .get(18..20)
                     .map(|b| u16::from_le_bytes(b.try_into().unwrap()) as usize)
                     .unwrap_or(0);
-                let app_end = 22usize.saturating_add(app_len);
+                let app_end = 20usize.saturating_add(app_len);
                 let app = payload
-                    .get(22..app_end)
+                    .get(20..app_end)
                     .filter(|b| !b.is_empty())
                     .and_then(|b| std::str::from_utf8(b).ok())
                     .map(str::to_owned);
@@ -891,10 +886,6 @@ impl<T: Read + Write> Conn<T> {
                     ),
                     caps: *payload.get(16).unwrap_or(&0),
                     codec_pref: *payload.get(17).unwrap_or(&CODEC_ANY),
-                    lossy_mbps: payload
-                        .get(18..20)
-                        .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
-                        .unwrap_or(0),
                     app,
                     game_source,
                     game_key,
@@ -1160,7 +1151,6 @@ mod tests {
                 nonce: 0x0123_4567_89ab_cdef,
                 caps: CAP_RDMA,
                 codec_pref: CODEC_ANY,
-                lossy_mbps: 100,
                 app: Some("Steam Big Picture".into()),
                 game_source: Some("steam".into()),
                 game_key: Some("242550".into()),

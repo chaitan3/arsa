@@ -26,7 +26,7 @@ client frees slots. Input events, audio, and control messages ride separate
 tagged TCP connections to the same server port.
 
 The protocol crate (`rdma-display-proto`) is the single source of truth for
-the wire format and is versioned (`VERSION`, currently 20). **Build the server
+the wire format and is versioned (`VERSION`, currently 21). **Build the server
 and client together** — a mismatch is rejected at `Hello`.
 
 ## 2. Data path
@@ -247,13 +247,12 @@ has `--apps`, and `CAP_GAMES` advertises built-in Lutris/Steam launching.
 capture; `AppError` rejects an unknown/unlaunchable app. Version 18 introduced
 the app fields and messages; version 19 added game source/key.
 
-Version 20 adds Moonlight-style per-session stream options to `Hello`:
-`stream_fps` (capture/encoder cap; 0 = server default),
-`stream_bitrate_kbps` (H.264 target bitrate, adjusted by a closed-loop QP
-controller; 0 = fixed default QP), and `frame_pacing` (0 server default,
-1 lowest latency, 2 balanced, 3 cap-FPS, 4 smoothest). The server applies
-these to the session's capture pacing and encoder; `--fps`/`--pace` remain the
-defaults when a client sends zeros.
+Version 21 adds Moonlight-style per-session stream options to `Hello`:
+`stream_fps` (capture/encoder cap; 0 = uncapped/consumer-paced),
+`stream_bitrate_kbps` (single bitrate target: H.264 target or lossy
+bitstream budget; 0 = codec default), and `frame_pacing` (0 balanced/auto,
+1 lowest latency, 2 balanced, 3 cap-FPS, 4 smoothest). There is no server-wide
+`--fps` or `--pace`; pacing and FPS are per-session client requests.
 
 `Stamp` carries the per-frame server pipeline timestamps (`t0`, `t0d`, `t0p`,
 `t1s`, `t1`, `t2`, `t2c`, …) on a cross-host comparable wall clock; `Ping`/
@@ -292,7 +291,7 @@ configuration working. Lossy still packetizes on the CPU into the staging slot,
 so it has no GPU dma-buf MR path yet. The client-side GBM/dma-buf MR probes are in
 [`DEBUG.md`](DEBUG.md#5-client-zero-copy-c0-findings).
 
-### 5.4 Frame pacing (`--pace`)
+### 5.4 Frame pacing (`Hello.frame_pacing`)
 
 Two clocks meet here: the capture is slaved to the *host* compositor's flips,
 the present to the *client's* vsync (or VRR). Nothing couples them, so the
@@ -340,13 +339,14 @@ The turnaround is timestamped when the **control reader receives the credit**,
 not when the sender loop later consumes it, so the server's own loop latency is
 not billed to the measurement.
 
-`--pace` selects the policy:
+`Hello.frame_pacing` selects the policy per session:
 
 | Mode | Window | Use |
 | --- | --- | --- |
-| `auto` (default) | `ceil(turnaround / source_period)`, capped at `--frame-slots` | Keeps the pipe full without queueing; adapts to the link. |
-| `latency` | `1` | Present-paced: the client's credit gates every frame. Lowest latency; only for `turnaround` ≪ the frame period (RDMA/same-host) — on a WAN it caps the rate at `1/turnaround`. |
-| `smooth` | `--frame-slots` | Never gate: buffer as far as the transport allows. Smoothest cadence, highest latency. |
+| `balanced` / default (2/0) | `ceil(turnaround / source_period)`, capped at `--frame-slots` | Keeps the pipe full without queueing; adapts to the link. |
+| `latency` (1) | `1` | Present-paced: the client's credit gates every frame. Lowest latency; only for `turnaround` ≪ the frame period (RDMA/same-host) — on a WAN it caps the rate at `1/turnaround`. |
+| `cap-fps` (3) | `balanced` window + `stream_fps` cap | Caps capture/encode rate while keeping BDP pacing. |
+| `smoothness` (4) | `--frame-slots` | Never gate: buffer as far as the transport allows. Smoothest cadence, highest latency. |
 
 The chosen window, the turnaround, the source period and the send interval are
 logged (debug) on every change **and every 2 s**, so the measurements are visible
@@ -644,10 +644,12 @@ packetizer consumes a CPU output pointer, so lossy stays on the host-MR path
 API. The client decodes on the GPU into Y/U/V planes and converts to BGRA.
 Because
 it is intra-only there is no reference-chain invariant and no CRC.
-`--lossy-bitrate MBPS` sets the bitstream budget in Mbit/s, which the server
-converts to PyroWave's per-frame byte cap at a nominal 60 fps
-(`MBPS * 1e6 / 8 / 60`; slot = cap + 1 MiB). The client can request its own
-value in `Hello` (`--lossy-bitrate`), which overrides the server's default.
+`--bitrate MBPS` sets the default stream bitrate target in Mbit/s. For lossy
+it is converted to PyroWave's per-frame byte cap at a nominal 60 fps
+(`MBPS * 1e6 / 8 / 60`; slot = cap + 1 MiB); the same CLI option is the H.264
+target. A client can request its own value in `Hello.stream_bitrate_kbps`
+(client `--bitrate`, Android bitrate setting), which overrides the server
+default per session.
 `--lossy-chroma 420|444` picks subsampling. The `.so` is `dlopen`ed from beside
 the binaries (`$ORIGIN` rpath); build it against the lab's glibc with
 `scripts/build-pyrowave-docker.sh`.

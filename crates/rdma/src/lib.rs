@@ -147,7 +147,6 @@ fn hello_client<T: std::io::Read + std::io::Write>(
     conn: &mut Conn<T>,
     caps: u8,
     codec_pref: u8,
-    lossy_mbps: u16,
     app: Option<&str>,
     game_source: Option<&str>,
     game_key: Option<&str>,
@@ -160,7 +159,6 @@ fn hello_client<T: std::io::Read + std::io::Write>(
         nonce: 0,
         caps,
         codec_pref,
-        lossy_mbps,
         app: app.map(str::to_owned),
         game_source: game_source.map(str::to_owned),
         game_key: game_key.map(str::to_owned),
@@ -191,7 +189,6 @@ fn hello_server<T: std::io::Read + std::io::Write>(
 ) -> Result<(
     Transport,
     u8,
-    u16,
     u8,
     Option<String>,
     Option<String>,
@@ -234,7 +231,6 @@ fn hello_server<T: std::io::Read + std::io::Write>(
             | (if server_has_apps { proto::CAP_APPS } else { 0 })
             | proto::CAP_GAMES,
         codec_pref: proto::CODEC_ANY, // ignored in the reply
-        lossy_mbps: 0,                // ignored in the reply
         app: None,
         game_source: None,
         game_key: None,
@@ -246,7 +242,6 @@ fn hello_server<T: std::io::Read + std::io::Write>(
     Ok((
         transport,
         ch.codec_pref,
-        ch.lossy_mbps,
         ch.caps,
         ch.app,
         ch.game_source,
@@ -464,7 +459,6 @@ pub fn handshake_server(
     Transport,
     proto::ModeRequest,
     u8,
-    u16,
     u8,
     Option<String>,
     Option<String>,
@@ -483,7 +477,6 @@ pub fn handshake_server(
     let (
         transport,
         codec_pref,
-        lossy_mbps,
         client_caps,
         app,
         game_source,
@@ -508,7 +501,6 @@ pub fn handshake_server(
         transport,
         req,
         codec_pref,
-        lossy_mbps,
         client_caps,
         app,
         game_source,
@@ -543,7 +535,6 @@ pub fn send_app_error(conn: &mut Conn<TcpStream>, message: &str) -> Result<()> {
 pub fn list_apps(
     conn: Conn<TcpStream>,
     codec_pref: u8,
-    lossy_mbps: u16,
     session_secret: [u8; rdma_display_auth::SECRET_LEN],
     encrypt: bool,
 ) -> Result<Vec<String>> {
@@ -571,7 +562,6 @@ pub fn list_apps(
         &mut conn,
         proto::CAP_APPS,
         codec_pref,
-        lossy_mbps,
         None,
         None,
         None,
@@ -2083,7 +2073,6 @@ impl ClientLink {
         slots: usize,
         mode: proto::ModeRequest,
         codec_pref: u8,
-        lossy_mbps: u16,
         app: Option<&str>,
         game_source: Option<&str>,
         game_key: Option<&str>,
@@ -2144,7 +2133,6 @@ impl ClientLink {
             &mut conn,
             caps,
             codec_pref,
-            lossy_mbps,
             app,
             game_source,
             game_key,

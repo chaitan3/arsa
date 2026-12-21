@@ -59,9 +59,6 @@ fn main() -> Result<()> {
     let mut set_mode: Option<String> = None;
     // codec preference sent to the server (CODEC_ANY = let the server pick)
     let mut codec_pref: u8 = rdma_display_proto::CODEC_ANY;
-    // lossy bitstream budget to request from the server, in Mbit/s
-    // (0 = no preference; use the server's default)
-    let mut lossy_mbps: u16 = 0;
     // Sunshine apps.json selection (server-side allowlist)
     let mut app: Option<String> = None;
     let mut game: Option<(String, String)> = None;
@@ -123,13 +120,6 @@ fn main() -> Result<()> {
                         "--scale-filter must be auto|nearest|linear|cubic|area, got {other:?}"
                     ),
                 };
-            }
-            "--lossy-bitrate" => {
-                lossy_mbps = args
-                    .next()
-                    .expect("--lossy-bitrate needs a value")
-                    .parse()
-                    .with_context(|| "--lossy-bitrate must be Mbit/s (e.g. 100)")?
             }
             "--app" => app = Some(args.next().expect("--app needs a value")),
             "--game" => {
@@ -207,9 +197,8 @@ fn main() -> Result<()> {
                 println!("  --set-mode WxH[@R]    ask the server to set its output to this size/refresh before the session starts (R in Hz; omitted = any)");
                 println!("  --codec auto|raw|lossless|lossy|h264|h265|av1  codec to request from the server (honoured under the server's --codec auto). Default auto: the server picks");
                 println!("  --fps N               request a capture/encoder frame-rate cap (0 = server default)");
-                println!("  --bitrate MBPS        request an H.264 target bitrate in Mbit/s (0 = server default)");
+                println!("  --bitrate MBPS        request the stream bitrate target in Mbit/s (H.264 target / lossy bitstream budget; 0 = server default)");
                 println!("  --frame-pacing MODE   auto|latency|balanced|cap-fps|smoothness (Moonlight-style server pacing)");
-                println!("  --lossy-bitrate MBPS  lossy: ask the server for this bitstream budget in Mbit/s (e.g. 100); 0 = use the server's default. The server converts it to a per-frame byte cap at a nominal 60 fps");
                 println!("  --app NAME            launch a server-defined Sunshine apps.json entry (name or id, case-insensitive); the session ends when the app exits");
                 println!("  --game SOURCE:KEY     launch a Lutris game (lutris:<slug>) or Steam game (steam:<appid>) using the server's built-in launcher; the session ends when the game exits");
                 println!("  --list-apps           authenticate, print the server's apps.json names, and exit without streaming");
@@ -277,7 +266,6 @@ fn main() -> Result<()> {
         let names = rdma_display_rdma::list_apps(
             Conn::new(stream),
             codec_pref,
-            lossy_mbps,
             session_secret,
             stream_encrypt,
         )
@@ -318,7 +306,6 @@ fn main() -> Result<()> {
         slots,
         mode_req,
         codec_pref,
-        lossy_mbps,
         app.as_deref(),
         game.as_ref().map(|(source, _)| source.as_str()),
         game.as_ref().map(|(_, key)| key.as_str()),

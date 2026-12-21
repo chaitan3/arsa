@@ -449,8 +449,7 @@ both ends.
 | `--web` | Also serve the browser H.264/WebCodecs client over HTTP/WebSocket; browsers PIN-pair first, then `/?source=lutris&key=<slug>` and `/?source=steam&key=<appid>` launch games directly, and `return=` redirects after the session. |
 | `--web-control` | Enable the loopback Mandala controller endpoint and generate/read `$XDG_DATA_HOME/arsa/controller_token`; disabled by default, requires `--web`. |
 | `--web-listen ADDR:PORT` | Browser listener address (default `127.0.0.1:4792`); standalone PIN cookie auth, no TLS. |
-| `--fps N` | Pacing cap; `0` = consumer-paced by client credits (default). |
-| `--pace auto\|latency\|smooth` | Frame pacing: how many frames the server keeps in flight ahead of the client's display (the flow-control window). `auto` (default) sizes it from the measured link; `latency` = 1 (present-paced, lowest latency); `smooth` = the transport maximum (smoothest). |
+| `--bitrate MBPS` | Default stream bitrate target in Mbit/s (lossy: PyroWave per-frame cap; H.264: adaptive-QP target). `0` = codec default (lossy 480 Mbit/s, H.264 fixed QP). A client's `--bitrate` overrides per session. |
 | `--capture-sync MODE` | When to capture, on top of the 1 ms poll that emits only when the plane's fb changes: `auto` (default) = read the current frame when the compositor's per-frame completion fence signals, falling back to `settle:2ms` while the watch calibrates; `settle[:ms]` = read the current frame `ms` after its commit (default 2 ms); `fence` = the same as `auto`, forcing the fence path. |
 | `--drm-card /dev/dri/cardN` | Pin the KMS card (default: first card with an active scanout). |
 | `--display-control auto\|hyprctl\|kscreen\|none` | Backend for the client's resolution request (default `auto`). |
@@ -476,7 +475,7 @@ both ends.
 | `--native` / `--set-mode WxH[@R]` | Ask the server to change its output resolution. |
 | `--codec auto\|raw\|lossless\|h264\|h265\|av1\|lossy` | Request a codec. `lossy`/`pyrowave` selects PyroWave; `h264`/`h265`/`av1` use Vulkan Video. |
 | `--fps N` | Request a capture/encoder frame-rate cap for the session (0 = server default). |
-| `--bitrate MBPS` | Request an H.264 target bitrate in Mbit/s (0 = fixed default QP). |
+| `--bitrate MBPS` | Request the stream bitrate target in Mbit/s (H.264 target / lossy bitstream budget; 0 = server default). |
 | `--frame-pacing auto\|latency\|balanced\|cap-fps\|smoothness` | Moonlight-style server frame pacing for the session. |
 | `--metrics` | Latency overlay + clock-sync pings, plus audio e2e split / A/V offset. |
 | `--scale-filter auto\|nearest\|linear\|cubic\|area` | Letterbox sampler. |
