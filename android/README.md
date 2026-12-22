@@ -18,8 +18,12 @@ network/auth/protocol/media/input logic is Rust in `crates/client-core` and
 `crates/client-android`.
 
 The setup screen follows the device orientation; landscape is forced only
-while connecting/streaming. For startup/decoder diagnostics, filter logcat to
-the Rust session logs:
+while connecting/streaming. **Video scaling** is client-side only: `Stretch`
+fills the screen, `Keep aspect ratio` fits and centers the stream with black
+bars, and `Centered` displays the stream at its native 1:1 pixel size in the
+center of the screen. The choice is stored in the app preferences.
+
+For startup/decoder diagnostics, filter logcat to the Rust session logs:
 
 ```bash
 adb logcat -s arsa-client

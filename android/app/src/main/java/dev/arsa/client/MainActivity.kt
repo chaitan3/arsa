@@ -53,10 +53,15 @@ class MainActivity : Activity(), NativeCallback {
         private val FPS_VALUES = intArrayOf(30, 60, 90, 120)
         private val PACING_LABELS = arrayOf("Lowest latency", "Balanced", "Cap FPS", "Smoothest")
         private val PACING_VALUES = arrayOf("latency", "balanced", "cap-fps", "smoothness")
+        private val SCALE_LABELS = arrayOf("Stretch", "Keep aspect ratio", "Centered")
+        private const val SCALE_STRETCH = 0
+        private const val SCALE_KEEP_ASPECT = 1
+        private const val SCALE_CENTERED = 2
     }
 
     private var handle: Long = 0
     private lateinit var prefs: SharedPreferences
+    private lateinit var rootView: FrameLayout
     private lateinit var surfaceView: SurfaceView
     private lateinit var setupScroll: ScrollView
     private lateinit var streamBar: LinearLayout
@@ -67,6 +72,7 @@ class MainActivity : Activity(), NativeCallback {
     private lateinit var resSpinner: Spinner
     private lateinit var fpsSpinner: Spinner
     private lateinit var pacingSpinner: Spinner
+    private lateinit var scaleSpinner: Spinner
     private lateinit var appSpinner: Spinner
     private lateinit var bitrateBar: SeekBar
     private lateinit var bitrateText: TextView
@@ -79,6 +85,8 @@ class MainActivity : Activity(), NativeCallback {
     private var muted = false
     private var lastStatus = "idle"
     private var bitrateUserSet = false
+    private var streamWidth = 0
+    private var streamHeight = 0
     private var appItems = mutableListOf("Desktop")
     private val handler = Handler(Looper.getMainLooper())
 
@@ -110,6 +118,7 @@ class MainActivity : Activity(), NativeCallback {
     private fun buildUi() {
         val root = FrameLayout(this)
         root.setBackgroundColor(Color.BLACK)
+        rootView = root
 
         surfaceView = SurfaceView(this)
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
@@ -137,7 +146,13 @@ class MainActivity : Activity(), NativeCallback {
         root.addView(surfaceView, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT,
+            Gravity.CENTER,
         ))
+        root.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
+                applyVideoLayout()
+            }
+        }
 
         setupScroll = ScrollView(this)
         setupScroll.setBackgroundColor(Color.argb(235, 12, 12, 14))
@@ -190,6 +205,15 @@ class MainActivity : Activity(), NativeCallback {
 
         pacingSpinner = spinner(PACING_LABELS)
         form.addView(labeled("Frame pacing", pacingSpinner))
+
+        scaleSpinner = spinner(SCALE_LABELS)
+        scaleSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                applyVideoLayout()
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        form.addView(labeled("Video scaling", scaleSpinner))
 
         audioCheck = CheckBox(this)
         audioCheck.text = "Play audio"
@@ -356,6 +380,7 @@ class MainActivity : Activity(), NativeCallback {
         resSpinner.setSelection(prefs.getInt("res", 3).coerceIn(0, RES_LABELS.size - 1))
         fpsSpinner.setSelection(prefs.getInt("fps", 1).coerceIn(0, FPS_VALUES.size - 1))
         pacingSpinner.setSelection(prefs.getInt("pacing", 0).coerceIn(0, PACING_LABELS.size - 1))
+        scaleSpinner.setSelection(prefs.getInt("scale", SCALE_KEEP_ASPECT).coerceIn(0, SCALE_LABELS.size - 1))
         bitrateBar.progress = prefs.getInt("bitrate", 10).coerceIn(1, 150)
         bitrateUserSet = prefs.getBoolean("bitrate_user", false)
         audioCheck.isChecked = prefs.getBoolean("audio", true)
@@ -368,6 +393,7 @@ class MainActivity : Activity(), NativeCallback {
             .putInt("res", resSpinner.selectedItemPosition)
             .putInt("fps", fpsSpinner.selectedItemPosition)
             .putInt("pacing", pacingSpinner.selectedItemPosition)
+            .putInt("scale", scaleSpinner.selectedItemPosition)
             .putInt("bitrate", bitrateBar.progress.coerceAtLeast(1))
             .putBoolean("bitrate_user", bitrateUserSet)
             .putBoolean("audio", audioCheck.isChecked)
@@ -497,6 +523,13 @@ class MainActivity : Activity(), NativeCallback {
                 }
             }
             if (status == "connected") {
+                val w = o.optInt("width")
+                val h = o.optInt("height")
+                if (w > 0 && h > 0) {
+                    streamWidth = w
+                    streamHeight = h
+                }
+                applyVideoLayout()
                 val sb = StringBuilder()
                 sb.append("${o.optInt("width")}x${o.optInt("height")}  H.264\n")
                 sb.append("target ${o.optInt("fps")} fps / ${o.optInt("bitrateKbps") / 1000} Mbps\n")
@@ -524,14 +557,50 @@ class MainActivity : Activity(), NativeCallback {
         setupScroll.visibility = if (connected) View.GONE else View.VISIBLE
         streamBar.visibility = if (connected) View.VISIBLE else View.GONE
         metricsView.visibility = if (connected) View.VISIBLE else View.GONE
+        if (!connected) {
+            streamWidth = 0
+            streamHeight = 0
+        }
+        applyVideoLayout()
         if (connected) {
             hideKeyboard()
             applyImmersive()
         }
     }
 
+    private fun applyVideoLayout() {
+        if (!::surfaceView.isInitialized || !::rootView.isInitialized) return
+        val params = surfaceView.layoutParams as? FrameLayout.LayoutParams ?: return
+        var targetWidth = FrameLayout.LayoutParams.MATCH_PARENT
+        var targetHeight = FrameLayout.LayoutParams.MATCH_PARENT
+        val mode = if (::scaleSpinner.isInitialized) scaleSpinner.selectedItemPosition else SCALE_KEEP_ASPECT
+        val rw = rootView.width
+        val rh = rootView.height
+        if (lastStatus == "connected" && streamWidth > 0 && streamHeight > 0 && rw > 0 && rh > 0) {
+            when (mode) {
+                SCALE_KEEP_ASPECT -> {
+                    val scale = minOf(rw.toDouble() / streamWidth, rh.toDouble() / streamHeight)
+                    targetWidth = Math.round(streamWidth * scale).toInt().coerceIn(1, rw)
+                    targetHeight = Math.round(streamHeight * scale).toInt().coerceIn(1, rh)
+                }
+                SCALE_CENTERED -> {
+                    targetWidth = streamWidth
+                    targetHeight = streamHeight
+                }
+                SCALE_STRETCH -> {}
+            }
+        }
+        if (params.width != targetWidth || params.height != targetHeight || params.gravity != Gravity.CENTER) {
+            params.width = targetWidth
+            params.height = targetHeight
+            params.gravity = Gravity.CENTER
+            surfaceView.layoutParams = params
+        }
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        applyVideoLayout()
         if (lastStatus == "connected") applyImmersive()
     }
 

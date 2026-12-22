@@ -860,8 +860,9 @@ The Android client is a native Rust client with a thin Kotlin shell:
 - `android/` is a dependency-light Kotlin/Views application (`minSdk 26`,
   sensor orientation on the setup screen, forced landscape only while
   connecting/streaming, phone/tablet/TV launcher). It provides server
-  host/port, pairing PIN dialog, resolution/FPS/bitrate/frame-pacing settings,
-  desktop/app selection via `--apps` (`--list-apps` handshake),
+  host/port, pairing PIN dialog, resolution/FPS/bitrate/frame-pacing/video
+  scaling settings (stretch to fill, keep aspect ratio fit, or native 1:1
+  centered), desktop/app selection via `--apps` (`--list-apps` handshake),
   touch/mouse/keyboard/gamepad forwarding, metrics and disconnect.
 - H.264 all-intra is the only codec for v1; the client requests codec id 3 and
   rejects any other server choice. Raw/lossless/PyroWave are not requested.
