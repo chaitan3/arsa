@@ -20,6 +20,36 @@ use crate::video::{
 };
 
 const PROFILE_MAIN: StdVideoH264ProfileIdc = StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_MAIN;
+
+/// Convert an H.264 `level_idc` byte (10, 30, 42, ...) into the Vulkan
+/// `StdVideoH264LevelIdc` enum. The Vulkan enum is an ordinal (3.0 = 7,
+/// 4.2 = 12, ...), not the wire-level `level_idc` value that is emitted in
+/// the SPS and used in WebCodecs' `avc1.PPCCLL` codec string.
+fn h264_level_idc(level_idc: u32) -> StdVideoH264LevelIdc {
+    use ash::vk::native::*;
+    match level_idc {
+        10 => StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_1_0,
+        11 => StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_1_1,
+        12 => StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_1_2,
+        13 => StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_1_3,
+        20 => StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_2_0,
+        21 => StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_2_1,
+        22 => StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_2_2,
+        30 => StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_3_0,
+        31 => StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_3_1,
+        32 => StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_3_2,
+        40 => StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_0,
+        41 => StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_1,
+        42 => StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_2,
+        50 => StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_5_0,
+        51 => StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_5_1,
+        52 => StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_5_2,
+        60 => StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_6_0,
+        61 => StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_6_1,
+        62 => StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_6_2,
+        _ => StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_5_2,
+    }
+}
 const CHROMA_420: StdVideoH264ChromaFormatIdc =
     StdVideoH264ChromaFormatIdc_STD_VIDEO_H264_CHROMA_FORMAT_IDC_420;
 const POC_TYPE_0: StdVideoH264PocType = StdVideoH264PocType_STD_VIDEO_H264_POC_TYPE_0;
@@ -236,10 +266,10 @@ impl H264Params {
             let mut sps: StdVideoH264SequenceParameterSet = std::mem::zeroed();
             sps.flags = sps_flags;
             sps.profile_idc = PROFILE_MAIN;
-            sps.level_idc = crate::rate_control::choose_h264_level(
+            sps.level_idc = h264_level_idc(crate::rate_control::choose_h264_level(
                 (mb_w / 16) * (mb_h / 16),
                 (mb_w / 16) * (mb_h / 16) * fps.max(1),
-            );
+            ));
             sps.chroma_format_idc = CHROMA_420;
             sps.seq_parameter_set_id = 0;
             sps.bit_depth_luma_minus8 = 0;
@@ -1578,6 +1608,23 @@ mod tests {
             .with_qp(52)
             .validate()
             .is_err());
+    }
+
+    #[test]
+    fn h264_level_maps_to_vulkan_enum() {
+        use ash::vk::native::*;
+        assert_eq!(
+            h264_level_idc(30),
+            StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_3_0
+        );
+        assert_eq!(
+            h264_level_idc(42),
+            StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_2
+        );
+        assert_eq!(
+            h264_level_idc(52),
+            StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_5_2
+        );
     }
 
     #[test]

@@ -406,7 +406,7 @@ AVCDecoderConfigurationRecord (`description`, base64 in the config JSON), and
 sends a text config:
 
 ```json
-{"type":"config","codec":"avc1.4D4034","width":1920,"height":1080,
+{"type":"config","codec":"avc1.4D002A","width":1920,"height":1080,
  "description":"…","audio":{"rate":48000,"channels":2}}
 ```
 

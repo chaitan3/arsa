@@ -497,6 +497,13 @@ an `HttpOnly` cookie (`arsa_web`) and only its SHA-256 hash is stored in
 `~/.config/arsa/authorized_browsers`. Delete the browser's cookie and its entry
 (and restart arsa-server) to revoke it.
 
+**“Unknown or ambiguous codec name”.** The server builds the WebCodecs
+`avc1.PPCCLL` string from the H.264 SPS. A valid SPS level is required:
+`StdVideoH264LevelIdc` is a Vulkan enum ordinal, not the H.264 `level_idc`
+byte (4.2 = 42 = `0x2A`), and an invalid level (for example `0xCC`) makes
+Chrome reject the codec string. Rebuild the server after H.264 parameter
+changes.
+
 **“WebCodecs is unavailable”.** WebCodecs is a secure-context API.
 `http://localhost:4792` qualifies; a plain-HTTP origin on another host may not
 in Chrome/Firefox. Use a TLS reverse proxy, or Chrome’s
