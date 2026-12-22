@@ -464,11 +464,15 @@ detects **Hyprland** (`HYPRLAND_INSTANCE_SIGNATURE`, or an inferred instance
 under `$XDG_RUNTIME_DIR/hypr/`) or **KDE** (`XDG_CURRENT_DESKTOP` containing
 `KDE`). Force it with `--display-control hyprctl|kscreen`; the tool still needs
 the session env to reach the compositor. Also confirm the requested size is an
-advertised mode (the server picks the nearest).
+advertised mode (the server picks the nearest). On Hyprland 0.55+ with the Lua
+config manager the legacy `hyprctl keyword monitor` command is refused; the
+server detects that and retries with `hyprctl eval 'hl.monitor({...})'`.
 
 **Session sized wrong / "scanout exceeds negotiated slot".** The compositor
 commits a mode change asynchronously; the server waits (bounded) for the DRM
-scanout to match the reply before sizing. If it times out it logs the mismatch.
+scanout to match the requested mode before sizing. If the mode did not change
+it reports that mismatch in `ModeReply` and logs `scanout still ...; sizing
+from it`, then sizes the session from the actual scanout.
 
 **`fence` sync fell back to `settle`.** `fence` mounts tracefs itself (needs
 `CAP_SYS_ADMIN`) and writes it (`CAP_DAC_OVERRIDE`, or pre-mount tracefs with

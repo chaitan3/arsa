@@ -1617,7 +1617,49 @@ fn run_capture(
                             continue;
                         }
                     };
-                let reply = apply_mode_request(&mode_req, display_ctl.as_ref(), &mut original_mode);
+                let mut reply =
+                    apply_mode_request(&mode_req, display_ctl.as_ref(), &mut original_mode);
+                // Re-probe the DRM scanout before answering ModeReply so a
+                // compositor that accepted the command but rejected/fell back
+                // on the actual modeset is reported as a failure, and the
+                // slots are sized for the real scanout.
+                let mut reprobed_geometry: Option<rdma_display_proto::DisplayMeta> = None;
+                if !list_apps && source_name == "drm" {
+                    let (want_w, want_h) = if reply.ok {
+                        (reply.width, reply.height)
+                    } else {
+                        (0, 0)
+                    };
+                    match reprobe_scanout(
+                        drm_card.as_deref(),
+                        capture_connector.as_deref(),
+                        want_w,
+                        want_h,
+                    ) {
+                        Ok(fmt) => {
+                            if reply.ok && (fmt.width, fmt.height) != (reply.width, reply.height) {
+                                let requested = reply.mode_label();
+                                let actual = display_ctl.as_deref().and_then(|c| c.current().ok());
+                                let (rw, rh, rr) = actual
+                                    .map(|m| (m.w, m.h, m.refresh_mhz))
+                                    .unwrap_or((fmt.width, fmt.height, 0));
+                                reply = rdma_display_proto::ModeReply::err(
+                                    rw,
+                                    rh,
+                                    rr,
+                                    format!(
+                                        "requested {requested} but scanout stayed {}x{}; mode change not applied",
+                                        fmt.width, fmt.height
+                                    ),
+                                );
+                            }
+                            reprobed_geometry = Some(meta_linear(&fmt));
+                        }
+                        Err(e) => log::warn!(
+                            "[display] scanout re-probe failed: {e:#}; using cached geometry"
+                        ),
+                    }
+                }
                 log::info!(
                     "[display] mode request {:?} -> {} ({})",
                     mode_req,
@@ -1687,22 +1729,11 @@ fn run_capture(
                 if client_metrics {
                     log::debug!("[server] client requested metrics (server diagnostics on)");
                 }
-                // re-probe the DRM scanout so the slots match the mode now in
-                // effect (also catches an external change since preflight). The
-                // compositor commits the modeset asynchronously, so wait for it
-                // to land before sizing the session.
-                if source_name == "drm" {
-                    match reprobe_scanout(
-                        drm_card.as_deref(),
-                        capture_connector.as_deref(),
-                        reply.width,
-                        reply.height,
-                    ) {
-                        Ok(fmt) => geometry = Some(meta_linear(&fmt)),
-                        Err(e) => log::warn!(
-                            "[display] scanout re-probe failed: {e:#}; using cached geometry"
-                        ),
-                    }
+                // Use the scanout geometry probed before ModeReply (the
+                // compositor commits the modeset asynchronously, so that wait
+                // already happened above).
+                if let Some(fmt) = reprobed_geometry {
+                    geometry = Some(fmt);
                 }
                 // resolve the session codec from --codec (auto/forced) + the
                 // client's preference, before sizing slots / building the encoder

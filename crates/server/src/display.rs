@@ -308,8 +308,45 @@ impl DisplayControl for Hyprctl {
         // keep the monitor's scale; let Hyprland place it
         let scale = m["scale"].as_f64().unwrap_or(1.0);
         let spec = format!("{name},{},auto,{scale}", mode.spec());
-        run("hyprctl", &["keyword", "monitor", &spec]).map(|_| ())
+        // Hyprland <= 0.54 uses the legacy hyprlang parser and accepts
+        // `keyword monitor`. Hyprland >= 0.55 with the Lua config manager
+        // refuses it ("keyword can't work with non-legacy parsers. Use eval.")
+        // -- sometimes while still exiting 0 -- so inspect the reply and fall
+        // back to `eval 'hl.monitor({...})'`.
+        let keyword_err = match run("hyprctl", &["keyword", "monitor", &spec]) {
+            Ok(out) if hyprctl_reply_ok(&out) => return Ok(()),
+            Ok(out) => format!("hyprctl keyword monitor refused: {}", out.trim()),
+            Err(e) => format!("hyprctl keyword monitor failed: {e:#}"),
+        };
+        log::debug!("[display] {keyword_err}; trying Hyprland Lua eval");
+        let lua = format!(
+            "hl.monitor({{ output = \"{}\", mode = \"{}\", position = \"auto\", scale = {} }})",
+            lua_escape(name),
+            lua_escape(&mode.spec()),
+            scale
+        );
+        let eval_err = match run("hyprctl", &["eval", &lua]) {
+            Ok(out) if hyprctl_reply_ok(&out) => return Ok(()),
+            Ok(out) => format!("hyprctl eval refused monitor mode: {}", out.trim()),
+            Err(e) => format!("hyprctl eval failed: {e:#}"),
+        };
+        bail!("{keyword_err}; {eval_err}")
     }
+}
+
+/// `hyprctl keyword`/`eval` print `ok` on success; some failures also exit 0,
+/// so callers must inspect the text rather than trusting only the status.
+fn hyprctl_reply_ok(out: &str) -> bool {
+    let text = out.trim();
+    text.is_empty()
+        || text.eq_ignore_ascii_case("ok")
+        || text
+            .lines()
+            .all(|line| line.trim().eq_ignore_ascii_case("ok"))
+}
+
+fn lua_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 // ---------------------------------------------------------------------------
@@ -493,6 +530,20 @@ fn run(cmd: &str, args: &[&str]) -> Result<String> {    let out = Command::new(c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hyprctl_reply_detects_refusals() {
+        assert!(hyprctl_reply_ok("ok\n"));
+        assert!(hyprctl_reply_ok("OK"));
+        assert!(!hyprctl_reply_ok(
+            "keyword can't work with non-legacy parsers. Use eval."
+        ));
+        assert!(!hyprctl_reply_ok("error: invalid mode"));
+        assert_eq!(
+            lua_escape("HDMI-A-1\"x\\y"),
+            "HDMI-A-1\\\"x\\\\y"
+        );
+    }
 
     #[test]
     fn parses_mode_tokens() {

@@ -943,8 +943,13 @@ Backends shell out to the compositor's CLI:
 
 | `--display-control` | Compositor | List | Set |
 | --- | --- | --- | --- |
-| `hyprctl` | Hyprland | `hyprctl -j monitors` | `hyprctl keyword monitor <name>,<WxH@R>,auto,<scale>` |
+| `hyprctl` | Hyprland | `hyprctl -j monitors` | Legacy: `hyprctl keyword monitor <name>,<WxH@R>,auto,<scale>`; Hyprland 0.55+ Lua config: `hyprctl eval 'hl.monitor({ output = ..., mode = ..., position = "auto", scale = ... })'` |
 | `kscreen` | KDE/KWin | `kscreen-doctor -o` | `kscreen-doctor output.<name>.mode.<WxH@R>` |
+
+On Hyprland 0.55+ with the Lua config manager, `hyprctl keyword monitor` is
+refused (`keyword can't work with non-legacy parsers. Use eval.`) and may still
+exit 0. The backend inspects the reply and falls back to `hyprctl eval` with
+`hl.monitor(...)`.
 
 `auto` detects Hyprland from `HYPRLAND_INSTANCE_SIGNATURE` (or by scanning
 `$XDG_RUNTIME_DIR/hypr/<sig>/.socket.sock`, setting the variable if absent) and
