@@ -1862,8 +1862,8 @@ function updateMetrics(){
  const fps=MT.rx.length,mbps=rxBytes*8/1e6;
  const cap=[],enc=[],net=[],decT=[],pres=[],e2e=[];
  for(const s of MT.samples){
-  cap.push(s.capture);enc.push(s.encoder);net.push(s.network);
-  decT.push(s.decode);pres.push(s.presentation);e2e.push(s.e2e);
+  cap.push(s.capture/1000);enc.push(s.encoder/1000);net.push(s.network/1000);
+  decT.push(s.decode/1000);pres.push(s.presentation/1000);e2e.push(s.e2e/1000);
  }
  const res=cfg?cfg.width+'x'+cfg.height:'?x?';
  const codec=cfg?(cfg.codec.startsWith('avc1')?'H.264':cfg.codec):'video';
@@ -2296,6 +2296,8 @@ mod tests {
             "'End-to-end'",
             "type==='pong'",
             "requestAnimationFrame",
+            "s.capture/1000",
+            "s.e2e/1000",
         ] {
             assert!(INDEX_HTML.contains(token), "missing {token:?}");
         }
