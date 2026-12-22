@@ -474,7 +474,14 @@ fn decode_inner(
                 &mut outputs_since_stats,
             )?;
         }
-        let Some(mut frame) = receiver.recv_latest_timeout(Duration::from_millis(50), &session_stats) else {
+        // Poll output frequently while waiting for input; MediaCodec output
+        // buffers can become ready between frame arrivals, and Moonlight's
+        // dedicated renderer thread dequeues them continuously. A 50 ms wait
+        // here added up to a frame (or more) to the measured/presented decode
+        // latency.
+        let Some(mut frame) =
+            receiver.recv_latest_timeout(Duration::from_millis(4), &session_stats)
+        else {
             if receiver.is_closed() {
                 log::info!("[media] video stream closed; stopping decoder");
                 break;
