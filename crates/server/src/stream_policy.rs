@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rdma_display_proto::StreamOptions;
 
-use crate::pacing::Pace;
+use rdma_display_pacing::Pace;
 
 pub(crate) const DEFAULT_LOSSY_MBPS: u16 = 480;
 

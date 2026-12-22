@@ -359,7 +359,9 @@ not billed to the measurement.
 
 The chosen window, the turnaround, the source period and the send interval are
 logged (debug) on every change **and every 2 s**, so the measurements are visible
-after startup.
+after startup. The policy, source-period estimator and window state live in the
+shared `rdma-display-pacing` crate, used by `ServerLink` (native/Android) and
+the browser WebSocket session.
 
 Both transports obey it. RDMA already had credits (the window was implicitly
 `--frame-slots`); the window now *narrows* it. TCP previously had no frame-level flow
@@ -422,7 +424,8 @@ sends a text config:
 Every following binary message is:
 
 ```text
-kind: u8 | unix_us: u64 LE | payload
+kind=0: u8 | unix_us: u64 LE | capture_us: u32 LE | encode_us: u32 LE | seq: u64 LE | AVCC
+kind=1: u8 | unix_us: u64 LE | PCM
 ```
 
 `kind=0` is one H.264 all-intra access unit converted from Annex-B to AVCC
@@ -431,6 +434,15 @@ at 48 kHz; the timestamp is the first packet's capture timestamp. The browser
 feeds video to `VideoDecoder` with `optimizeForLatency` and
 `hardwareAcceleration:'prefer-hardware'`, then draws each `VideoFrame` to a
 Canvas. A parameter-set or geometry change sends a new config message.
+
+Web video uses the same credit-window pacing as native: after drawing a frame
+(or superseding a queued frame), the browser sends `{t:"credit",seq}`. The
+server's WebSocket loop owns the shared `WindowState`/`SourcePeriod`, waits for
+window room without draining the latest-wins mailbox, and keeps the browser's
+decode queue bounded. The JS side keeps at most one frame in the decoder and
+one latest queued frame, crediting stale frames immediately; H.264 all-intra
+makes skipping safe. The default policy is Auto; `?pacing=latency` or
+`?pacing=smoothness` selects the other policies.
 
 The WebCodecs chunk timestamp is the browser's local decode-submission time;
 the server's `unix_us` is carried on the wire but is not currently used to
@@ -1027,8 +1039,9 @@ RDMA video stays plaintext, and `--no-encrypt` disables it.
 - **Client receive slots are host memory**; the GBM/dma-buf MR probes are in
   [`DEBUG.md`](DEBUG.md#5-client-zero-copy-c0-findings).
 - **Web mode is a separate, PIN-paired consumer**: H.264 all-intra over
-  plain WebSocket/WebCodecs, no credits, no lossless/PyroWave, no display-mode
-  request, and optional app launch via `/?app=NAME` when `--apps` is set.
+  plain WebSocket/WebCodecs with credit-window pacing, no lossless/PyroWave or
+  display-mode request, and optional app launch via `/?app=NAME` when `--apps`
+  is set.
   Standalone browsers pair with a one-time PIN and an HttpOnly cookie stored
   as a token hash; the built-in listener remains plain HTTP without TLS. It is
   exclusive with native sessions through the shared media lease. WebCodecs

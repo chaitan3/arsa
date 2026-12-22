@@ -21,7 +21,11 @@ The setup screen follows the device orientation; landscape is forced only
 while connecting/streaming. **Video scaling** is client-side only: `Stretch`
 fills the screen, `Keep aspect ratio` fits and centers the stream with black
 bars, and `Centered` displays the stream at its native 1:1 pixel size in the
-center of the screen. The choice is stored in the app preferences.
+center of the screen. The choice is stored in the app preferences. Frame pacing
+defaults to Balanced/Auto (the lowest-latency option remains selectable); the
+client keeps the latest video frame and returns the server credit when the
+decoder renders it (or when a stale frame is dropped), matching the native
+client's latest-wins/credit pacing.
 
 For startup/decoder diagnostics, filter logcat to the Rust session logs:
 

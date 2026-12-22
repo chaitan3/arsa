@@ -41,7 +41,7 @@ impl SessionStats {
             .unwrap()
             .note(bytes, Instant::now());
     }
-    pub(super) fn add_dropped(&self, n: u64) {
+    pub fn add_dropped(&self, n: u64) {
         self.frames_dropped.fetch_add(n, Ordering::Relaxed);
     }
     pub fn throughput(&self) -> (f64, f64) {
@@ -87,11 +87,43 @@ impl InputSender {
     }
 }
 
+/// Deferred frame credit. Dropping it (including on error/teardown) returns
+/// the credit to the server, so a credit can only be lost if the whole
+/// session is abandoned.
+pub struct FrameCredit {
+    credit: Option<ControlSender>,
+}
+
+impl FrameCredit {
+    pub fn release(mut self) {
+        if let Some(credit) = self.credit.take() {
+            credit.credit();
+        }
+    }
+}
+
+impl Drop for FrameCredit {
+    fn drop(&mut self) {
+        if let Some(credit) = self.credit.take() {
+            credit.credit();
+        }
+    }
+}
+
 pub struct FramePacket {
     pub seq: u64,
     pub data: Vec<u8>,
     pub received_at: Instant,
     pub(super) credit: Option<ControlSender>,
+}
+
+impl FramePacket {
+    /// Detach the credit so the platform can return it when the frame is
+    /// actually presented (or explicitly dropped/superseded). Once taken, the
+    /// packet's Drop no longer credits on its own.
+    pub fn take_credit(&mut self) -> Option<FrameCredit> {
+        self.credit.take().map(|credit| FrameCredit { credit: Some(credit) })
+    }
 }
 
 impl Drop for FramePacket {
@@ -146,6 +178,44 @@ impl VideoReceiver {
                 return None;
             }
             q = self.inner.cv.wait(q).unwrap();
+        }
+    }
+
+    /// Wait for a frame and return only the newest queued one, dropping and
+    /// crediting stale frames. H.264/Android is all-intra, so superseding an
+    /// older frame before decode is safe and keeps latency bounded.
+    pub fn recv_latest_timeout(&self, timeout: Duration, stats: &SessionStats) -> Option<FramePacket> {
+        let deadline = Instant::now() + timeout;
+        let mut q = self.inner.q.lock().unwrap();
+        loop {
+            if !q.is_empty() {
+                let mut stale = Vec::new();
+                while q.len() > 1 {
+                    if let Some(frame) = q.pop_front() {
+                        stale.push(frame);
+                    }
+                }
+                let newest = q.pop_front();
+                drop(q);
+                if !stale.is_empty() {
+                    stats.add_dropped(stale.len() as u64);
+                    drop(stale);
+                }
+                return newest;
+            }
+            if self.inner.closed.load(Ordering::SeqCst) {
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (guard, _) = self
+                .inner
+                .cv
+                .wait_timeout(q, deadline.saturating_duration_since(now))
+                .unwrap();
+            q = guard;
         }
     }
 
@@ -265,3 +335,44 @@ impl AudioQueue {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latest_wins_credits_stale_frames_and_defers_the_newest() {
+        let q = Arc::new(VideoQueue::new());
+        let (tx, rx) = mpsc::channel();
+        let control = ControlSender { tx };
+        let stats = SessionStats::default();
+        for seq in 0..3u64 {
+            q.push(
+                FramePacket {
+                    seq,
+                    data: vec![seq as u8],
+                    received_at: Instant::now(),
+                    credit: Some(control.clone()),
+                },
+                &stats,
+            );
+        }
+        let receiver = VideoReceiver { inner: q.clone() };
+        let mut frame = receiver
+            .recv_latest_timeout(Duration::from_millis(1), &stats)
+            .expect("latest frame");
+        assert_eq!(frame.seq, 2);
+        assert_eq!(stats.snapshot().frames_dropped, 2);
+        let mut stale_credits = 0;
+        while rx.try_recv().is_ok() {
+            stale_credits += 1;
+        }
+        assert_eq!(stale_credits, 2);
+
+        let credit = frame.take_credit().expect("credit");
+        drop(frame);
+        assert!(rx.try_recv().is_err(), "drop after take_credit must not credit");
+        drop(credit);
+        assert!(rx.try_recv().is_ok(), "FrameCredit drop returns the credit");
+    }
+}

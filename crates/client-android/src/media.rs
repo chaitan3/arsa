@@ -414,7 +414,7 @@ fn decode_inner(
     vm: JavaVM,
     surface: GlobalRef,
     receiver: VideoReceiver,
-    _session_stats: Arc<SessionStats>,
+    session_stats: Arc<SessionStats>,
     metrics: Arc<DecodeMetrics>,
     metrics_state: Arc<AndroidMetrics>,
     slot_len: usize,
@@ -458,7 +458,7 @@ fn decode_inner(
                 &mut outputs_since_stats,
             )?;
         }
-        let Some(mut frame) = receiver.recv_timeout(Duration::from_millis(50)) else {
+        let Some(mut frame) = receiver.recv_latest_timeout(Duration::from_millis(50), &session_stats) else {
             if receiver.is_closed() {
                 log::info!("[media] video stream closed; stopping decoder");
                 break;
@@ -472,14 +472,17 @@ fn decode_inner(
         // codec is configured from the first frame. The decoder strips them
         // afterwards once CSD has been set.
         let data = std::mem::take(&mut frame.data);
+        let credit = frame.take_credit();
         // MediaCodec forwards PTS to SurfaceFlinger for releaseOutputBuffer;
         // normalize it to CLOCK_MONOTONIC (System.nanoTime) like Android
         // expects, while keeping it strictly increasing for in-flight timing.
         let pts_us = monotonic_us().max(last_pts_us.saturating_add(1));
         last_pts_us = pts_us;
-        metrics_state.on_frame_input(seq, pts_us as i64, received_mono_us);
+        metrics_state.on_frame_input(seq, pts_us as i64, received_mono_us, credit);
         decoder.decode(&data, pts_us)?;
-        // FramePacket drops here and returns a credit to the server.
+        // The credit travels with the PTS and is returned once MediaCodec
+        // renders (or releases) the decoded frame, pacing the server to the
+        // real decode/present pipeline.
         drop(frame);
         if let Some(c) = decoder.codec_ref() {
             drain_output(

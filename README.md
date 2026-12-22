@@ -265,10 +265,13 @@ Capture, encode, audio, and input are owned by one shared media backend; a
 browser acquires it on WebSocket connect and releases it on close. A running
 browser or native display session excludes the other display consumer, and
 frames use a latest-wins mailbox so a slow browser cannot build a server queue.
-Binary WebSocket frames carry `[type][unix_us timestamp][payload]`; audio is
-batched from the capture mailbox and played through a single AudioWorklet PCM
-ring buffer, and video/web connections are polled for writability so a slow
-link drops stale frames. WebTransport is deferred because it requires TLS even
+Binary WebSocket video frames carry `[kind=0][timestamp][capture_us][encode_us][seq][AVCC]`
+and audio frames `[kind=1][timestamp][PCM]`; audio is batched from the capture
+mailbox and played through a single AudioWorklet PCM ring buffer. Video uses
+the same credit-window pacing as the native client: the browser acknowledges
+displayed/superseded frames (`{t:"credit",seq}`), the server keeps at most the
+flow-control window in flight, and a slow link or browser drops stale frames
+instead of queueing them. WebTransport is deferred because it requires TLS even
 when application-level authentication is disabled.
 
 Click the canvas (or press **Capture**) once to start pointer lock and audio;
@@ -318,8 +321,8 @@ printed by the server, and remembers the server in app-private storage. It
 offers Desktop or any `--apps` entry; first connection to a server pairs, then
 subsequent connections use Noise IK. Stream settings mirror Moonlight Android:
 resolution, FPS (30/60/90/120), bitrate (1–150 Mbit/s, default from the
-Moonlight resolution/FPS table), frame pacing (Lowest latency, Balanced,
-Cap FPS, Smoothest), video scaling (Stretch / Keep aspect ratio / Centered),
+Moonlight resolution/FPS table), frame pacing (Lowest latency, Balanced —
+the default — Cap FPS, Smoothest), video scaling (Stretch / Keep aspect ratio / Centered),
 and audio on/off. Frame pacing and stream options are sent to the server per
 session in `Hello` (protocol v21). The in-stream metrics overlay shows the same
 resolution/codec, FPS, bandwidth, Capture/Encoder/Network/Decode/Presentation,

@@ -12,7 +12,6 @@
 //! channel is a plain blocking TCP connection. All verbs resources are
 //! Arc-backed, so link structs can move to threads freely.
 
-use std::collections::VecDeque;
 use std::io::Write;
 use std::net::TcpStream;
 use std::os::fd::AsRawFd;
@@ -29,6 +28,7 @@ use ibverbs::{
 use rdma_display_proto as proto;
 use proto::{Conn, DisplayMeta, Message, SlotDesc};
 use rdma_display_client_core::transport::tcp_reader::spawn_video_reader;
+use rdma_display_pacing::WindowState;
 pub use rdma_display_client_core::transport::slots::ClientSlotMemory;
 pub use rdma_display_client_core::transport::tcp_reader::{VideoReaderSnapshot, VideoReaderStats};
 
@@ -594,6 +594,7 @@ pub fn list_apps(
 
 /// Exponential moving average (1/8 step), seeded by the first sample. Used for
 /// the link-measurement EMAs so one slow frame doesn't move the window.
+#[cfg(test)]
 fn ema(prev: u64, x: u64) -> u64 {
     if prev == 0 {
         x
@@ -673,11 +674,6 @@ fn send_ctrl<W: std::io::Write>(
     proto::StreamCipher::write_msg(&mut *guard, w, &body)
 }
 
-/// How many recent send -> credit turnarounds the windowed max keeps. Bounds
-/// how long a one-off stall (a retransmit, a scheduling hiccup) can hold the
-/// flow-control window — and therefore latency — high.
-const TURNAROUND_WINDOW: usize = 16;
-
 pub struct ServerLink {
     /// credits arrive from the control-reader thread, each timestamped when the
     /// reader received it (so the measured turnaround excludes our own loop
@@ -694,31 +690,9 @@ pub struct ServerLink {
     transport: Transport,
     /// TCP video socket; None until the client's TAG_VIDEO connection arrives
     video: Option<TcpStream>,
-    /// Flow-control window: the most frames that may be sent-but-uncredited.
-    /// The client credits one per frame it consumes (presented or superseded),
-    /// so this bounds how far the server may run ahead of the client's
-    /// display. Both transports use it — on RDMA a credit also frees the
-    /// staging slot. The caller sizes it from the measured link (see
-    /// [`ServerLink::turnaround_us`] / [`ServerLink::send_interval_us`]).
-    window: usize,
-    /// Hard upper bound for `window`: RDMA cannot have more frames in flight
-    /// than it has staging slots to hold them.
-    max_window: usize,
-    /// frames sent and not yet credited
-    inflight: usize,
-    /// send time (unix µs) of each un-credited frame, FIFO-paired with credits
-    send_times: VecDeque<u64>,
-    /// recent send -> credit turnarounds (µs), FIFO-bounded to
-    /// `TURNAROUND_WINDOW`; the *max* over this window sizes the flow-control
-    /// window (worst case, but bounded so one stall cannot pin latency forever)
-    turnaround_recent: VecDeque<u64>,
-    /// max of `turnaround_recent` (µs): how long the client takes to consume a
-    /// frame and release it (link + decode + present + link); 0 until measured
-    turnaround_us: u64,
-    /// EMA of the interval between sends (µs): the source frame period
-    send_interval_us: u64,
-    /// last send time (unix µs), for `send_interval_us`
-    last_send_us: u64,
+    /// Shared flow-control window/turnaround state (see
+    /// [`rdma_display_pacing::WindowState`]).
+    pacing: WindowState,
     /// coded bytes of the most recently sent frame (judder instrumentation)
     last_sent_bytes: usize,
     /// AES-256-GCM seal for the TCP video stream (None for RDMA or
@@ -979,14 +953,7 @@ impl ServerLink {
             video: None,
             // start at the physical maximum (the staging-slot count); the
             // caller narrows it from the measured link via `set_window`
-            window: slots.max(1),
-            max_window: slots.max(1),
-            inflight: 0,
-            send_times: VecDeque::new(),
-            turnaround_us: 0,
-            turnaround_recent: VecDeque::new(),
-            send_interval_us: 0,
-            last_send_us: 0,
+            pacing: WindowState::new(slots),
             last_sent_bytes: 0,
             video_seal: video_key.map(|k| rdma_display_auth::Seal::new(&k)),
             ctrl_seal,
@@ -1013,48 +980,40 @@ impl ServerLink {
     /// Whether one more frame may be sent without exceeding the flow-control
     /// window (see [`ServerLink::set_window`]).
     pub fn window_open(&self) -> bool {
-        self.inflight < self.window
+        self.pacing.window_open()
     }
 
     /// Current flow-control window (max frames sent-but-uncredited).
     pub fn window(&self) -> usize {
-        self.window
+        self.pacing.window()
     }
 
     /// Upper bound for the window (the staging-slot count).
     pub fn max_window(&self) -> usize {
-        self.max_window
+        self.pacing.max_window()
     }
 
     /// Narrow (or widen) the flow-control window; clamped to `[1, max_window]`.
     /// The caller derives the value from [`ServerLink::turnaround_us`] and the
     /// source frame period it measures itself (from the capture cadence).
     pub fn set_window(&mut self, n: usize) -> usize {
-        self.window = n.clamp(1, self.max_window.max(1));
-        self.window
+        self.pacing.set_window(n)
     }
 
     /// Max send -> credit turnaround over the last `TURNAROUND_WINDOW` credits
-    /// (µs); 0 until measured. That is how long the client takes to consume a
-    /// frame and release it, so it already contains the client's decode and its
-    /// wait for the next present. The *max* (not a mean) is what the window must
-    /// cover to avoid stalling, and the window bound keeps a one-off stall from
-    /// inflating latency indefinitely.
+    /// (µs); 0 until measured.
     pub fn turnaround_us(&self) -> u64 {
-        self.turnaround_us
+        self.pacing.turnaround_us()
     }
 
-    /// EMA of the interval between sends (µs); 0 until measured. This is the
-    /// *send* cadence, which is a consequence of the window — do NOT use it to
-    /// size the window (that makes the formula a neutral fixed point). Kept for
-    /// diagnostics only; the window uses the source frame period.
+    /// EMA of the interval between sends (µs); diagnostics only.
     pub fn send_interval_us(&self) -> u64 {
-        self.send_interval_us
+        self.pacing.send_interval_us()
     }
 
     /// Frames sent and not yet credited (the in-flight count within the window).
     pub fn inflight(&self) -> usize {
-        self.inflight
+        self.pacing.inflight()
     }
 
     /// Coded bytes of the most recently sent frame (0 until the first send).
@@ -1102,42 +1061,18 @@ impl ServerLink {
                 *f = true;
             }
         }
-        self.inflight = self.inflight.saturating_sub(1);
-        if let Some(t0) = self.send_times.pop_front() {
-            let dt = at_us.saturating_sub(t0);
-            if dt > 0 {
-                self.turnaround_recent.push_back(dt);
-                while self.turnaround_recent.len() > TURNAROUND_WINDOW {
-                    self.turnaround_recent.pop_front();
-                }
-                self.turnaround_us =
-                    self.turnaround_recent.iter().copied().max().unwrap_or(0);
-            }
-        }
+        self.pacing.apply_credit(at_us);
     }
 
     /// Record a sent frame: bump the in-flight count and stamp its send time.
     fn note_send(&mut self) {
-        let now = proto::unix_now_us();
-        if self.last_send_us != 0 {
-            let dt = now.saturating_sub(self.last_send_us);
-            if dt > 0 {
-                self.send_interval_us = ema(self.send_interval_us, dt);
-            }
-        }
-        self.last_send_us = now;
-        self.send_times.push_back(now);
-        if self.send_times.len() > 256 {
-            self.send_times.pop_front();
-        }
-        self.inflight = self.inflight.saturating_add(1);
+        self.pacing.note_send(proto::unix_now_us());
     }
 
     /// Undo [`note_send`](Self::note_send) for a claimed frame that turned out
     /// unchanged and is therefore not sent.
     fn note_unsend(&mut self) {
-        self.inflight = self.inflight.saturating_sub(1);
-        self.send_times.pop_back();
+        self.pacing.note_unsend();
     }
 
     /// Non-blocking hangup/credit check: drains the credit channel (applying

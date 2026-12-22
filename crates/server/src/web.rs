@@ -17,6 +17,7 @@ use anyhow::{bail, Context, Result};
 use rdma_display_codec::Codec;
 use rdma_display_pipeline::{ActiveConsumer, MediaBackend, MediaConfig};
 use rdma_display_proto::InputEvent;
+use rdma_display_pacing::{pace_window, Pace, SourcePeriod, WindowState};
 
 use crate::apps::{AppCatalog, AppEntry, AppProcess};
 use crate::controller::{
@@ -41,6 +42,8 @@ pub fn run_web(
     app_catalog: Option<AppCatalog>,
     app_kill_grace: Duration,
     web_control: bool,
+    slots: usize,
+    mode_period_us: u64,
 ) -> Result<()> {
     let listener = TcpListener::bind(listen).with_context(|| format!("bind web {listen}"))?;
     let web_auth = Arc::new(WebAuth::load().context("load browser pairing store")?);
@@ -78,6 +81,8 @@ pub fn run_web(
                     &web_auth,
                     controller.as_ref(),
                     launches.as_ref(),
+                    slots,
+                    mode_period_us,
                 ) {
                     log::debug!("[web] connection ended: {e:#}");
                 }
@@ -116,6 +121,7 @@ impl WebConfig {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_http(
     stream: &mut TcpStream,
     backend: &Arc<MediaBackend>,
@@ -124,6 +130,8 @@ fn handle_http(
     web_auth: &Arc<WebAuth>,
     controller: Option<&Arc<ControllerAuth>>,
     launches: Option<&Arc<LaunchStore>>,
+    slots: usize,
+    mode_period_us: u64,
 ) -> Result<()> {
     let mut buf = Vec::with_capacity(8192);
     let mut chunk = [0u8; 2048];
@@ -648,6 +656,14 @@ fn handle_http(
                 .map(|(source, key)| format!("{source}:{key}"))
         });
 
+    let web_pace = match query_value(query, "pacing")
+        .as_deref()
+        .unwrap_or("auto")
+    {
+        "latency" | "low-latency" => Pace::Latency,
+        "smooth" | "smoothness" => Pace::Smooth,
+        _ => Pace::Auto,
+    };
     let lease = match backend.acquire(
         ActiveConsumer::Browser,
         MediaConfig {
@@ -685,12 +701,14 @@ fn handle_http(
 
     let closed = Arc::new(AtomicBool::new(false));
     let (pong_tx, pong_rx) = mpsc::channel::<u64>();
+    let (credit_tx, credit_rx) = mpsc::channel::<(u64, u64)>();
     if let Ok(mut reader) = stream.try_clone() {
         let input = lease.input_sender();
         let closed = closed.clone();
         let pong_tx = pong_tx.clone();
+        let credit_tx = credit_tx.clone();
         std::thread::spawn(move || {
-            read_client_frames(&mut reader, input, closed, pong_tx)
+            read_client_frames(&mut reader, input, closed, pong_tx, credit_tx)
         });
     }
 
@@ -724,10 +742,17 @@ fn handle_http(
     );
     let audio = lease.audio_mailbox();
     send_config(stream, &config, audio.is_some())?;
+    let mut window = WindowState::new(slots);
+    let mut src_period = SourcePeriod::new(mode_period_us);
+    if packet.capture_interval_us > 0 {
+        src_period.observe_interval(packet.capture_interval_us);
+    }
+    let mut last_pace_log = Instant::now();
 
     // Send the frame used to build the config, then only newer frames.
-    if websocket_writable(stream) {
-        send_video(stream, &packet)?;
+    if websocket_writable(stream) && window.window_open() {
+        send_video(stream, &packet, last_seq)?;
+        window.note_send(rdma_display_proto::unix_now_us());
     }
     loop {
         if let Some(code) = app_process.as_mut().and_then(AppProcess::poll) {
@@ -736,6 +761,30 @@ fn handle_http(
         }
         if closed.load(Ordering::SeqCst) {
             return Ok(());
+        }
+        while let Ok((_seq, at_us)) = credit_rx.try_recv() {
+            window.apply_credit(at_us);
+        }
+        let target = pace_window(
+            web_pace,
+            window.turnaround_us(),
+            src_period.period_us(),
+            window.max_window(),
+        );
+        let changed = target != window.window();
+        if changed || last_pace_log.elapsed() >= Duration::from_secs(2) {
+            last_pace_log = Instant::now();
+            let applied = window.set_window(target);
+            log::debug!(
+                "[web] pacing {:?}: window {} of max {} (turnaround {} us, source period {} us, send interval {} us) | inflight {}",
+                web_pace,
+                applied,
+                window.max_window(),
+                window.turnaround_us(),
+                src_period.period_us(),
+                window.send_interval_us(),
+                window.inflight(),
+            );
         }
         // Answer metrics pings promptly; the short video wait below keeps the
         // RTT estimate free of avoidable server-loop delay.
@@ -748,10 +797,28 @@ fn handle_http(
                 }
             }
         }
+        if !window.window_open() {
+            // Wait for a browser credit without draining the latest-wins
+            // mailbox, so the backend can collapse stale frames while paced.
+            match credit_rx.recv_timeout(Duration::from_millis(2)) {
+                Ok((_seq, at_us)) => {
+                    window.apply_credit(at_us);
+                    while let Ok((_seq, at_us)) = credit_rx.try_recv() {
+                        window.apply_credit(at_us);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+            continue;
+        }
         if let Some((seq, packet)) = lease.wait_video(last_seq, Duration::from_millis(2)) {
             // Always advance: a frame skipped because the socket is not
             // writable is stale and must be dropped, not queued.
             last_seq = seq;
+            if packet.capture_interval_us > 0 {
+                src_period.observe_interval(packet.capture_interval_us);
+            }
             if packet.parameter_sets != parameter_sets
                 || packet.width != config.width
                 || packet.height != config.height
@@ -771,8 +838,11 @@ fn handle_http(
                 );
                 send_config(stream, &config, audio.is_some())?;
             }
-            if writable && send_video(stream, &packet).is_err() {
-                return Ok(());
+            if writable {
+                if send_video(stream, &packet, seq).is_err() {
+                    return Ok(());
+                }
+                window.note_send(rdma_display_proto::unix_now_us());
             }
         }
     }
@@ -1087,20 +1157,40 @@ fn websocket_writable(stream: &TcpStream) -> bool {
     n > 0 && (pfd.revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) != 0
 }
 
+fn video_frame(
+    seq: u64,
+    timestamp_us: u64,
+    capture_us: u32,
+    encode_us: u32,
+    avcc: &[u8],
+) -> Vec<u8> {
+    // [kind=0][capture timestamp u64][capture_us u32][encode_us u32][seq u64][avcc...]
+    const HEADER: usize = 25;
+    let mut frame = Vec::with_capacity(HEADER + avcc.len());
+    frame.push(0);
+    frame.extend_from_slice(&timestamp_us.to_le_bytes());
+    frame.extend_from_slice(&capture_us.to_le_bytes());
+    frame.extend_from_slice(&encode_us.to_le_bytes());
+    frame.extend_from_slice(&seq.to_le_bytes());
+    frame.extend_from_slice(avcc);
+    frame
+}
+
 fn send_video(
     stream: &mut TcpStream,
     packet: &rdma_display_pipeline::EncodedVideo,
+    seq: u64,
 ) -> std::io::Result<()> {
     let avcc = annexb_to_avcc(&packet.data);
     let capture_us = packet.timing.capture_us().min(u32::MAX as u64) as u32;
     let encode_us = packet.timing.encode_us().min(u32::MAX as u64) as u32;
-    // [kind=0][capture timestamp u64][capture_us u32][encode_us u32][avcc...]
-    let mut frame = Vec::with_capacity(17 + avcc.len());
-    frame.push(0);
-    frame.extend_from_slice(&packet.timestamp_us.to_le_bytes());
-    frame.extend_from_slice(&capture_us.to_le_bytes());
-    frame.extend_from_slice(&encode_us.to_le_bytes());
-    frame.extend_from_slice(&avcc);
+    let frame = video_frame(
+        seq,
+        packet.timestamp_us,
+        capture_us,
+        encode_us,
+        &avcc,
+    );
     send_ws(stream, 2, &frame)
 }
 
@@ -1147,6 +1237,7 @@ fn read_client_frames(
     input: Option<mpsc::Sender<InputEvent>>,
     closed: Arc<AtomicBool>,
     pong_tx: mpsc::Sender<u64>,
+    credit_tx: mpsc::Sender<(u64, u64)>,
 ) {
     let mut state = WebInputState {
         input,
@@ -1198,11 +1289,21 @@ fn read_client_frames(
         }
         if opcode == 1 {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&p) {
-                if v.get("t").and_then(|v| v.as_str()) == Some("ping") {
-                    if let Some(c) = v.get("c").and_then(|v| v.as_u64()) {
-                        let _ = pong_tx.send(c);
+                match v.get("t").and_then(|v| v.as_str()) {
+                    Some("ping") => {
+                        if let Some(c) = v.get("c").and_then(|v| v.as_u64()) {
+                            let _ = pong_tx.send(c);
+                        }
+                        continue;
                     }
-                    continue;
+                    Some("credit") => {
+                        if let Some(seq) = v.get("seq").and_then(|v| v.as_u64()) {
+                            let _ = credit_tx
+                                .send((seq, rdma_display_proto::unix_now_us()));
+                        }
+                        continue;
+                    }
+                    _ => {}
                 }
             }
             match parse_input_json(&p) {
@@ -1696,10 +1797,46 @@ const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.
 ws.binaryType='arraybuffer';
 let dec=null,cfg=null,audioCtx=null,audioNode=null,gainNode=null,audioPending=[],muted=false,metricsOn=false,ended=false,captureOn=false,lastError='';
 let statusTimer=0;
-const MT={samples:[],rx:[],rtt:[],pending:new Map(),lastPts:0,pingTimer:0};
+const MT={samples:[],rx:[],rtt:[],pending:new Map(),lastPts:0,pingTimer:0,queued:null,inflight:false,gen:0};
+// MT-BEGIN
 function mtMedian(a){if(!a.length)return null;a.sort((x,y)=>x-y);return a[a.length>>1]}
 function mtP95(a){if(!a.length)return null;a.sort((x,y)=>x-y);return a[Math.min(a.length-1,Math.floor(a.length*95/100))]}
 function mtStage(label,v){return label.padEnd(12)+(v==null?'      n/a':v.toFixed(1).padStart(6)+' ms')}
+function mtFormat(width,height,codecName,fps,mbps,samples){
+ const lower=(codecName||'').toLowerCase();
+ const codec=!lower?'video':(lower==='h264'||lower==='avc'||lower.startsWith('avc1'))?'H.264':(lower==='h265'||lower==='hevc')?'H.265':lower==='av1'?'AV1':codecName;
+ const res=width>0&&height>0?width+'x'+height:'?x?';
+ const cap=[],enc=[],net=[],decT=[],pres=[],e2e=[];
+ for(const s of samples){
+  cap.push(s.capture/1000);enc.push(s.encoder/1000);net.push(s.network/1000);
+  decT.push(s.decode/1000);pres.push(s.presentation/1000);e2e.push(s.e2e/1000);
+ }
+ const em=mtMedian(e2e),ep=mtP95(e2e);
+ const end=em==null?'End-to-end'.padEnd(12)+'      n/a'
+  :'End-to-end'.padEnd(12)+em.toFixed(1).padStart(6)+' ms  p95 '+ep.toFixed(1).padStart(5)+' ms';
+ return [
+  res+' '+codec+'  '+fps.toFixed(1)+' fps  '+mbps.toFixed(1)+' Mbps',
+  mtStage('Capture',mtMedian(cap)),
+  mtStage('Encoder',mtMedian(enc)),
+  mtStage('Network',mtMedian(net)),
+  mtStage('Decode',mtMedian(decT)),
+  mtStage('Presentation',mtMedian(pres)),
+  end
+ ].join('\n');
+}
+// MT-END
+const credit=seq=>{if(seq!=null)send({t:'credit',seq})};
+function mtSubmitQueued(){
+ if(!dec||MT.inflight||!MT.queued)return;
+ const q=MT.queued;MT.queued=null;MT.inflight=true;
+ MT.lastPts=Math.max(MT.lastPts+1,Math.round(performance.now()*1000));
+ if(MT.pending.size>=64){
+  const k=MT.pending.keys().next().value;const old=MT.pending.get(k);MT.pending.delete(k);if(old)credit(old.seq);
+ }
+ MT.pending.set(MT.lastPts,{rx:q.tRx,captureUs:q.captureUs,encodeUs:q.encodeUs,seq:q.seq});
+ try{dec.decode(new EncodedVideoChunk({type:'key',timestamp:MT.lastPts,data:q.data}))}
+ catch(err){MT.pending.delete(MT.lastPts);MT.inflight=false;credit(q.seq);status('decoder: '+err,true,true)}
+}
 function status(text,sticky=false,err=false){
  s.textContent=text;s.classList.toggle('err',!!err);s.classList.add('show');
  clearTimeout(statusTimer);if(!sticky)statusTimer=setTimeout(()=>s.classList.remove('show'),2400);
@@ -1860,25 +1997,7 @@ function updateMetrics(){
  while(MT.rx.length&&now-MT.rx[0].t>1000)MT.rx.shift();
  let rxBytes=0;for(const e of MT.rx)rxBytes+=e.b;
  const fps=MT.rx.length,mbps=rxBytes*8/1e6;
- const cap=[],enc=[],net=[],decT=[],pres=[],e2e=[];
- for(const s of MT.samples){
-  cap.push(s.capture/1000);enc.push(s.encoder/1000);net.push(s.network/1000);
-  decT.push(s.decode/1000);pres.push(s.presentation/1000);e2e.push(s.e2e/1000);
- }
- const res=cfg?cfg.width+'x'+cfg.height:'?x?';
- const codec=cfg?(cfg.codec.startsWith('avc1')?'H.264':cfg.codec):'video';
- const em=mtMedian(e2e),ep=mtP95(e2e);
- const end=em==null?'End-to-end'.padEnd(12)+'      n/a'
-  :'End-to-end'.padEnd(12)+em.toFixed(1).padStart(6)+' ms  p95 '+ep.toFixed(1).padStart(5)+' ms';
- m.textContent=[
-  res+' '+codec+'  '+fps.toFixed(1)+' fps  '+mbps.toFixed(1)+' Mbps',
-  mtStage('Capture',mtMedian(cap)),
-  mtStage('Encoder',mtMedian(enc)),
-  mtStage('Network',mtMedian(net)),
-  mtStage('Decode',mtMedian(decT)),
-  mtStage('Presentation',mtMedian(pres)),
-  end
- ].join('\n');
+ m.textContent=mtFormat(cfg?cfg.width:0,cfg?cfg.height:0,cfg?cfg.codec:'',fps,mbps,MT.samples);
  m.classList.add('show');
 }
 setInterval(updateMetrics,500);
@@ -1937,17 +2056,23 @@ ws.onmessage=async e=>{
   cfg=msg;
   if(!('VideoDecoder' in window)){status('WebCodecs is unavailable. Use HTTPS or localhost (or Chrome --unsafely-treat-insecure-origin-as-secure), and a WebCodecs-capable browser.',true,true);return}
   try{
+   if(MT.queued){credit(MT.queued.seq);MT.queued=null}
+   for(const meta of MT.pending.values())credit(meta.seq);
+   MT.pending.clear();MT.inflight=false;
    try{dec?.close()}catch(_){}
-   MT.pending.clear();
+   const gen=++MT.gen;
    dec=new VideoDecoder({
     output:f=>{
+     if(gen!==MT.gen){f.close();return}
      if(c.width!==f.displayWidth){c.width=f.displayWidth;c.height=f.displayHeight}
      x.drawImage(f,0,0);
      const outNow=performance.now();
      const meta=MT.pending.get(f.timestamp);
      f.close();
+     MT.inflight=false;
      if(meta){
       MT.pending.delete(f.timestamp);
+      credit(meta.seq);
       const decodeUs=(outNow-meta.rx)*1000;
       const networkUs=MT.rtt.length?Math.min(...MT.rtt)/2:0;
       requestAnimationFrame(()=>{
@@ -1959,6 +2084,7 @@ ws.onmessage=async e=>{
        }
       });
      }
+     mtSubmitQueued();
     },
     error:err=>status('decoder: '+err,true,true)
    });
@@ -1970,18 +2096,19 @@ ws.onmessage=async e=>{
   const all=new Uint8Array(e.data);if(all.length<9)return;
   const kind=all[0];
   if(kind===0){
-   if(all.length<17||!dec)return;
-   const dv=new DataView(all.buffer,all.byteOffset,17);
+   if(all.length<25)return;
+   const dv=new DataView(all.buffer,all.byteOffset,25);
    const captureUs=dv.getUint32(9,true);
    const encodeUs=dv.getUint32(13,true);
-   const data=all.subarray(17);
+   const seq=Number(dv.getBigUint64(17,true));
+   if(!dec){credit(seq);return}
+   const data=all.subarray(25);
    const tRx=performance.now();
    MT.rx.push({t:tRx,b:data.length});
    while(MT.rx.length&&tRx-MT.rx[0].t>1000)MT.rx.shift();
-   MT.lastPts=Math.max(MT.lastPts+1,Math.round(tRx*1000));
-   if(MT.pending.size>=64){const k=MT.pending.keys().next().value;MT.pending.delete(k)}
-   MT.pending.set(MT.lastPts,{rx:tRx,captureUs,encodeUs});
-   dec.decode(new EncodedVideoChunk({type:'key',timestamp:MT.lastPts,data}));
+   if(MT.queued)credit(MT.queued.seq);
+   MT.queued={seq,data,tRx,captureUs,encodeUs};
+   mtSubmitQueued();
   }else if(kind===1){
    const stamp=Number(new DataView(all.buffer,all.byteOffset+1,8).getBigUint64(0,true));
    const data=all.subarray(9);
@@ -2298,9 +2425,67 @@ mod tests {
             "requestAnimationFrame",
             "s.capture/1000",
             "s.e2e/1000",
+            "t:'credit'",
+            "getBigUint64(17,true)",
+            "MT-BEGIN",
+            "mtFormat(",
         ] {
             assert!(INDEX_HTML.contains(token), "missing {token:?}");
         }
+    }
+
+    #[test]
+    fn web_js_metrics_matches_shared_rust_renderer() {
+        let begin = INDEX_HTML
+            .find("// MT-BEGIN")
+            .expect("metrics JS start marker");
+        let end = INDEX_HTML
+            .find("// MT-END")
+            .expect("metrics JS end marker");
+        let js = &INDEX_HTML[begin..end];
+        let script = format!(
+            "{js}\nconst samples=[];for(let i=0;i<4;i++)samples.push({{capture:1500,encoder:3000,network:2000,decode:4000,presentation:5000,e2e:15500}});process.stdout.write(mtFormat(1920,1080,'avc1.4D002A',60.0,12.4,samples));"
+        );
+        let output = match std::process::Command::new("node")
+            .arg("-e")
+            .arg(script)
+            .output()
+        {
+            Ok(output) => output,
+            Err(_) => return, // node is optional for this cross-language check
+        };
+        assert!(
+            output.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut window = rdma_display_client_core::metrics::MetricsWindow::new();
+        for i in 0..4u64 {
+            window.push(rdma_display_client_core::metrics::StageSample {
+                id: i,
+                capture_us: 1500,
+                encoder_us: 3000,
+                network_us: 2000,
+                decode_us: 4000,
+                presentation_us: 5000,
+                end_to_end_us: 15500,
+            });
+        }
+        let expected = window.render(60.0, 12.4, 1920, 1080, "avc1.4D002A");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    }
+
+    #[test]
+    fn video_frame_carries_seq_header() {
+        let frame = video_frame(0x1122_3344_5566_7788, 0x0102_0304_0506_0708, 1500, 2500, &[0xaa, 0xbb]);
+        assert_eq!(frame.len(), 27);
+        assert_eq!(frame[0], 0);
+        assert_eq!(&frame[1..9], &0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(&frame[9..13], &1500u32.to_le_bytes());
+        assert_eq!(&frame[13..17], &2500u32.to_le_bytes());
+        assert_eq!(&frame[17..25], &0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(&frame[25..], &[0xaa, 0xbb]);
+        assert_eq!(frame[0] & 0x0f, 0);
     }
 
     #[test]

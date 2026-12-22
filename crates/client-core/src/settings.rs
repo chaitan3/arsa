@@ -82,7 +82,7 @@ impl Default for StreamSettings {
             refresh_mhz: 0,
             fps: 60,
             bitrate_kbps: default_bitrate_kbps(1280, 720, 60),
-            frame_pacing: FramePacing::Latency,
+            frame_pacing: FramePacing::Balanced,
             codec_pref: Codec::H264.id(),
             audio: true,
         }

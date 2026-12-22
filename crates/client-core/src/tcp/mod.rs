@@ -9,8 +9,8 @@ mod queues;
 mod workers;
 
 pub use queues::{
-    AudioChunk, AudioReceiver, ControlSender, FramePacket, InputSender, SessionStats,
-    StatsSnapshot, VideoReceiver,
+    AudioChunk, AudioReceiver, ControlSender, FrameCredit, FramePacket, InputSender,
+    SessionStats, StatsSnapshot, VideoReceiver,
 };
 use queues::{AudioQueue, VideoQueue};
 

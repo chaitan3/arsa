@@ -2707,6 +2707,10 @@ name = "rdma-display-lifecycle"
 version = "0.1.0"
 
 [[package]]
+name = "rdma-display-pacing"
+version = "0.1.0"
+
+[[package]]
 name = "rdma-display-pipeline"
 version = "0.1.0"
 dependencies = [
@@ -2737,6 +2741,7 @@ dependencies = [
  "rdma-display-auth",
  "rdma-display-client-core",
  "rdma-display-codec",
+ "rdma-display-pacing",
  "rdma-display-proto",
 ]
 
@@ -2753,7 +2758,9 @@ dependencies = [
  "rdma-display-audio",
  "rdma-display-auth",
  "rdma-display-capture",
+ "rdma-display-client-core",
  "rdma-display-codec",
+ "rdma-display-pacing",
  "rdma-display-pipeline",
  "rdma-display-proto",
  "rdma-display-rdma",

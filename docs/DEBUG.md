@@ -128,9 +128,12 @@ shows the adaptive target as `jit` and the delay as `align`.
 ### Browser metrics (`--web`)
 
 The browser renders the same unified panel (`crates/server/src/web.rs` mirrors
-the shared formatter). Server `EncodedVideo` timing supplies per-frame
-`capture_us` (capture event → prepared) and `encode_us` (prepared → coded AU
-ready) in the binary frame header (bytes 9..17). The browser measures:
+the shared formatter; a cross-language golden test runs the JS formatter
+against the shared Rust renderer when Node is available). Server `EncodedVideo`
+timing supplies per-frame `capture_us` (capture event → prepared) and
+`encode_us` (prepared → coded AU ready) in the binary frame header (bytes
+9..17); `seq` follows at bytes 17..25 and is used for credit pacing. The
+browser measures:
 
 - **Decode** = frame arrival in the WebSocket handler until the WebCodecs
   output callback (includes decoder queueing; the `drawImage` is immediate);
@@ -142,7 +145,20 @@ ready) in the binary frame header (bytes 9..17). The browser measures:
 
 Stage medians use the last 64 frames and End-to-end adds p95. The server
 capture/encode values are exact same-host durations; the Network figure carries
-the usual ±RTT/2 estimate error.
+the usual ±RTT/2 estimate error. Video frames are paced by the shared credit
+window: the browser sends `{t:"credit",seq}` after drawing (or superseding) a
+frame, and keeps one frame in WebCodecs plus one latest queued frame. The server
+logs `[web] pacing ...` like the native pacing diagnostics.
+
+### Android pacing/consumption
+
+Android uses the same server `ServerLink` credit window as native via the
+portable `client-core` TCP session. The client side now mirrors native's
+consumption model: the video queue keeps the newest frame (dropping/crediting
+stale all-intra frames before decode), and the frame's credit travels with its
+MediaCodec PTS and is returned only when the frame is rendered (API-33
+frame-rendered callback; earlier devices use the post-release fallback). The
+default pacing is Balanced (Adaptive window), matching native's default Auto.
 
 ## 2. Overlays, logs, and diagnostics
 

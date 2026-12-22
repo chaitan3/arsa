@@ -352,7 +352,7 @@ class MainActivity : Activity(), NativeCallback {
         portEdit.setText(prefs.getString("port", "4791"))
         resSpinner.setSelection(prefs.getInt("res", 3).coerceIn(0, RES_LABELS.size - 1))
         fpsSpinner.setSelection(prefs.getInt("fps", 1).coerceIn(0, FPS_VALUES.size - 1))
-        pacingSpinner.setSelection(prefs.getInt("pacing", 0).coerceIn(0, PACING_LABELS.size - 1))
+        pacingSpinner.setSelection(prefs.getInt("pacing", 1).coerceIn(0, PACING_LABELS.size - 1))
         scaleSpinner.setSelection(prefs.getInt("scale", SCALE_KEEP_ASPECT).coerceIn(0, SCALE_LABELS.size - 1))
         bitrateBar.progress = prefs.getInt("bitrate", 10).coerceIn(1, 150)
         bitrateUserSet = prefs.getBoolean("bitrate_user", false)
@@ -386,7 +386,7 @@ class MainActivity : Activity(), NativeCallback {
         val port = portEdit.text.toString().trim().toIntOrNull() ?: 4791
         val res = RES_SIZES.getOrElse(resSpinner.selectedItemPosition) { intArrayOf(1280, 720) }
         val fps = FPS_VALUES.getOrElse(fpsSpinner.selectedItemPosition) { 60 }
-        val pacing = PACING_VALUES.getOrElse(pacingSpinner.selectedItemPosition) { "latency" }
+        val pacing = PACING_VALUES.getOrElse(pacingSpinner.selectedItemPosition) { "balanced" }
         val bitrate = bitrateBar.progress.coerceAtLeast(1) * 1000
         val settings = JSONObject()
             .put("width", res[0])

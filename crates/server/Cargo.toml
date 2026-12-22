@@ -31,6 +31,7 @@ rdma-display-vkvideo = { path = "../vkvideo" }
 rdma-display-pipeline = { path = "../pipeline" }
 rdma-display-audio = { path = "../audio" }
 rdma-display-auth = { path = "../auth" }
+rdma-display-pacing = { path = "../pacing" }
 anyhow.workspace = true
 ibverbs.workspace = true
 libc = "0.2"
@@ -42,3 +43,4 @@ env_logger.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+rdma-display-client-core = { path = "../client-core" }

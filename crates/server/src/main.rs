@@ -29,7 +29,7 @@ use rdma_display_pipeline::{
 #[cfg(test)]
 use rdma_display_pipeline::bgra_to_nv12;
 use rdma_display_proto::{Conn, DisplayMeta};
-use pacing::{pace_window, Pace, SourcePeriod};
+use rdma_display_pacing::{pace_window, Pace, SourcePeriod};
 use rdma_display_capture::{
     CaptureEvent, CaptureSource, CaptureSync, DrmKmsSource, FrameFormat, FrameMaterializer,
     InputSink, QemuDbusInput, QemuDbusSource, ScreenSize,
@@ -42,7 +42,6 @@ mod display;
 mod gpu_power;
 mod lossy;
 mod media;
-mod pacing;
 mod signals;
 mod stream_policy;
 mod web;
@@ -1043,6 +1042,8 @@ fn run_capture(
                 web_apps,
                 app_kill_grace,
                 web_control,
+                slots,
+                mode_period_us,
             ) {
                 log::error!("[web] endpoint failed: {e:#}");
             }
