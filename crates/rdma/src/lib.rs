@@ -348,6 +348,10 @@ pub struct FrameFill {
     pub post_len: usize,
     pub mat_times: proto::MatTimes,
     pub source: Option<LocalMemorySlice>,
+    /// For pre-encoded frames: server unix µs when the coded access unit was
+    /// ready (before fill/copy/transport). `None` means the fill itself
+    /// produces the coded frame and the link stamps completion as `t1`.
+    pub ready_at_unix_us: Option<u64>,
 }
 
 impl FrameFill {
@@ -357,6 +361,7 @@ impl FrameFill {
             post_len,
             mat_times,
             source: None,
+            ready_at_unix_us: None,
         }
     }
 }
@@ -1300,8 +1305,8 @@ impl ServerLink {
         t0p: u64,
     ) -> Result<Option<u64>> {
         let slot = self.claim_free_slot_rdma()?;
-        let t1s = proto::unix_now_us(); // staging slot available
-        let slot_wait_us = t1s.saturating_sub(t0d);
+        let claim_t1s = proto::unix_now_us(); // staging slot available
+        let slot_wait_us = claim_t1s.saturating_sub(t0d);
         if slot_wait_us > 5_000 {
             // can fire every frame when the client credits lag: keep it behind -v
             log::debug!(
@@ -1343,11 +1348,17 @@ impl ServerLink {
             self.release_slot(slot);
             return Ok(None);
         }
+        let pre_timed = filled.ready_at_unix_us.is_some();
         let post_len = filled.post_len;
         let mat_times = filled.mat_times;
         let source = filled.source;
         anyhow::ensure!(post_len <= frame_bytes, "post_len {post_len} > slot {frame_bytes}");
-        let t1_unix_us = proto::unix_now_us(); // readback/materialize complete
+        // A pre-encoded frame was already captured and encoded by the shared
+        // backend: t1s is the prepare-done stamp and t1 the encoder-done stamp.
+        let t1s = if pre_timed { t0p } else { claim_t1s };
+        let t1_unix_us = filled
+            .ready_at_unix_us
+            .unwrap_or_else(proto::unix_now_us); // readback/materialize complete
         let seq = self.seq;
         let (t2_unix_us, t2c_unix_us) = {
             let Tx::Rdma {
@@ -1421,7 +1432,6 @@ impl ServerLink {
         // what paces TCP sends to the client's display — there are no staging
         // slots to gate on, unlike RDMA.
         self.wait_for_window()?;
-        let t1s = t0d; // TCP has no staging-slot credit wait of its own
         let (filled, capacity) = {
             let Tx::Tcp { slot_len, buf, .. } = &mut self.tx else {
                 unreachable!()
@@ -1435,6 +1445,7 @@ impl ServerLink {
         if !filled.changed {
             return Ok(None);
         }
+        let pre_timed = filled.ready_at_unix_us.is_some();
         let post_len = filled.post_len;
         let mat_times = filled.mat_times;
         anyhow::ensure!(post_len <= capacity, "post_len {post_len} > slot {capacity}");
@@ -1442,7 +1453,12 @@ impl ServerLink {
             filled.source.is_none(),
             "a local source MR is only valid on RDMA"
         );
-        let t1_unix_us = proto::unix_now_us();
+        // TCP has no staging-slot credit wait of its own. Pre-encoded frames
+        // keep their encoder-ready timestamp from the shared backend.
+        let t1s = if pre_timed { t0p } else { t0d };
+        let t1_unix_us = filled
+            .ready_at_unix_us
+            .unwrap_or_else(proto::unix_now_us);
         let seq = self.seq;
         let mut seal = self.video_seal.take();
         let (t2_unix_us, t2c_unix_us) = {

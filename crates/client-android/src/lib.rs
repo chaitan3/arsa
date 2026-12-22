@@ -8,6 +8,7 @@ mod client;
 mod input;
 mod jni_support;
 mod media;
+mod metrics;
 mod state;
 
 use std::path::PathBuf;

@@ -21,6 +21,7 @@ use rdma_display_codec::Codec;
 use crate::input::InputState;
 use crate::jni_support::prompt_pin;
 use crate::media::DecodeMetrics;
+use crate::metrics::AndroidMetrics;
 use crate::state::UiState;
 use crate::{audio, media};
 
@@ -40,6 +41,7 @@ struct Inner {
     ui: Mutex<UiState>,
     meta: Arc<Mutex<(u32, u32)>>,
     decode: Arc<DecodeMetrics>,
+    metrics: Arc<AndroidMetrics>,
     surface: Mutex<Option<GlobalRef>>,
     input: Mutex<Option<Arc<InputState>>>,
     session: Mutex<Option<ActiveSession>>,
@@ -59,6 +61,7 @@ impl Inner {
         ui.message = format!("{}x{} {}", tcp.meta.width, tcp.meta.height, tcp.codec.name());
         ui.width = tcp.meta.width;
         ui.height = tcp.meta.height;
+        ui.codec = tcp.codec.name().into();
         ui.fps = tcp.settings.fps;
         ui.bitrate_kbps = tcp.settings.bitrate_kbps;
         ui.frame_pacing = tcp.settings.frame_pacing.label().into();
@@ -114,12 +117,14 @@ fn spawn_session(inner: Arc<Inner>, host: String, port: u16, settings: StreamSet
         ui.app = app.clone();
         ui.width = settings.width;
         ui.height = settings.height;
+        ui.codec = "H.264".into();
         ui.fps = settings.fps;
         ui.bitrate_kbps = settings.bitrate_kbps;
         ui.frame_pacing = settings.frame_pacing.label().into();
         ui.audio = settings.audio;
     }
     inner.decode.reset();
+    inner.metrics.reset();
     let thread_inner = inner.clone();
     let join = thread::Builder::new()
         .name("arsa-connect".into())
@@ -142,7 +147,7 @@ fn spawn_session(inner: Arc<Inner>, host: String, port: u16, settings: StreamSet
                     },
                     game_source: None,
                     game_key: None,
-                    metrics: false,
+                    metrics: true,
                 };
                 let mut tcp = connect_tcp(config, prompt)?;
                 if inner.generation.load(Ordering::SeqCst) != gen {
@@ -161,6 +166,7 @@ fn spawn_session(inner: Arc<Inner>, host: String, port: u16, settings: StreamSet
                 input_state.set_sender(Some(tcp.input_sender()));
                 *inner.input.lock().unwrap() = Some(input_state.clone());
                 let stats = tcp.stats.clone();
+                let control = tcp.control_sender();
                 let mut threads = Vec::new();
 
                 let video = tcp
@@ -181,12 +187,22 @@ fn spawn_session(inner: Arc<Inner>, host: String, port: u16, settings: StreamSet
                     let height = tcp.meta.height;
                     let stats2 = stats.clone();
                     let inner3 = inner.clone();
+                    let metrics_state = inner.metrics.clone();
                     threads.push(
                         thread::Builder::new()
                             .name("arsa-decode".into())
                             .spawn(move || {
                                 let result = media::decode_loop(
-                                    vm, surface, video, stats2, decode, slot_len, width, height, stop,
+                                    vm,
+                                    surface,
+                                    video,
+                                    stats2,
+                                    decode,
+                                    metrics_state,
+                                    slot_len,
+                                    width,
+                                    height,
+                                    stop,
                                 );
                                 if let Err(e) = &result {
                                     log::error!("decode loop ended: {e:#}");
@@ -226,11 +242,17 @@ fn spawn_session(inner: Arc<Inner>, host: String, port: u16, settings: StreamSet
                         thread::Builder::new()
                             .name("arsa-events".into())
                             .spawn(move || {
+                                let mut last_ping = std::time::Instant::now()
+                                    - std::time::Duration::from_secs(10);
                                 loop {
                                     if stop.load(Ordering::SeqCst)
                                         || inner4.generation.load(Ordering::SeqCst) != gen
                                     {
                                         break;
+                                    }
+                                    if last_ping.elapsed() >= std::time::Duration::from_secs(2) {
+                                        last_ping = std::time::Instant::now();
+                                        control.ping(rdma_display_proto::unix_now_us());
                                     }
                                     let ev = match events.recv_timeout(std::time::Duration::from_millis(100)) {
                                         Ok(ev) => ev,
@@ -250,7 +272,12 @@ fn spawn_session(inner: Arc<Inner>, host: String, port: u16, settings: StreamSet
                                         ControlEvent::Rumble(r) => {
                                             log::debug!("[input] rumble {:?}", r);
                                         }
-                                        ControlEvent::Stamp(_) => {}
+                                        ControlEvent::Stamp(s) => {
+                                            inner4.metrics.on_stamp(s);
+                                        }
+                                        ControlEvent::Pong { c0, c2, .. } => {
+                                            inner4.metrics.on_pong(c0, c2);
+                                        }
                                         ControlEvent::Ended { code, reason } => {
                                             stop.store(true, Ordering::SeqCst);
                                             if inner4.generation.load(Ordering::SeqCst) == gen {
@@ -320,6 +347,7 @@ impl NativeClient {
             ui: Mutex::new(UiState::default()),
             meta: Arc::new(Mutex::new((0, 0))),
             decode: Arc::new(DecodeMetrics::default()),
+            metrics: Arc::new(AndroidMetrics::new()),
             surface: Mutex::new(None),
             input: Mutex::new(None),
             session: Mutex::new(None),
@@ -369,6 +397,15 @@ impl NativeClient {
         let decode_ms = self.inner.decode.decode_ms();
         let fps = self.inner.decode.fps();
         let frames = self.inner.decode.frames.load(Ordering::Relaxed);
+        let codec = if ui.codec.is_empty() {
+            "H.264"
+        } else {
+            ui.codec.as_str()
+        };
+        let metrics_text = self
+            .inner
+            .metrics
+            .render(stats.rx_fps, stats.rx_mbps, ui.width, ui.height, codec);
         serde_json::json!({
             "status": ui.status,
             "message": ui.message,
@@ -386,6 +423,7 @@ impl NativeClient {
             "framesDecoded": frames,
             "decodeMs": decode_ms,
             "decodeFps": fps,
+            "metricsText": metrics_text,
         })
         .to_string()
     }

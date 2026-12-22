@@ -6,7 +6,8 @@
 //! renders each decoded frame directly to the Activity's `Surface` via
 //! `ANativeWindow`.
 
-use std::collections::HashMap;
+use std::ffi::c_void;
+use std::os::raw::c_char;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,14 +15,219 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use jni::objects::GlobalRef;
 use jni::JavaVM;
-use ndk::media::media_codec::{
-    DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection,
-    MediaFormat,
-};
+use ndk::media::media_codec::MediaFormat;
 use ndk::native_window::NativeWindow;
+use ndk_sys as ffi;
 use rdma_display_client_core::platform::{VideoConfig, VideoDecoder};
 use rdma_display_client_core::tcp::{SessionStats, VideoReceiver};
 use rdma_display_codec::Codec;
+
+use crate::metrics::AndroidMetrics;
+
+#[link(name = "dl")]
+extern "C" {
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+type FrameRenderedCallback =
+    unsafe extern "C" fn(*mut ffi::AMediaCodec, *mut c_void, i64, i64);
+type SetFrameRenderedFn = unsafe extern "C" fn(
+    *mut ffi::AMediaCodec,
+    Option<FrameRenderedCallback>,
+    *mut c_void,
+) -> ffi::media_status_t;
+
+unsafe extern "C" fn frame_rendered_callback(
+    _codec: *mut ffi::AMediaCodec,
+    userdata: *mut c_void,
+    media_time_us: i64,
+    system_nano: i64,
+) {
+    if userdata.is_null() || system_nano <= 0 {
+        return;
+    }
+    // SAFETY: userdata points at the AndroidMetrics Arc kept alive by the
+    // owning NativeCodec until the callback is unregistered.
+    let metrics = &*(userdata as *const AndroidMetrics);
+    metrics.on_frame_rendered(media_time_us, (system_nano as u64) / 1000);
+}
+
+fn check_status(status: ffi::media_status_t, what: &str) -> Result<()> {
+    if status.0 == 0 {
+        Ok(())
+    } else {
+        anyhow::bail!("{what}: status {}", status.0)
+    }
+}
+
+enum OutputEvent {
+    Buffer {
+        index: usize,
+        info: ffi::AMediaCodecBufferInfo,
+    },
+    FormatChanged,
+    BuffersChanged,
+    TryAgainLater,
+}
+
+/// Minimal AMediaCodec wrapper that keeps the raw handle so the API-33
+/// frame-rendered callback can be installed via dlsym without raising the
+/// app's minSdk/link target.
+struct NativeCodec {
+    ptr: *mut ffi::AMediaCodec,
+    _metrics: Option<Arc<AndroidMetrics>>,
+    cb_fn: Option<SetFrameRenderedFn>,
+    callback_enabled: bool,
+}
+
+impl NativeCodec {
+    fn create_decoder() -> Result<Self> {
+        let mime = b"video/avc\0";
+        let ptr = unsafe { ffi::AMediaCodec_createDecoderByType(mime.as_ptr().cast()) };
+        if ptr.is_null() {
+            anyhow::bail!("MediaCodec H.264 decoder unavailable");
+        }
+        Ok(Self {
+            ptr,
+            _metrics: None,
+            cb_fn: None,
+            callback_enabled: false,
+        })
+    }
+
+    fn configure(&self, format: &MediaFormat, window: &NativeWindow) -> Result<()> {
+        let status = unsafe {
+            ffi::AMediaCodec_configure(
+                self.ptr,
+                format.as_ptr(),
+                window.ptr().as_ptr(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        check_status(status, "AMediaCodec configure")
+    }
+
+    fn start(&self) -> Result<()> {
+        check_status(unsafe { ffi::AMediaCodec_start(self.ptr) }, "AMediaCodec start")
+    }
+
+    fn stop(&self) -> Result<()> {
+        check_status(unsafe { ffi::AMediaCodec_stop(self.ptr) }, "AMediaCodec stop")
+    }
+
+    fn dequeue_input_buffer(&self, timeout: Duration) -> Result<Option<usize>> {
+        let us = timeout.as_micros().min(i64::MAX as u128) as i64;
+        let idx = unsafe { ffi::AMediaCodec_dequeueInputBuffer(self.ptr, us) };
+        if idx >= 0 {
+            Ok(Some(idx as usize))
+        } else if idx == ffi::AMEDIACODEC_INFO_TRY_AGAIN_LATER as isize {
+            Ok(None)
+        } else {
+            anyhow::bail!("AMediaCodec dequeueInputBuffer: status {idx}")
+        }
+    }
+
+    fn input_buffer_mut(&self, index: usize) -> Option<&mut [u8]> {
+        let mut size = 0usize;
+        let ptr = unsafe { ffi::AMediaCodec_getInputBuffer(self.ptr, index, &mut size) };
+        if ptr.is_null() || size == 0 {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts_mut(ptr, size) })
+    }
+
+    fn queue_input_buffer(
+        &self,
+        index: usize,
+        size: usize,
+        timestamp_us: u64,
+        flags: u32,
+    ) -> Result<()> {
+        let status = unsafe {
+            ffi::AMediaCodec_queueInputBuffer(
+                self.ptr,
+                index,
+                0,
+                size,
+                timestamp_us,
+                flags,
+            )
+        };
+        check_status(status, "AMediaCodec queueInputBuffer")
+    }
+
+    fn dequeue_output_buffer(&self, timeout: Duration) -> Result<OutputEvent> {
+        let us = timeout.as_micros().min(i64::MAX as u128) as i64;
+        let mut info: ffi::AMediaCodecBufferInfo = unsafe { std::mem::zeroed() };
+        let idx = unsafe { ffi::AMediaCodec_dequeueOutputBuffer(self.ptr, &mut info, us) };
+        if idx >= 0 {
+            Ok(OutputEvent::Buffer {
+                index: idx as usize,
+                info,
+            })
+        } else if idx == ffi::AMEDIACODEC_INFO_TRY_AGAIN_LATER as isize {
+            Ok(OutputEvent::TryAgainLater)
+        } else if idx == ffi::AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED as isize {
+            Ok(OutputEvent::FormatChanged)
+        } else if idx == ffi::AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED as isize {
+            Ok(OutputEvent::BuffersChanged)
+        } else {
+            anyhow::bail!("AMediaCodec dequeueOutputBuffer: status {idx}")
+        }
+    }
+
+    fn release_output_buffer(&self, index: usize, render: bool) -> Result<()> {
+        check_status(
+            unsafe { ffi::AMediaCodec_releaseOutputBuffer(self.ptr, index, render) },
+            "AMediaCodec releaseOutputBuffer",
+        )
+    }
+
+    fn enable_frame_rendered(&mut self, metrics: &Arc<AndroidMetrics>) -> bool {
+        let sym = unsafe {
+            dlsym(
+                libc::RTLD_DEFAULT,
+                b"AMediaCodec_setOnFrameRenderedCallback\0"
+                    .as_ptr()
+                    .cast(),
+            )
+        };
+        if sym.is_null() {
+            return false;
+        }
+        // SAFETY: the symbol is the NDK function with this exact signature on
+        // devices that expose it (Android 13+).
+        let set: SetFrameRenderedFn = unsafe { std::mem::transmute(sym) };
+        let userdata = Arc::as_ptr(metrics) as *mut c_void;
+        let status =
+            unsafe { set(self.ptr, Some(frame_rendered_callback), userdata) };
+        if status.0 != 0 {
+            log::warn!(
+                "[media] frame-rendered callback unavailable: status {}",
+                status.0
+            );
+            return false;
+        }
+        self._metrics = Some(metrics.clone());
+        self.cb_fn = Some(set);
+        self.callback_enabled = true;
+        true
+    }
+}
+
+impl Drop for NativeCodec {
+    fn drop(&mut self) {
+        if self.callback_enabled {
+            if let Some(set) = self.cb_fn.take() {
+                unsafe { set(self.ptr, None, std::ptr::null_mut()) };
+            }
+        }
+        unsafe {
+            ffi::AMediaCodec_delete(self.ptr);
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct DecodeMetrics {
@@ -48,28 +254,42 @@ impl DecodeMetrics {
 pub(crate) struct AndroidVideoDecoder {
     // Declare codec first so it is dropped before the ANativeWindow it was
     // configured with (Rust drops struct fields in declaration order).
-    codec: Option<MediaCodec>,
+    codec: Option<NativeCodec>,
     window: NativeWindow,
     slot_len: usize,
     width: u32,
     height: u32,
+    metrics: Arc<AndroidMetrics>,
+    presentation_feedback: bool,
     logged_first_input: bool,
 }
 
 impl AndroidVideoDecoder {
-    pub(crate) fn new(window: NativeWindow, slot_len: usize, width: u32, height: u32) -> Self {
+    pub(crate) fn new(
+        window: NativeWindow,
+        slot_len: usize,
+        width: u32,
+        height: u32,
+        metrics: Arc<AndroidMetrics>,
+    ) -> Self {
         Self {
             window,
             slot_len,
             width,
             height,
+            metrics,
+            presentation_feedback: false,
             codec: None,
             logged_first_input: false,
         }
     }
 
-    pub(crate) fn codec_ref(&self) -> Option<&MediaCodec> {
+    fn codec_ref(&self) -> Option<&NativeCodec> {
         self.codec.as_ref()
+    }
+
+    fn presentation_feedback(&self) -> bool {
+        self.presentation_feedback
     }
 }
 
@@ -88,18 +308,24 @@ impl VideoDecoder for AndroidVideoDecoder {
 
     fn decode(&mut self, access_unit: &[u8], timestamp_us: u64) -> Result<()> {
         if self.codec.is_none() {
-            let (codec, description) = configure_decoder(
+            let (mut codec, description) = configure_decoder(
                 &self.window,
                 access_unit,
                 self.slot_len,
                 self.width,
                 self.height,
             )?;
+            self.presentation_feedback = codec.enable_frame_rendered(&self.metrics);
             self.codec = Some(codec);
             log::info!(
-                "[media] MediaCodec H.264 {}x{} configured ({description})",
+                "[media] MediaCodec H.264 {}x{} configured ({description}){}",
                 self.width,
-                self.height
+                self.height,
+                if self.presentation_feedback {
+                    ", frame-rendered timing"
+                } else {
+                    ""
+                }
             );
         }
         let codec = self.codec.as_ref().expect("codec configured");
@@ -108,23 +334,23 @@ impl VideoDecoder for AndroidVideoDecoder {
         let mut queued = false;
         let deadline = Instant::now() + Duration::from_millis(200);
         loop {
-            match codec.dequeue_input_buffer(Duration::from_millis(2)) {
-                Ok(DequeuedInputBufferResult::Buffer(mut input)) => {
-                    let dst = input.buffer_mut();
-                    if dst.len() < data.len() {
-                        log::warn!(
-                            "[media] input buffer {} < frame {}",
-                            dst.len(),
-                            data.len()
-                        );
-                        break;
+            match codec.dequeue_input_buffer(Duration::from_millis(2))? {
+                Some(index) => {
+                    {
+                        let dst = codec
+                            .input_buffer_mut(index)
+                            .context("AMediaCodec_getInputBuffer")?;
+                        if dst.len() < data.len() {
+                            log::warn!(
+                                "[media] input buffer {} < frame {}",
+                                dst.len(),
+                                data.len()
+                            );
+                            break;
+                        }
+                        dst[..data.len()].copy_from_slice(&data);
                     }
-                    for (i, b) in data.iter().enumerate() {
-                        dst[i].write(*b);
-                    }
-                    codec
-                        .queue_input_buffer(input, 0, data.len(), timestamp_us, 0)
-                        .context("queue_input_buffer")?;
+                    codec.queue_input_buffer(index, data.len(), timestamp_us, 0)?;
                     if !self.logged_first_input {
                         self.logged_first_input = true;
                         log::info!(
@@ -136,13 +362,12 @@ impl VideoDecoder for AndroidVideoDecoder {
                     queued = true;
                     break;
                 }
-                Ok(DequeuedInputBufferResult::TryAgainLater) => {
+                None => {
                     if Instant::now() >= deadline {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                Err(e) => return Err(e).context("dequeue_input_buffer"),
             }
         }
         if !queued {
@@ -165,6 +390,7 @@ pub fn decode_loop(
     receiver: VideoReceiver,
     session_stats: Arc<SessionStats>,
     metrics: Arc<DecodeMetrics>,
+    metrics_state: Arc<AndroidMetrics>,
     slot_len: usize,
     width: u32,
     height: u32,
@@ -176,6 +402,7 @@ pub fn decode_loop(
         receiver,
         session_stats,
         metrics,
+        metrics_state,
         slot_len,
         width,
         height,
@@ -189,6 +416,7 @@ fn decode_inner(
     receiver: VideoReceiver,
     _session_stats: Arc<SessionStats>,
     metrics: Arc<DecodeMetrics>,
+    metrics_state: Arc<AndroidMetrics>,
     slot_len: usize,
     width: u32,
     height: u32,
@@ -199,18 +427,22 @@ fn decode_inner(
         NativeWindow::from_surface(env.get_raw(), surface.as_obj().as_raw())
             .context("ANativeWindow_fromSurface")?
     };
-    let mut decoder = AndroidVideoDecoder::new(window, slot_len, width, height);
+    let mut decoder = AndroidVideoDecoder::new(
+        window,
+        slot_len,
+        width,
+        height,
+        metrics_state.clone(),
+    );
     decoder.configure(&VideoConfig {
         codec: Codec::H264,
         width,
         height,
         chroma: 0,
     })?;
-    let mut in_flight: HashMap<i64, Instant> = HashMap::new();
     let mut last_stats = Instant::now();
     let mut last_pts_us: u64 = 0;
     let mut outputs_since_stats: u64 = 0;
-    let mut decode_ema_us: f64 = 0.0;
 
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -218,7 +450,13 @@ fn decode_inner(
         }
         // Drain any decoded output first so the codec can reuse buffers.
         if let Some(c) = decoder.codec_ref() {
-            drain_output(c, &mut in_flight, &metrics, &mut outputs_since_stats, &mut decode_ema_us)?;
+            drain_output(
+                c,
+                &metrics_state,
+                decoder.presentation_feedback(),
+                &metrics,
+                &mut outputs_since_stats,
+            )?;
         }
         let Some(mut frame) = receiver.recv_timeout(Duration::from_millis(50)) else {
             if receiver.is_closed() {
@@ -227,7 +465,9 @@ fn decode_inner(
             }
             continue;
         };
-        let queued_at = Instant::now();
+        let received_mono_us = monotonic_us()
+            .saturating_sub(frame.received_at.elapsed().as_micros() as u64);
+        let seq = frame.seq;
         // Keep SPS/PPS in the access unit: MediaCodec needs them when the
         // codec is configured from the first frame. The decoder strips them
         // afterwards once CSD has been set.
@@ -237,21 +477,23 @@ fn decode_inner(
         // expects, while keeping it strictly increasing for in-flight timing.
         let pts_us = monotonic_us().max(last_pts_us.saturating_add(1));
         last_pts_us = pts_us;
+        metrics_state.on_frame_input(seq, pts_us as i64, received_mono_us);
         decoder.decode(&data, pts_us)?;
-        in_flight.insert(pts_us as i64, queued_at);
         // FramePacket drops here and returns a credit to the server.
         drop(frame);
         if let Some(c) = decoder.codec_ref() {
-            drain_output(c, &mut in_flight, &metrics, &mut outputs_since_stats, &mut decode_ema_us)?;
+            drain_output(
+                c,
+                &metrics_state,
+                decoder.presentation_feedback(),
+                &metrics,
+                &mut outputs_since_stats,
+            )?;
         }
         if last_stats.elapsed() >= Duration::from_secs(1) {
             let dt = last_stats.elapsed().as_secs_f64().max(0.001);
             let fps = outputs_since_stats as f64 / dt;
             metrics.fps_x100.store((fps * 100.0) as u64, Ordering::Relaxed);
-            metrics.decode_us.store(decode_ema_us as u64, Ordering::Relaxed);
-            // Drop stale in-flight entries (frames dropped before reaching the
-            // decoder would otherwise accumulate indefinitely).
-            in_flight.retain(|_, start| start.elapsed() < Duration::from_secs(2));
             outputs_since_stats = 0;
             last_stats = Instant::now();
         }
@@ -261,59 +503,56 @@ fn decode_inner(
 }
 
 fn drain_output(
-    codec: &MediaCodec,
-    in_flight: &mut HashMap<i64, Instant>,
+    codec: &NativeCodec,
+    metrics_state: &Arc<AndroidMetrics>,
+    presentation_feedback: bool,
     metrics: &Arc<DecodeMetrics>,
     outputs: &mut u64,
-    ema_us: &mut f64,
 ) -> Result<()> {
     const BUFFER_FLAG_CODEC_CONFIG: u32 = 2;
     const BUFFER_FLAG_END_OF_STREAM: u32 = 4;
     loop {
-        match codec.dequeue_output_buffer(Duration::ZERO) {
-            Ok(DequeuedOutputBufferInfoResult::Buffer(buf)) => {
-                let info = *buf.info();
-                let flags = info.flags();
+        match codec.dequeue_output_buffer(Duration::ZERO)? {
+            OutputEvent::Buffer { index, info } => {
+                let flags = info.flags;
                 let config = flags & BUFFER_FLAG_CODEC_CONFIG != 0;
-                let empty_eos =
-                    flags & BUFFER_FLAG_END_OF_STREAM != 0 && info.size() == 0;
+                let empty_eos = flags & BUFFER_FLAG_END_OF_STREAM != 0 && info.size == 0;
                 // Surface decoders may report size 0 for valid frames; render
                 // every real frame, not only buffers with a non-zero byte size.
                 if !config && !empty_eos {
-                    let ts = info.presentation_time_us();
-                    if let Some(start) = in_flight.remove(&ts) {
-                        let us = start.elapsed().as_micros() as f64;
-                        *ema_us = if *ema_us == 0.0 {
-                            us
-                        } else {
-                            *ema_us * 0.9 + us * 0.1
-                        };
-                    }
+                    let ts = info.presentationTimeUs;
+                    let decoded_mono_us = monotonic_us();
+                    metrics_state.on_frame_decoded(ts, decoded_mono_us);
                     codec
-                        .release_output_buffer(buf, true)
+                        .release_output_buffer(index, true)
                         .context("release_output_buffer")?;
+                    if !presentation_feedback {
+                        // Older devices with no frame-rendered callback: the
+                        // release call is the closest available presentation
+                        // submission point.
+                        metrics_state.on_frame_rendered(ts, monotonic_us());
+                    }
                     *outputs += 1;
                     let total = metrics.frames.fetch_add(1, Ordering::Relaxed);
                     if total == 0 {
                         log::info!(
                             "[media] first decoded frame released to surface (size {} B, flags {:#x}, pts {} us)",
-                            info.size(),
+                            info.size,
                             flags,
                             ts
                         );
                     }
                 } else {
                     codec
-                        .release_output_buffer(buf, false)
+                        .release_output_buffer(index, false)
                         .context("release empty output")?;
                 }
             }
-            Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {
+            OutputEvent::FormatChanged => {
                 log::info!("[media] MediaCodec output format changed");
             }
-            Ok(DequeuedOutputBufferInfoResult::OutputBuffersChanged) => {}
-            Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => break,
-            Err(e) => return Err(e).context("dequeue_output_buffer"),
+            OutputEvent::BuffersChanged => {}
+            OutputEvent::TryAgainLater => break,
         }
     }
     Ok(())
@@ -325,7 +564,7 @@ fn configure_decoder(
     slot_len: usize,
     width: u32,
     height: u32,
-) -> Result<(MediaCodec, String)> {
+) -> Result<(NativeCodec, String)> {
     let nals = annexb_nals(first);
     let sps = nals
         .iter()
@@ -373,12 +612,10 @@ fn configure_decoder(
     let mut last_err: Option<anyhow::Error> = None;
     for (i, option) in attempts.iter().copied().enumerate() {
         let format = base_format(option);
-        let Some(codec) = MediaCodec::from_decoder_type("video/avc") else {
-            anyhow::bail!("MediaCodec H.264 decoder unavailable");
-        };
+        let codec = NativeCodec::create_decoder()?;
         let result = (|| -> Result<()> {
             codec
-                .configure(&format, Some(window), MediaCodecDirection::Decoder)
+                .configure(&format, window)
                 .context("MediaCodec configure")?;
             codec.start().context("MediaCodec start")
         })();

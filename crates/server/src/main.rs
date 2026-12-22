@@ -2116,7 +2116,7 @@ fn run_capture(
                 let sets = &packet.parameter_sets;
                 let coded = &packet.data;
                 let total = sets.len() + coded.len();
-                let t = rdma_display_proto::unix_now_us();
+                let timing = packet.timing;
                 if let Err(e) = link.send_frame_checked(
                     |_slot, mem| {
                         let rdma_display_rdma::SlotMem::Host(dst) = mem else {
@@ -2125,15 +2125,17 @@ fn run_capture(
                         ensure!(total <= dst.len(), "video packet exceeds slot");
                         dst[..sets.len()].copy_from_slice(sets);
                         dst[sets.len()..total].copy_from_slice(coded);
-                        Ok(rdma_display_rdma::FrameFill::host(
+                        let mut fill = rdma_display_rdma::FrameFill::host(
                             true,
                             total,
                             rdma_display_proto::MatTimes::ZERO,
-                        ))
+                        );
+                        fill.ready_at_unix_us = Some(timing.t1_unix_us);
+                        Ok(fill)
                     },
-                    t,
-                    t,
-                    t,
+                    timing.t0_unix_us,
+                    timing.t0p_unix_us,
+                    timing.t0p_unix_us,
                 ) {
                     log::warn!("[server] video session send failed: {e:#}");
                     session = None;
@@ -2344,6 +2346,7 @@ fn run_capture(
                                 post_len: n,
                                 mat_times: rdma_display_proto::MatTimes::ZERO,
                                 source: Some(src),
+                                ready_at_unix_us: None,
                             });
                         }
                         let out = match mem {
@@ -2362,6 +2365,7 @@ fn run_capture(
                                     post_len: n,
                                     mat_times: t,
                                     source: None,
+                                    ready_at_unix_us: None,
                                 });
                             }
                         };
@@ -2374,6 +2378,7 @@ fn run_capture(
                                 post_len: n,
                                 mat_times: t,
                                 source: None,
+                                ready_at_unix_us: None,
                             });
                         }
                         let (changed, t) = mat.copy_frame(out)?;

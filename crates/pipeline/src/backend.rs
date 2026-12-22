@@ -23,6 +23,27 @@ use rdma_display_proto::InputEvent;
 use crate::gpu::Gpu;
 use crate::session::VideoSession;
 
+/// Server-side timestamps (unix µs) for one encoded frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoTiming {
+    /// Capture event latched.
+    pub t0_unix_us: u64,
+    /// Capture/prepare finished; encoder starts.
+    pub t0p_unix_us: u64,
+    /// Encoder finished and the coded access unit is ready.
+    pub t1_unix_us: u64,
+}
+
+impl VideoTiming {
+    pub fn capture_us(&self) -> u64 {
+        self.t0p_unix_us.saturating_sub(self.t0_unix_us)
+    }
+
+    pub fn encode_us(&self) -> u64 {
+        self.t1_unix_us.saturating_sub(self.t0p_unix_us)
+    }
+}
+
 /// One encoded video access unit ready for a transport.
 pub struct EncodedVideo {
     /// Codec id from `rdma-display-codec`.
@@ -35,6 +56,8 @@ pub struct EncodedVideo {
     pub timestamp_us: u64,
     pub width: u32,
     pub height: u32,
+    /// Per-frame server timing for the unified metrics panel.
+    pub timing: VideoTiming,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

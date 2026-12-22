@@ -538,13 +538,14 @@ fn main() -> Result<()> {
                             >= metrics::REFRESH_MS
                         {
                             last_overlay = Instant::now();
-                            m.refresh().map(|text| {
-                                (
-                                    metrics::rasterize(&text),
-                                    metrics::OVERLAY_W,
-                                    metrics::OVERLAY_H,
-                                )
-                            })
+                            m.refresh_overlay(link.meta.width, link.meta.height, link.codec.name())
+                                .map(|text| {
+                                    (
+                                        metrics::rasterize(&text),
+                                        metrics::OVERLAY_W,
+                                        metrics::OVERLAY_H,
+                                    )
+                                })
                         } else {
                             None
                         }
@@ -815,11 +816,10 @@ fn main() -> Result<()> {
                 if m.maybe_ping() {
                     link.send_ping()?;
                 }
-                if presenter.is_none() {
-                    eprintln!("[metrics]\n{}", metrics::stderr_line(m));
-                } else {
-                    eprintln!("[metrics]\n{}", metrics::snapshot(m));
-                }
+                // The 5 s stderr dump keeps the full detailed breakdown,
+                // including audio e2e/A-V; the visible overlay is the compact
+                // unified summary shared with web and Android.
+                eprintln!("[metrics]\n{}", metrics::stderr_line(m));
             }
             last_report = Instant::now();
         }

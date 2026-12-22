@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use rdma_display_proto::{InputEvent, Message};
 
+use crate::metrics::ThroughputWindow;
+
 const SLOT_POOL_SIZE: usize = 2;
 const AUDIO_QUEUE_DEPTH: usize = 32;
 
@@ -18,6 +20,7 @@ pub struct SessionStats {
     frames_received: AtomicU64,
     frames_dropped: AtomicU64,
     bytes_received: AtomicU64,
+    throughput: Mutex<ThroughputWindow>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -25,21 +28,33 @@ pub struct StatsSnapshot {
     pub frames_received: u64,
     pub frames_dropped: u64,
     pub bytes_received: u64,
+    pub rx_fps: f64,
+    pub rx_mbps: f64,
 }
 
 impl SessionStats {
     pub(super) fn add_frame(&self, bytes: usize) {
         self.frames_received.fetch_add(1, Ordering::Relaxed);
         self.bytes_received.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.throughput
+            .lock()
+            .unwrap()
+            .note(bytes, Instant::now());
     }
     pub(super) fn add_dropped(&self, n: u64) {
         self.frames_dropped.fetch_add(n, Ordering::Relaxed);
     }
+    pub fn throughput(&self) -> (f64, f64) {
+        self.throughput.lock().unwrap().snapshot(Instant::now())
+    }
     pub fn snapshot(&self) -> StatsSnapshot {
+        let (rx_fps, rx_mbps) = self.throughput();
         StatsSnapshot {
             frames_received: self.frames_received.load(Ordering::Relaxed),
             frames_dropped: self.frames_dropped.load(Ordering::Relaxed),
             bytes_received: self.bytes_received.load(Ordering::Relaxed),
+            rx_fps,
+            rx_mbps,
         }
     }
 }
@@ -55,6 +70,9 @@ impl ControlSender {
     }
     pub fn credit(&self) -> bool {
         self.send(Message::Credit(0))
+    }
+    pub fn ping(&self, c0: u64) -> bool {
+        self.send(Message::Ping(c0))
     }
 }
 

@@ -457,11 +457,13 @@ close, so a browser disconnect cannot leave a key stuck in `uinput`.
 Metrics, Audio, and End. `Ctrl+Alt+G/F/M/A/Q` mirror those actions;
 `Ctrl+Alt+G` matches the native capture shortcut. `Esc` remains
 browser-controlled (it releases pointer lock and may exit fullscreen). The
-metrics panel is client-side only: resolution/codec, output FPS, decode time,
-`VideoDecoder.decodeQueueSize`, received bitrate, frame count, audio state, and
-WebSocket buffering. Its decode figure starts at `decode()` and ends after
-`drawImage()`, so it includes the decoder queue and main-thread draw and is not
-comparable to the native server-pipeline stamps in §1 of `DEBUG.md`.
+metrics panel uses the unified summary shared with native and Android:
+resolution/codec, received FPS and bandwidth, then median Capture, Encoder,
+Network, Decode, Presentation, and End-to-end (with p95). The server includes
+per-frame capture/encode durations in each binary frame header; Network is the
+WebSocket ping round-trip estimate (`RTT/2`), Decode runs from frame receipt to
+WebCodecs output, and Presentation from output until the next animation frame
+paints the canvas. See §1 of `DEBUG.md` for the shared definitions.
 
 Browsers differ substantially here: Chrome/Chromium is the recommended web
 client; Firefox works but may use a slower WebCodecs H.264 path (measured
@@ -846,11 +848,15 @@ The Android client is a native Rust client with a thin Kotlin shell:
 
 - `crates/client-core` is shared by `arsa-client` and Android. It owns the
   Moonlight-style `StreamSettings` (resolution, FPS, target bitrate, frame
-  pacing, audio), auth preamble wrapper, and the portable authenticated TCP
+  pacing, audio), auth preamble wrapper, the portable authenticated TCP
   session (control handshake, video/audio/input streams, credits, latest-wins
-  video queue, audio packet queue). The Linux client uses the shared auth and
-  stream-settings pieces while retaining its Wayland/Vulkan/RDMA adapters; the
-  Android adapter uses the shared TCP session.
+  video queue, audio packet queue), and the shared unified metrics model
+  (`MetricsWindow`, `StageSample`, `MetricsReport` renderer, trailing-second
+  throughput). The Linux client uses the shared auth, stream-settings and
+  overlay-render pieces while retaining its Wayland/Vulkan/RDMA adapters; the
+  Android adapter uses the shared TCP session and metrics renderer. All three
+  clients show the same panel: resolution/codec, FPS, bandwidth, Capture,
+  Encoder, Network, Decode, Presentation, and End-to-end (median + p95).
 - `crates/client-android` is a Rust `cdylib` with JNI entry points and NDK
   adapters: `AMediaCodec` H.264 decode straight to an `ANativeWindow`
   (`SurfaceView`), AAudio low-latency PCM playback, Android input/gamepad

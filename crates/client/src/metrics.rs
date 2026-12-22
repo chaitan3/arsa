@@ -66,6 +66,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use rdma_display_audio::stats::AudioStats;
+use rdma_display_client_core::metrics::{MetricsWindow, StageSample, ThroughputWindow};
 use rdma_display_proto::{FrameStamp, MatKind, MAT_STAGES};
 use rdma_display_rdma::ControlEvent;
 
@@ -80,10 +81,12 @@ const PRES_ZERO_COPY: u32 = 0x8;
 /// old UI in each dimension), `COLS` columns, `LINES` lines.
 const FONT_SCALE: usize = 2;
 const COLS: usize = 50;
-/// 13 video/session lines + 3 audio lines (e2e + xfer/ring/sink + av).
+/// 13 video/session lines + 3 audio lines (detailed stderr diagnostics).
 const LINES: usize = 16;
+/// The user-facing overlay uses the 7-line unified summary.
+const OVERLAY_LINES: usize = 8;
 pub const OVERLAY_W: u32 = ((COLS * 8 + 8) * FONT_SCALE) as u32;
-pub const OVERLAY_H: u32 = ((LINES * 8 + 8) * FONT_SCALE) as u32;
+pub const OVERLAY_H: u32 = ((OVERLAY_LINES * 8 + 8) * FONT_SCALE) as u32;
 /// Milliseconds between overlay text refreshes.
 pub const REFRESH_MS: u64 = 250;
 /// Seconds between clock-sync pings.
@@ -104,6 +107,7 @@ struct Sample {
     mat_us: [u64; MAT_STAGES],
     post: u64,  // t2 - t1    WQE build + post
     xfer: u64,  // t2c - t2   RDMA WRITE as the sender saw it
+    net: u64,   // TCP one-way estimate (0 for RDMA)
     // --- client-side durations (same host, exact) ------------------------
     t5: u64,    // swap return (client clock; anchor for `disp`)
     upl: u64,   // t4 - t3    upload call
@@ -112,6 +116,18 @@ struct Sample {
     // --- clock-free end to end -------------------------------------------
     e2e: u64, // (t2c - t0) + (client_end - t3) + net (TCP one-way)
     fb_id: Option<u64>,
+}
+
+fn unified_sample(s: &Sample) -> StageSample {
+    StageSample {
+        id: s.seq,
+        capture_us: s.q.saturating_add(s.prep),
+        encoder_us: s.sw.saturating_add(s.mat),
+        network_us: s.post.saturating_add(s.xfer).saturating_add(s.net),
+        decode_us: s.upl,
+        presentation_us: s.pres.saturating_add(s.disp),
+        end_to_end_us: s.e2e,
+    }
 }
 
 /// One presented frame whose server stamp has not arrived yet.
@@ -158,6 +174,10 @@ pub struct Metrics {
     refresh_min: u32,
     refresh_max: u32,
     text: String,
+    /// User-facing unified summary (same layout as web and Android).
+    unified: MetricsWindow,
+    throughput: ThroughputWindow,
+    overlay_text: String,
 }
 
 struct ClockSync {
@@ -221,6 +241,9 @@ impl Metrics {
             refresh_min: u32::MAX,
             refresh_max: 0,
             text: String::new(),
+            unified: MetricsWindow::new(),
+            throughput: ThroughputWindow::default(),
+            overlay_text: String::new(),
         }
     }
 
@@ -242,6 +265,20 @@ impl Metrics {
     /// frames count too: they crossed the wire even though they weren't shown.
     pub fn add_rx_bytes(&mut self, bytes: usize) {
         self.rx_bytes_since_refresh = self.rx_bytes_since_refresh.saturating_add(bytes as u64);
+        self.throughput.note(bytes, std::time::Instant::now());
+    }
+
+    /// Recompute the unified user-facing overlay (same info as web/Android):
+    /// resolution/codec, fps, bandwidth, stage medians and end-to-end p95.
+    pub fn refresh_overlay(&mut self, width: u32, height: u32, codec: &str) -> Option<String> {
+        let (fps, mbps) = self.throughput.snapshot(std::time::Instant::now());
+        let text = self.unified.render(fps, mbps, width, height, codec);
+        if text != self.overlay_text {
+            self.overlay_text = text.clone();
+            Some(text)
+        } else {
+            None
+        }
     }
 
     /// Tell the overlay whether wp_presentation is bound, so the `display`
@@ -334,8 +371,14 @@ impl Metrics {
             l.presented = Some(unix_us);
             return;
         }
-        if let Some(s) = self.samples.iter_mut().find(|s| s.fb_id == Some(fb_id)) {
+        let updated = if let Some(s) = self.samples.iter_mut().find(|s| s.fb_id == Some(fb_id)) {
             set_disp(s, unix_us);
+            Some(unified_sample(s))
+        } else {
+            None
+        };
+        if let Some(u) = updated {
+            self.unified.update(u.id, u);
             return;
         }
         if self.presented.len() >= PENDING_CAP {
@@ -390,6 +433,7 @@ impl Metrics {
                 upl,
                 pres,
                 disp,
+                net,
                 e2e,
                 fb_id: front.fb_id,
             };
@@ -401,6 +445,7 @@ impl Metrics {
                 self.samples.pop_front();
             }
             self.samples.push_back(sample);
+            self.unified.push(unified_sample(&sample));
             if sample.e2e > SPIKE_E2E_US {
                 eprintln!(
                     "[metrics-spike] seq={} end-to-end {:.2} ms | queue {:.2} prep {:.2} slot {:.2} material {:.2} ({}) | post {:.2} transfer {:.2} | upload {:.2} present {:.2} display {:.2}",
@@ -685,12 +730,6 @@ pub fn stderr_line(m: &mut Metrics) -> String {
     m.refresh().unwrap_or_else(|| m.text.clone())
 }
 
-/// Current overlay text without forcing a refresh (presenter mode: the
-/// overlay owns the refresh cadence; the 5s stderr dump just snapshots it).
-pub fn snapshot(m: &Metrics) -> &str {
-    &m.text
-}
-
 // ---------------------------------------------------------------------------
 // 8x8 bitmap font rasterizer (font8x8, public domain, dhepper/font8x8)
 // ---------------------------------------------------------------------------
@@ -710,7 +749,7 @@ pub fn rasterize(text: &str) -> Vec<u8> {
         px[3] = 150;
     }
     let s = FONT_SCALE;
-    for (row, line) in text.split('\n').take(LINES).enumerate() {
+    for (row, line) in text.split('\n').take(OVERLAY_LINES).enumerate() {
         for (col, ch) in line.chars().take(COLS).enumerate() {
             let glyph = &FONT8X8[(ch as usize).min(127)];
             let ox = (4 + col * 8) * s;
@@ -958,6 +997,32 @@ mod tests {
         let s = m.samples.front().unwrap();
         assert_eq!(s.disp, 0);
         assert_eq!(s.e2e, SERVER + CLIENT);
+    }
+
+    /// The visible overlay uses the same friendly summary as web/Android.
+    #[test]
+    fn unified_overlay_shows_friendly_stages() {
+        let mut m = Metrics::new();
+        m.add_rx_bytes(1500);
+        m.record(1, 10_000, 10_200, 10_500, Some(7));
+        m.on_control(ControlEvent::Stamp(stamp(1)));
+        let t = m
+            .refresh_overlay(1920, 1080, "H.264")
+            .expect("first overlay render");
+        let lines: Vec<&str> = t.split('\n').collect();
+        assert_eq!(lines.len(), 7);
+        assert!(lines[0].starts_with("1920x1080 H.264"), "{t}");
+        for (label, line) in [
+            ("Capture", lines[1]),
+            ("Encoder", lines[2]),
+            ("Network", lines[3]),
+            ("Decode", lines[4]),
+            ("Presentation", lines[5]),
+            ("End-to-end", lines[6]),
+        ] {
+            assert!(line.starts_with(label), "missing {label} in:\n{t}");
+            assert!(line.contains(" ms"), "no ms value for {label} in:\n{t}");
+        }
     }
 
     /// Every rendered line must fit the overlay grid, or the UI truncates.

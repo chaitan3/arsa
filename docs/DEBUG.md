@@ -5,6 +5,41 @@ For design and architecture see [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ## 1. Metrics model
 
+### Unified user-facing panel
+
+Native (`--metrics` overlay), web (Metrics button / `Ctrl+Alt+M`), and Android
+(always shown while connected) render the same seven-line summary:
+
+```
+1920x1080 H.264  60.0 fps  12.4 Mbps
+Capture        1.8 ms
+Encoder        3.2 ms
+Network        2.4 ms
+Decode         4.1 ms
+Presentation   5.3 ms
+End-to-end    16.8 ms  p95 24.0 ms
+```
+
+The header shows the negotiated resolution/codec plus received FPS and coded
+bandwidth over a trailing one-second window. Stage rows are medians over the
+last 64 frames; End-to-end also shows its p95. For each frame the five stages
+sum to End-to-end:
+
+- **Capture** — server capture queue/import until ready to encode.
+- **Encoder** — server H.264/encoder work until the coded access unit is ready.
+- **Network** — server send/transport overhead plus wire transit (for TCP and
+  web, the ping/pong min-RTT one-way estimate).
+- **Decode** — client receive until decoded output is ready.
+- **Presentation** — decoded output until presented/on-screen (native uses
+  `upload`/`present`/`display`; web measures to the next animation frame;
+  Android uses MediaCodec's API-33 frame-rendered callback when available).
+
+The native `--metrics` 5 s `[metrics]` stderr dump still contains the full
+detailed breakdown below (including audio e2e and A/V offset); the web and
+Android panels intentionally show only the shared summary.
+
+### Native detailed model
+
 Every stage is a difference of stamps taken on **one host**, so no number
 depends on the two clocks agreeing. The absolute unix stamps travel on the wire
 (`Stamp`) only so the client can choose which pairs to subtract; `Ping`/`Pong`
@@ -87,24 +122,22 @@ shows the adaptive target as `jit` and the delay as `align`.
 
 ### Browser metrics (`--web`)
 
-The browser overlay is a **separate, client-side measurement**; it does not use
-the native `Stamp`/`Ping` pipeline and cannot be compared stage-for-stage with
-the table above. It shows:
+The browser renders the same unified panel (`crates/server/src/web.rs` mirrors
+the shared formatter). Server `EncodedVideo` timing supplies per-frame
+`capture_us` (capture event → prepared) and `encode_us` (prepared → coded AU
+ready) in the binary frame header (bytes 9..17). The browser measures:
 
-- resolution and WebCodecs codec string;
-- output FPS (decoded frames emitted in the last 500 ms);
-- `decode` = local time from `VideoDecoder.decode()` submission until after
-  `canvas.drawImage(frame)` returns, EMA-smoothed;
-- `queue` = `VideoDecoder.decodeQueueSize`;
-- receive bitrate from WebSocket bytes, total output frames, `AudioContext`
-  state/mute, and `WebSocket.bufferedAmount`.
+- **Decode** = frame arrival in the WebSocket handler until the WebCodecs
+  output callback (includes decoder queueing; the `drawImage` is immediate);
+- **Presentation** = output callback until the next `requestAnimationFrame`
+  paints the canvas;
+- **Network** = minimum WebSocket ping/pong RTT / 2 (JSON `{t:"ping",c}` →
+  `{type:"pong",c}`, pings every 2 s);
+- **FPS/bandwidth** = trailing one-second received video frames/coded bytes.
 
-The decode figure therefore includes the decoder's queueing and the main-thread
-canvas draw. It is useful for browser-to-browser comparisons but not for
-comparing against the native 5–15 ms Vulkan path. The browser also receives the
-server capture timestamp in the binary frame header, but currently uses local
-`performance.now()` for the WebCodecs chunk timestamp; audio is ring-buffer
-paced rather than scheduled against the server clock.
+Stage medians use the last 64 frames and End-to-end adds p95. The server
+capture/encode values are exact same-host durations; the Network figure carries
+the usual ±RTT/2 estimate error.
 
 ## 2. Overlays, logs, and diagnostics
 
@@ -115,11 +148,12 @@ user-facing lines — init, connection/disconnect, and feature-disabling failure
 `RUST_LOG=rdma_display_capture=debug`. Output format is `[LEVEL] message` (the
 `[tag]` prefix is kept inside the message).
 
-- **`--metrics`** (client): per-stage video latency overlay + clock-sync pings,
-  plus the audio e2e split (xfer/ring/sink) and A/V offset.
-- **Browser overlay** (`--web`): client-only FPS/decode/queue/bitrate/audio/WS
-  buffering; enabled with the Metrics button or `Ctrl+Alt+M`. See the Browser
-  metrics subsection above.
+- **`--metrics`** (client): unified friendly latency overlay (resolution/codec,
+  FPS, bandwidth, Capture/Encoder/Network/Decode/Presentation/End-to-end) plus
+  clock-sync pings; the 5 s `[metrics]` stderr dump keeps the detailed stage
+  breakdown and audio e2e/A-V offset.
+- **Browser overlay** (`--web`): the same unified panel, enabled with the
+  Metrics button or `Ctrl+Alt+M`. See the Browser metrics subsection above.
 - **`--idle-metrics N`** (server): log RSS/CPU/threads every N seconds.
 - **`--input-test`** (server): synthesize a test input sequence.
 - Lossy decode planes are sampled directly on the client Vulkan device; the old dma-buf import diagnostics and CPU fallback switch no longer apply.

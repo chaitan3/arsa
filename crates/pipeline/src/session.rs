@@ -11,7 +11,7 @@ use rdma_display_capture::{CaptureEvent, CaptureSource, ScreenSize};
 use rdma_display_codec::Codec;
 use rdma_display_lifecycle::{Running, Stop};
 
-use crate::backend::EncodedVideo;
+use crate::backend::{EncodedVideo, VideoTiming};
 use crate::gpu::{Gpu, SharedStaging};
 use crate::FrameCodec;
 
@@ -64,12 +64,17 @@ impl VideoSession {
             if self.stop.stopped() {
                 return Ok(None);
             }
-            let (d, t0_unix_us) = match self.rx.recv_timeout(Duration::from_millis(20)) {
+            let (d, capture_t0) = match self.rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(CaptureEvent::Scanout(d, t0)) => (d, t0),
                 Ok(CaptureEvent::Disabled) => continue,
                 Ok(_) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+            };
+            let mut t0_unix_us = if capture_t0 == 0 {
+                rdma_display_proto::unix_now_us()
+            } else {
+                capture_t0
             };
             if self.stream.fps > 0 {
                 let period = Duration::from_secs_f64(1.0 / self.stream.fps as f64);
@@ -99,25 +104,34 @@ impl VideoSession {
                 )?;
                 self.geometry = Some(key);
             }
+            let picked = rdma_display_proto::unix_now_us();
+            if t0_unix_us == 0 || picked.saturating_sub(t0_unix_us) > 1_000_000 {
+                t0_unix_us = picked;
+            }
             self.fc.set_scanout(&d)?;
+            let t0p_unix_us = rdma_display_proto::unix_now_us();
             let (_, n, _) = self.fc.encode_scanout(0, &mut self.out)?;
             if n == 0 {
                 continue;
             }
-            self.screen.set(f.width, f.height);
+            let coded = self.out[..n].to_vec();
+            let t1_unix_us = rdma_display_proto::unix_now_us();
+            let (width, height) = (f.width, f.height);
+            self.screen.set(width, height);
             self.last_output = Some(Instant::now());
             return Ok(Some(EncodedVideo {
                 codec: self.codec.id(),
-                data: self.out[..n].to_vec(),
+                data: coded,
                 parameter_sets: self.fc.video_parameter_sets().unwrap_or_default(),
                 keyframe: true,
-                timestamp_us: if t0_unix_us == 0 {
-                    rdma_display_proto::unix_now_us()
-                } else {
-                    t0_unix_us
+                timestamp_us: t0_unix_us,
+                width,
+                height,
+                timing: VideoTiming {
+                    t0_unix_us,
+                    t0p_unix_us,
+                    t1_unix_us,
                 },
-                width: f.width,
-                height: f.height,
             }));
         }
     }

@@ -60,6 +60,9 @@ pub enum ControlEvent {
     Meta(rdma_display_proto::DisplayMeta),
     Rumble(Rumble),
     Stamp(rdma_display_proto::FrameStamp),
+    /// c0 = client time when the ping was sent, s1 = server reply time,
+    /// c2 = client time when the pong was received by the reader thread.
+    Pong { c0: u64, s1: u64, c2: u64 },
     Ended { code: Option<u32>, reason: String },
 }
 
@@ -100,6 +103,9 @@ impl TcpSession {
     }
     pub fn control_sender(&self) -> ControlSender {
         self.control.clone()
+    }
+    pub fn send_ping(&self) -> bool {
+        self.control.ping(rdma_display_proto::unix_now_us())
     }
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
@@ -296,6 +302,13 @@ where
                             }
                             Ok(Message::Stamp(s)) if metrics => {
                                 let _ = event_tx.send(ControlEvent::Stamp(s));
+                            }
+                            Ok(Message::Pong(c0, s1)) if metrics => {
+                                let _ = event_tx.send(ControlEvent::Pong {
+                                    c0,
+                                    s1,
+                                    c2: rdma_display_proto::unix_now_us(),
+                                });
                             }
                             Ok(Message::Bye(code)) => {
                                 closed.store(true, Ordering::SeqCst);

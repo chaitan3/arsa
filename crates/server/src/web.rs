@@ -684,10 +684,14 @@ fn handle_http(
     };
 
     let closed = Arc::new(AtomicBool::new(false));
+    let (pong_tx, pong_rx) = mpsc::channel::<u64>();
     if let Ok(mut reader) = stream.try_clone() {
         let input = lease.input_sender();
         let closed = closed.clone();
-        std::thread::spawn(move || read_client_frames(&mut reader, input, closed));
+        let pong_tx = pong_tx.clone();
+        std::thread::spawn(move || {
+            read_client_frames(&mut reader, input, closed, pong_tx)
+        });
     }
 
     // The backend starts encoding immediately on acquire; wait for the first
@@ -701,6 +705,7 @@ fn handle_http(
         if closed.load(Ordering::SeqCst) {
             return Ok(());
         }
+        send_pongs(stream, &pong_rx)?;
         if let Some(frame) = lease.wait_video(0, Duration::from_millis(100)) {
             break frame;
         }
@@ -732,6 +737,9 @@ fn handle_http(
         if closed.load(Ordering::SeqCst) {
             return Ok(());
         }
+        // Answer metrics pings promptly; the short video wait below keeps the
+        // RTT estimate free of avoidable server-loop delay.
+        send_pongs(stream, &pong_rx)?;
         let writable = websocket_writable(stream);
         if writable {
             if let Some(pcm) = audio.as_ref().and_then(drain_audio) {
@@ -740,7 +748,7 @@ fn handle_http(
                 }
             }
         }
-        if let Some((seq, packet)) = lease.wait_video(last_seq, Duration::from_millis(20)) {
+        if let Some((seq, packet)) = lease.wait_video(last_seq, Duration::from_millis(2)) {
             // Always advance: a frame skipped because the socket is not
             // writable is stale and must be dropped, not queued.
             last_seq = seq;
@@ -780,6 +788,19 @@ fn send_config(stream: &mut TcpStream, config: &WebConfig, audio: bool) -> std::
         "audio": if audio { serde_json::json!({"rate": rdma_display_audio::wire::RATE, "channels": rdma_display_audio::wire::CHANNELS}) } else { serde_json::Value::Null },
     });
     send_ws(stream, 1, json.to_string().as_bytes())
+}
+
+/// Answer browser metrics clock-sync pings (client timestamp echoed back).
+fn send_pongs(stream: &mut TcpStream, rx: &mpsc::Receiver<u64>) -> std::io::Result<()> {
+    while let Ok(c0) = rx.try_recv() {
+        let json = serde_json::json!({
+            "type": "pong",
+            "c": c0,
+            "s": rdma_display_proto::unix_now_us(),
+        });
+        send_ws(stream, 1, json.to_string().as_bytes())?;
+    }
+    Ok(())
 }
 
 fn send_ws_error(stream: &mut TcpStream, message: &str) -> std::io::Result<()> {
@@ -1071,9 +1092,14 @@ fn send_video(
     packet: &rdma_display_pipeline::EncodedVideo,
 ) -> std::io::Result<()> {
     let avcc = annexb_to_avcc(&packet.data);
-    let mut frame = Vec::with_capacity(9 + avcc.len());
+    let capture_us = packet.timing.capture_us().min(u32::MAX as u64) as u32;
+    let encode_us = packet.timing.encode_us().min(u32::MAX as u64) as u32;
+    // [kind=0][capture timestamp u64][capture_us u32][encode_us u32][avcc...]
+    let mut frame = Vec::with_capacity(17 + avcc.len());
     frame.push(0);
     frame.extend_from_slice(&packet.timestamp_us.to_le_bytes());
+    frame.extend_from_slice(&capture_us.to_le_bytes());
+    frame.extend_from_slice(&encode_us.to_le_bytes());
     frame.extend_from_slice(&avcc);
     send_ws(stream, 2, &frame)
 }
@@ -1120,6 +1146,7 @@ fn read_client_frames(
     stream: &mut TcpStream,
     input: Option<mpsc::Sender<InputEvent>>,
     closed: Arc<AtomicBool>,
+    pong_tx: mpsc::Sender<u64>,
 ) {
     let mut state = WebInputState {
         input,
@@ -1170,6 +1197,14 @@ fn read_client_frames(
             return;
         }
         if opcode == 1 {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&p) {
+                if v.get("t").and_then(|v| v.as_str()) == Some("ping") {
+                    if let Some(c) = v.get("c").and_then(|v| v.as_u64()) {
+                        let _ = pong_tx.send(c);
+                    }
+                    continue;
+                }
+            }
             match parse_input_json(&p) {
                 Ok(Some(ev)) => state.apply(ev),
                 Ok(None) => {}
@@ -1660,7 +1695,11 @@ if(appName){document.title='arsa web — '+appName;s.textContent='launching '+ap
 const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+(launchInfo?'/ws':'/ws'+location.search));
 ws.binaryType='arraybuffer';
 let dec=null,cfg=null,audioCtx=null,audioNode=null,gainNode=null,audioPending=[],muted=false,metricsOn=false,ended=false,captureOn=false,lastError='';
-let framesTotal=0,statFrames=0,statBytes=0,lastStats=performance.now(),fps=0,rxKbps=0,decodeMs=0,statusTimer=0;
+let statusTimer=0;
+const MT={samples:[],rx:[],rtt:[],pending:new Map(),lastPts:0,pingTimer:0};
+function mtMedian(a){if(!a.length)return null;a.sort((x,y)=>x-y);return a[a.length>>1]}
+function mtP95(a){if(!a.length)return null;a.sort((x,y)=>x-y);return a[Math.min(a.length-1,Math.floor(a.length*95/100))]}
+function mtStage(label,v){return label.padEnd(12)+(v==null?'      n/a':v.toFixed(1).padStart(6)+' ms')}
 function status(text,sticky=false,err=false){
  s.textContent=text;s.classList.toggle('err',!!err);s.classList.add('show');
  clearTimeout(statusTimer);if(!sticky)statusTimer=setTimeout(()=>s.classList.remove('show'),2400);
@@ -1817,12 +1856,29 @@ function playAudio(data,stamp){
 }
 function updateMetrics(){
  if(!metricsOn){m.classList.remove('show');return}
- const now=performance.now(),dt=(now-lastStats)/1000;
- if(dt>0){fps=statFrames/dt;rxKbps=statBytes*8/1000/dt}
- statFrames=0;statBytes=0;lastStats=now;
- const res=cfg?cfg.width+'x'+cfg.height:'?',codec=cfg?cfg.codec:'?';
- const q=dec?dec.decodeQueueSize:'-';
- m.textContent='arsa web\n'+res+'  '+codec+'\nfps '+fps.toFixed(1)+'   decode '+(decodeMs?decodeMs.toFixed(2):'-')+' ms   queue '+q+'\nrx '+rxKbps.toFixed(0)+' kbps   frames '+framesTotal+'\naudio '+(audioCtx?audioCtx.state:'off')+(muted?' (muted)':'')+'\nws buffered '+(ws.bufferedAmount||0)+' B';
+ const now=performance.now();
+ while(MT.rx.length&&now-MT.rx[0].t>1000)MT.rx.shift();
+ let rxBytes=0;for(const e of MT.rx)rxBytes+=e.b;
+ const fps=MT.rx.length,mbps=rxBytes*8/1e6;
+ const cap=[],enc=[],net=[],decT=[],pres=[],e2e=[];
+ for(const s of MT.samples){
+  cap.push(s.capture);enc.push(s.encoder);net.push(s.network);
+  decT.push(s.decode);pres.push(s.presentation);e2e.push(s.e2e);
+ }
+ const res=cfg?cfg.width+'x'+cfg.height:'?x?';
+ const codec=cfg?(cfg.codec.startsWith('avc1')?'H.264':cfg.codec):'video';
+ const em=mtMedian(e2e),ep=mtP95(e2e);
+ const end=em==null?'End-to-end'.padEnd(12)+'      n/a'
+  :'End-to-end'.padEnd(12)+em.toFixed(1).padStart(6)+' ms  p95 '+ep.toFixed(1).padStart(5)+' ms';
+ m.textContent=[
+  res+' '+codec+'  '+fps.toFixed(1)+' fps  '+mbps.toFixed(1)+' Mbps',
+  mtStage('Capture',mtMedian(cap)),
+  mtStage('Encoder',mtMedian(enc)),
+  mtStage('Network',mtMedian(net)),
+  mtStage('Decode',mtMedian(decT)),
+  mtStage('Presentation',mtMedian(pres)),
+  end
+ ].join('\n');
  m.classList.add('show');
 }
 setInterval(updateMetrics,500);
@@ -1872,18 +1928,37 @@ ws.onmessage=async e=>{
  if(typeof e.data==='string'){
   const msg=JSON.parse(e.data);
   if(msg.type==='error'){lastError=msg.message;status(msg.message,true,true);return}
+  if(msg.type==='pong'){
+   const rtt=Math.max(1,Math.round(performance.now()*1000-msg.c));
+   MT.rtt.push(rtt);if(MT.rtt.length>16)MT.rtt.shift();
+   return;
+  }
   if(msg.type==='ended'){ended=true;status((msg.app?msg.app+': ':'')+'session ended',true);if(returnUrl){location.replace(returnUrl)}return}
   cfg=msg;
   if(!('VideoDecoder' in window)){status('WebCodecs is unavailable. Use HTTPS or localhost (or Chrome --unsafely-treat-insecure-origin-as-secure), and a WebCodecs-capable browser.',true,true);return}
   try{
    try{dec?.close()}catch(_){}
+   MT.pending.clear();
    dec=new VideoDecoder({
     output:f=>{
      if(c.width!==f.displayWidth){c.width=f.displayWidth;c.height=f.displayHeight}
      x.drawImage(f,0,0);
-     const lat=(performance.now()*1000-f.timestamp)/1000;
-     if(lat>=0&&lat<1000)decodeMs=decodeMs?decodeMs*0.9+lat*0.1:lat;
-     f.close();statFrames++;framesTotal++;
+     const outNow=performance.now();
+     const meta=MT.pending.get(f.timestamp);
+     f.close();
+     if(meta){
+      MT.pending.delete(f.timestamp);
+      const decodeUs=(outNow-meta.rx)*1000;
+      const networkUs=MT.rtt.length?Math.min(...MT.rtt)/2:0;
+      requestAnimationFrame(()=>{
+       const presUs=(performance.now()-outNow)*1000;
+       const e2e=meta.captureUs+meta.encodeUs+networkUs+decodeUs+presUs;
+       if(e2e>0&&e2e<=3e6){
+        MT.samples.push({capture:meta.captureUs,encoder:meta.encodeUs,network:networkUs,decode:decodeUs,presentation:presUs,e2e});
+        if(MT.samples.length>64)MT.samples.shift();
+       }
+      });
+     }
     },
     error:err=>status('decoder: '+err,true,true)
    });
@@ -1893,17 +1968,34 @@ ws.onmessage=async e=>{
   if(cfg.audio&&!audioCtx)startAudio(cfg.audio.rate);
  }else{
   const all=new Uint8Array(e.data);if(all.length<9)return;
-  statBytes+=all.byteLength;
   const kind=all[0];
-  const stamp=Number(new DataView(all.buffer,all.byteOffset+1,8).getBigUint64(0,true));
-  const data=all.subarray(9);
-  if(kind===0){if(!dec)return;dec.decode(new EncodedVideoChunk({type:'key',timestamp:Math.round(performance.now()*1000),data}))}
-  else if(kind===1){try{playAudio(data,stamp)}catch(err){status('audio: '+err,true,true)}}
+  if(kind===0){
+   if(all.length<17||!dec)return;
+   const dv=new DataView(all.buffer,all.byteOffset,17);
+   const captureUs=dv.getUint32(9,true);
+   const encodeUs=dv.getUint32(13,true);
+   const data=all.subarray(17);
+   const tRx=performance.now();
+   MT.rx.push({t:tRx,b:data.length});
+   while(MT.rx.length&&tRx-MT.rx[0].t>1000)MT.rx.shift();
+   MT.lastPts=Math.max(MT.lastPts+1,Math.round(tRx*1000));
+   if(MT.pending.size>=64){const k=MT.pending.keys().next().value;MT.pending.delete(k)}
+   MT.pending.set(MT.lastPts,{rx:tRx,captureUs,encodeUs});
+   dec.decode(new EncodedVideoChunk({type:'key',timestamp:MT.lastPts,data}));
+  }else if(kind===1){
+   const stamp=Number(new DataView(all.buffer,all.byteOffset+1,8).getBigUint64(0,true));
+   const data=all.subarray(9);
+   try{playAudio(data,stamp)}catch(err){status('audio: '+err,true,true)}
+  }
  }
+};
+ws.onopen=()=>{
+ const ping=()=>{if(ws.readyState===1)ws.send(JSON.stringify({t:'ping',c:Math.round(performance.now()*1000)}))};
+ ping();MT.pingTimer=setInterval(ping,2000);
 };
 ws.onerror=()=>status('connection error',true,true);
 ws.onclose=()=>{
- clearInterval(gpTimer);releaseKeys();
+ clearInterval(gpTimer);clearInterval(MT.pingTimer);releaseKeys();
  try{if(document.pointerLockElement)document.exitPointerLock()}catch(_){}
  try{audioNode?.disconnect()}catch(_){}
  try{audioCtx?.close()}catch(_){}
@@ -2191,6 +2283,22 @@ mod tests {
         assert!(released_gp_btn);
         assert!(released_gp_axis);
         assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn index_has_unified_metrics_panel() {
+        for token in [
+            "mtStage('Capture'",
+            "mtStage('Encoder'",
+            "mtStage('Network'",
+            "mtStage('Decode'",
+            "mtStage('Presentation'",
+            "'End-to-end'",
+            "type==='pong'",
+            "requestAnimationFrame",
+        ] {
+            assert!(INDEX_HTML.contains(token), "missing {token:?}");
+        }
     }
 
     #[test]

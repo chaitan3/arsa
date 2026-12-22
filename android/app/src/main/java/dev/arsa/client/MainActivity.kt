@@ -530,14 +530,8 @@ class MainActivity : Activity(), NativeCallback {
                     streamHeight = h
                 }
                 applyVideoLayout()
-                val sb = StringBuilder()
-                sb.append("${o.optInt("width")}x${o.optInt("height")}  H.264\n")
-                sb.append("target ${o.optInt("fps")} fps / ${o.optInt("bitrateKbps") / 1000} Mbps\n")
-                sb.append("pacing ${o.optString("framePacing")}\n")
-                sb.append("decoded ${o.optLong("framesDecoded")}  recv ${o.optLong("framesReceived")}  drop ${o.optLong("framesDropped")}\n")
-                sb.append(String.format("decode %.1f ms  fps %.1f\n", o.optDouble("decodeMs", 0.0), o.optDouble("decodeFps", 0.0)))
-                sb.append("rx ${o.optLong("bytesReceived") / 1024} KiB")
-                metricsView.text = sb.toString()
+                val metricsText = o.optString("metricsText", "")
+                if (metricsText.isNotEmpty()) metricsView.text = metricsText
             }
         } catch (_: Exception) {
         }

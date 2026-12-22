@@ -72,9 +72,11 @@ local/LAN use, not a replacement for the native zero-copy client.
   `name`, `cmd`, `working-dir`, and their straightforward aliases are used;
   `prep-cmd`, `detached`, `image-path`, `output`, and the rest are ignored. The
   app’s process group is tied to the session; app exit closes the stream.
-- **Latency metrics** end-to-end (capture → send → transfer → upload →
-  present → on-screen), with cross-host clock sync, plus the audio e2e split
-  (wire/ring/sink) and the A/V offset (audio vs video latency).
+- **Unified latency metrics** on native, web, and Android: resolution/codec,
+  FPS, bandwidth, and Capture / Encoder / Network / Decode / Presentation /
+  End-to-end times in the same user-facing panel (with p95 end-to-end). Native
+  `--metrics` also keeps the detailed per-stage breakdown in its 5 s stderr
+  dump, including audio e2e and A/V offset.
 
 ## Requirements
 
@@ -282,10 +284,12 @@ bottom-right control strip and these shortcuts:
 | `Ctrl+Alt+Q` | End the session |
 
 `Esc` is browser-controlled: it releases pointer lock and may exit fullscreen.
-The **Metrics** overlay shows resolution/codec, FPS, decode time, decoder queue,
-received bitrate, frame count, audio state, and WebSocket buffering. These are
-client-side numbers; the decode figure includes decoder queueing and canvas
-drawing and is not comparable to the native server-pipeline metrics.
+The **Metrics** overlay uses the same layout and definitions as native and
+Android: resolution/codec, received FPS and bandwidth, then median Capture,
+Encoder, Network, Decode, Presentation, and End-to-end times (with end-to-end
+p95). Capture/Encoder come from the server's per-frame timing, Network from the
+WebSocket ping RTT estimate, and Decode/Presentation from WebCodecs output and
+the next canvas paint.
 
 When the native client or server ends the session, the browser shows the session
 ended state and the End button becomes Reload.
@@ -315,8 +319,11 @@ offers Desktop or any `--apps` entry; first connection to a server pairs, then
 subsequent connections use Noise IK. Stream settings mirror Moonlight Android:
 resolution, FPS (30/60/90/120), bitrate (1–150 Mbit/s, default from the
 Moonlight resolution/FPS table), frame pacing (Lowest latency, Balanced,
-Cap FPS, Smoothest), and audio on/off. Frame pacing and stream options are sent
-to the server per session in `Hello` (protocol v21).
+Cap FPS, Smoothest), video scaling (Stretch / Keep aspect ratio / Centered),
+and audio on/off. Frame pacing and stream options are sent to the server per
+session in `Hello` (protocol v21). The in-stream metrics overlay shows the same
+resolution/codec, FPS, bandwidth, Capture/Encoder/Network/Decode/Presentation,
+and End-to-end summary as the native and web clients.
 
 V1 limitations: H.264 only (no H.265/AV1/raw/lossless/PyroWave), single-touch
 absolute pointer (no multi-touch, clipboard, or IME text), no HDR, no

@@ -6,6 +6,7 @@
 //! input on Android.
 
 pub mod auth;
+pub mod metrics;
 pub mod platform;
 pub mod settings;
 pub mod tcp;
