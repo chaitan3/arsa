@@ -119,8 +119,8 @@ pub struct FramePacket {
 
 impl FramePacket {
     /// Detach the credit so the platform can return it when the frame is
-    /// actually presented (or explicitly dropped/superseded). Once taken, the
-    /// packet's Drop no longer credits on its own.
+    /// consumed by the decoder/presenter (or explicitly dropped/superseded).
+    /// Once taken, the packet's Drop no longer credits on its own.
     pub fn take_credit(&mut self) -> Option<FrameCredit> {
         self.credit.take().map(|credit| FrameCredit { credit: Some(credit) })
     }

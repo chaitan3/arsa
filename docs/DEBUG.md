@@ -155,10 +155,13 @@ logs `[web] pacing ...` like the native pacing diagnostics.
 Android uses the same server `ServerLink` credit window as native via the
 portable `client-core` TCP session. The client side now mirrors native's
 consumption model: the video queue keeps the newest frame (dropping/crediting
-stale all-intra frames before decode), and the frame's credit travels with its
-MediaCodec PTS and is returned only when the frame is rendered (API-33
-frame-rendered callback; earlier devices use the post-release fallback). The
-default pacing is Balanced (Adaptive window), matching native's default Auto.
+stale all-intra frames before decode), and the frame's credit is returned when
+MediaCodec accepts/consumes the input (or drops it). It is intentionally not
+held until the frame-rendered callback: on Exynos the hardware decoder has a
+3-frame output pipeline (~50 ms at 60 Hz), and including that in the server
+turnaround would require more than the 5 available in-flight slots and throttle
+the stream. The default pacing is Balanced (Adaptive window), matching native's
+default Auto; older saved `pacing` preferences are migrated to Balanced.
 
 ## 2. Overlays, logs, and diagnostics
 

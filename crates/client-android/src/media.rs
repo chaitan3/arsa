@@ -478,12 +478,15 @@ fn decode_inner(
         // expects, while keeping it strictly increasing for in-flight timing.
         let pts_us = monotonic_us().max(last_pts_us.saturating_add(1));
         last_pts_us = pts_us;
-        metrics_state.on_frame_input(seq, pts_us as i64, received_mono_us, credit);
+        metrics_state.on_frame_input(seq, pts_us as i64, received_mono_us);
         decoder.decode(&data, pts_us)?;
-        // The credit travels with the PTS and is returned once MediaCodec
-        // renders (or releases) the decoded frame, pacing the server to the
-        // real decode/present pipeline.
+        // Return the credit once MediaCodec accepts/consumes the input (or
+        // drops it). Holding it until the frame-rendered callback would make
+        // the hardware decoder's 3-frame pipeline part of the server window
+        // turnaround and throttle the stream; stale frames queued in
+        // client-core are credited on drop instead.
         drop(frame);
+        drop(credit);
         if let Some(c) = decoder.codec_ref() {
             drain_output(
                 c,

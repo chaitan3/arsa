@@ -9,7 +9,6 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use rdma_display_client_core::metrics::{MetricsWindow, StageSample};
-use rdma_display_client_core::tcp::FrameCredit;
 use rdma_display_proto::FrameStamp;
 
 const PENDING_CAP: usize = 256;
@@ -23,9 +22,6 @@ struct Inner {
     stamps: HashMap<u64, FrameStamp>,
     frames: HashMap<u64, FrameTiming>,
     pts_to_seq: HashMap<i64, u64>,
-    /// Deferred credits keyed by MediaCodec PTS; released when the frame is
-    /// rendered (or when overwritten/reset, via FrameCredit's Drop).
-    credits: HashMap<i64, FrameCredit>,
     rtt_us: VecDeque<u64>,
 }
 
@@ -45,7 +41,6 @@ impl AndroidMetrics {
                 stamps: HashMap::new(),
                 frames: HashMap::new(),
                 pts_to_seq: HashMap::new(),
-                credits: HashMap::new(),
                 rtt_us: VecDeque::new(),
             }),
         }
@@ -57,7 +52,6 @@ impl AndroidMetrics {
         inner.stamps.clear();
         inner.frames.clear();
         inner.pts_to_seq.clear();
-        inner.credits.clear();
         inner.rtt_us.clear();
     }
 
@@ -87,14 +81,7 @@ impl AndroidMetrics {
     }
 
     /// Called when a received frame is about to be queued into MediaCodec.
-    /// The frame's server credit is attached here and released on rendered.
-    pub(crate) fn on_frame_input(
-        &self,
-        seq: u64,
-        pts_us: i64,
-        received_us: u64,
-        credit: Option<FrameCredit>,
-    ) {
+    pub(crate) fn on_frame_input(&self, seq: u64, pts_us: i64, received_us: u64) {
         let mut inner = self.inner.lock().unwrap();
         if inner.frames.len() >= PENDING_CAP {
             if let Some(oldest) = inner
@@ -105,14 +92,10 @@ impl AndroidMetrics {
             {
                 if let Some(old) = inner.frames.remove(&oldest) {
                     inner.pts_to_seq.remove(&old.pts);
-                    inner.credits.remove(&old.pts);
                 }
             }
         }
         inner.pts_to_seq.insert(pts_us, seq);
-        if let Some(credit) = credit {
-            inner.credits.insert(pts_us, credit);
-        }
         inner.frames.insert(
             seq,
             FrameTiming {
@@ -141,8 +124,6 @@ impl AndroidMetrics {
     /// release when the device predates that callback).
     pub(crate) fn on_frame_rendered(&self, pts_us: i64, rendered_mono_us: u64) {
         let mut inner = self.inner.lock().unwrap();
-        // Rendering/consuming the frame is what returns its pacing credit.
-        inner.credits.remove(&pts_us);
         let Some(seq) = inner.pts_to_seq.remove(&pts_us) else {
             return;
         };
