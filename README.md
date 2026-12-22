@@ -269,10 +269,13 @@ Binary WebSocket video frames carry `[kind=0][timestamp][capture_us][encode_us][
 and audio frames `[kind=1][timestamp][PCM]`; audio is batched from the capture
 mailbox and played through a single AudioWorklet PCM ring buffer. Video uses
 the same credit-window pacing as the native client: the browser acknowledges
-displayed/superseded frames (`{t:"credit",seq}`), the server keeps at most the
-flow-control window in flight, and a slow link or browser drops stale frames
-instead of queueing them. WebTransport is deferred because it requires TLS even
-when application-level authentication is disabled.
+displayed/superseded frames (`{t:"credit",seq}`), keeps at most one frame in
+WebCodecs plus one latest queued frame, and the server keeps at most the
+flow-control window in flight, so a slow link or browser drops stale frames
+instead of queueing them. `?pacing=latency` or `?pacing=smoothness` selects a
+non-default pacing policy (default Auto); web sessions currently use the
+default stream options (no client-requested FPS or bitrate cap). WebTransport
+is deferred because it requires HTTPS, while the built-in listener has no TLS.
 
 Click the canvas (or press **Capture**) once to start pointer lock and audio;
 `AudioContext` needs that user gesture. The web player has a compact

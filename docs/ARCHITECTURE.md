@@ -59,10 +59,12 @@ The client also runs:
 
 An optional **browser client** (`arsa-server --web`, §5.5) consumes the same
 captured/encoded stream over WebSocket. It is H.264 all-intra only, uses
-WebCodecs + Canvas instead of the Vulkan presenter, sends JSON input and PCM
-audio over the same socket, has no credit protocol (latest-wins plus socket
-writability), and is not authenticated. Native and browser display consumers
-are mutually exclusive through the shared `MediaBackend` lease.
+WebCodecs + Canvas instead of the Vulkan presenter, sends JSON input, credit
+acknowledgements, and PCM audio over the same socket, and uses the shared
+credit-window pacing with latest-wins consumption. Browsers authenticate with
+standalone PIN pairing and an HttpOnly cookie (or a Mandala launch grant when
+`--web-control` is enabled). Native and browser display consumers are mutually
+exclusive through the shared `MediaBackend` lease.
 
 ## 3. Workspace layout
 
@@ -446,7 +448,8 @@ window room without draining the latest-wins mailbox, and keeps the browser's
 decode queue bounded. The JS side keeps at most one frame in the decoder and
 one latest queued frame, crediting stale frames immediately; H.264 all-intra
 makes skipping safe. The default policy is Auto; `?pacing=latency` or
-`?pacing=smoothness` selects the other policies.
+`?pacing=smoothness` selects the other policies. Web sessions currently acquire
+with `StreamOptions::default()` (no client-requested FPS or bitrate cap).
 
 The WebCodecs chunk timestamp is the browser's local decode-submission time;
 the server's `unix_us` is carried on the wire but is not currently used to
@@ -460,13 +463,18 @@ one `AudioWorklet` PCM ring buffer (target ~25 ms, trim above ~250 ms, hard cap
 2 s) and resumes `AudioContext` on the first click/capture gesture. There is
 one playback path, not one timer per packet.
 
-**Backpressure and flow control.** Web sessions do not use `Stamp`, `Credit`,
-or the native frame window. The backend publishes only the latest encoded
-frame; the web loop advances its sequence even when the socket is not writable,
-so stale frames are dropped instead of queued. It polls `POLLOUT` and uses a
-250 ms socket write timeout. Audio is sent only while the socket is writable.
-There is no decoder-queue cap in the browser, so a slow decoder can still build
-its own queue; the metrics overlay exposes that queue.
+**Backpressure and flow control.** Video uses the shared credit-window state
+described above rather than native `Credit` control messages: the backend
+publishes only the latest encoded frame, the WebSocket loop waits for window
+room without draining that latest-wins mailbox, and the browser returns JSON
+`{t:"credit",seq}` after drawing a frame or superseding/dropping a queued one.
+The JS side keeps at most one frame in WebCodecs plus one latest queued frame,
+so a slow decoder cannot accumulate an unbounded browser queue. Frames skipped
+because the socket is not writable advance the server sequence and are dropped,
+not queued; writes poll `POLLOUT` with a 250 ms socket timeout, and audio is
+sent only while the socket is writable. The browser does not use the native
+`Stamp` control stream; its metrics read `capture_us`/`encode_us` and `seq`
+directly from the binary video header.
 
 **Input.** The browser sends JSON text messages on the same WebSocket:
 `key`, `btn`, `abs`, `rel`, `gpbtn`, and `gpaxis`. Pointer capture uses
@@ -495,10 +503,12 @@ client; Firefox works but may use a slower WebCodecs H.264 path (measured
 numbers and the reverted OffscreenCanvas-worker experiment are in
 [`DEBUG.md`](DEBUG.md#3-performance)).
 
-Web mode does **not** implement authentication, TLS, WebTransport,
-lossless/PyroWave, or a display-mode request. It streams the server's current
-desktop, and with `--apps` a `?app=NAME` query (on `/` or `/ws`) launches that
-allowlisted app the same way as a native session (§5.6). A browser can also
+Web mode uses the standalone PIN/cookie authentication described above (not
+the native Noise/SPAKE2 handshake), and does **not** implement TLS,
+WebTransport, lossless/PyroWave, or a display-mode request. It streams the
+server's current desktop, and with `--apps` a `?app=NAME` query (on `/` or
+`/ws`) launches that allowlisted app the same way as a native session (§5.6).
+A browser can also
 launch a game directly with `?source=lutris&key=<slug>` or
 `?source=steam&key=<appid>`; those descriptors synthesize an internal wrapper
 entry and use the same process-group lifecycle. A `return=<url>` query makes

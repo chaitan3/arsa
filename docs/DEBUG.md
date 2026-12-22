@@ -160,8 +160,14 @@ MediaCodec accepts/consumes the input (or drops it). It is intentionally not
 held until the frame-rendered callback: on Exynos the hardware decoder has a
 3-frame output pipeline (~50 ms at 60 Hz), and including that in the server
 turnaround would require more than the 5 available in-flight slots and throttle
-the stream. The default pacing is Balanced (Adaptive window), matching native's
-default Auto; older saved `pacing` preferences are migrated to Balanced.
+the stream. The decode loop polls MediaCodec output every 4 ms while waiting
+for the next input frame, so output buffers that become ready between frame
+arrivals are drained promptly instead of waiting for the next frame. The
+decoder is selected by name from the Java `MediaCodecList` probe (preferring
+hardware codecs advertising `FEATURE_LowLatency`) and configured with the
+Moonlight-style low-latency option/fallback chain. The default pacing is
+Balanced (Adaptive window), matching native's default Auto; the `pacing_v2`
+preference defaults to Balanced so existing installs migrate off the old key.
 
 ## 2. Overlays, logs, and diagnostics
 
@@ -245,8 +251,9 @@ Consequences for debugging:
 - On Firefox, check `about:support` H.264 hardware-decoding status and CPU use
   during the stream. Firefox may still use software decoding even when the
   system FFmpeg advertises VA-API.
-- The web server has no decoder-queue cap; a rising `queue`/decode time means
-  the browser cannot keep up and frames are accumulating client-side.
+- The server credit window plus the browser's one-in-flight + one-latest-queued
+  design caps the client-side video queue; a rising Decode or Presentation time
+  means the browser decoder cannot keep up (or the tab is starved).
 
 ## 4. Capture sync / handover investigation
 
@@ -545,10 +552,11 @@ the native session would use raw/lossless/PyroWave.
 **Web video is choppy or decode time is high.** This is usually the browser’s
 decoder path, not the server. Chrome typically decodes hardware H.264 in
 15–20 ms here; Firefox is slower (30–40 ms) and its OffscreenCanvas-worker
-variant was 60–120 ms and was reverted. Check `queue` and `decode` in the
-overlay; a rising queue means the browser cannot keep up. Compare the same
-stream in Chrome before tuning the server. Firefox `about:support` shows
-whether H.264 hardware decoding is active.
+variant was 60–120 ms and was reverted. Check Decode in the metrics overlay; a
+rising Decode or Presentation time means the browser cannot keep up (the
+credit window prevents server-side queueing). Compare the same stream in
+Chrome before tuning the server. Firefox `about:support` shows whether H.264
+hardware decoding is active.
 
 **Web audio is silent or stutters.** Click the canvas or press Capture first —
 `AudioContext` starts from a user gesture. Audio is enabled unless the server

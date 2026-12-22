@@ -37,11 +37,14 @@ adb logcat -s arsa-client
 The H.264 decoder is selected the same way Moonlight Android does: the
 Java-side `CodecProbe` enumerates `MediaCodecList`, skips software/alias
 entries, and prefers a hardware decoder advertising Android 11+'s
-`FEATURE_LowLatency` (on Exynos this can be `OMX.Exynos.avc.dec` rather than
-the default C2 component). Configuration mirrors Moonlight's low-latency
-fallback chain: `low-latency=1`, then `vdec-lowlatency`, realtime priority
-(`priority=0`; `operating-rate=Short.MAX_VALUE` for Qualcomm), and vendor keys
-such as Exynos `vendor.rtc-ext-dec-low-latency.enable`.
+`FEATURE_LowLatency` (on Exynos this is commonly `c2.exynos.h264.decoder`,
+which advertises the feature, rather than requiring the vendor-key path).
+Configuration mirrors Moonlight's low-latency fallback chain: `low-latency=1`,
+then `vdec-lowlatency`, realtime priority (`priority=0`;
+`operating-rate=Short.MAX_VALUE` for Qualcomm), and vendor keys such as Exynos
+`vendor.rtc-ext-dec-low-latency.enable`. While waiting for the next input
+frame, the decode loop polls MediaCodec output every 4 ms so decoded buffers
+are released promptly.
 
 A healthy stream logs `[media] selected H.264 decoder ...`,
 `[media] first H.264 access unit queued`, then
