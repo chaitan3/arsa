@@ -327,8 +327,8 @@ and End-to-end summary as the native and web clients.
 
 V1 limitations: H.264 only (no H.265/AV1/raw/lossless/PyroWave), single-touch
 absolute pointer (no multi-touch, clipboard, or IME text), no HDR, no
-multi-channel audio, and no RDMA (TCP only). Press Back or End to leave the
-stream.
+multi-channel audio, and no RDMA (TCP only). The stream view has no overlaid
+control buttons; press Back to leave the stream.
 
 ### Client
 

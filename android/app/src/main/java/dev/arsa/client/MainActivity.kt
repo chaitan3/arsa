@@ -64,7 +64,6 @@ class MainActivity : Activity(), NativeCallback {
     private lateinit var rootView: FrameLayout
     private lateinit var surfaceView: SurfaceView
     private lateinit var setupScroll: ScrollView
-    private lateinit var streamBar: LinearLayout
     private lateinit var metricsView: TextView
     private lateinit var hostEdit: EditText
     private lateinit var portEdit: EditText
@@ -79,10 +78,7 @@ class MainActivity : Activity(), NativeCallback {
     private lateinit var audioCheck: CheckBox
     private lateinit var connectButton: Button
     private lateinit var refreshAppsButton: Button
-    private lateinit var endButton: Button
-    private lateinit var muteButton: Button
     private var surfaceReady = false
-    private var muted = false
     private var lastStatus = "idle"
     private var bitrateUserSet = false
     private var streamWidth = 0
@@ -250,22 +246,6 @@ class MainActivity : Activity(), NativeCallback {
             FrameLayout.LayoutParams.MATCH_PARENT,
         ))
 
-        streamBar = LinearLayout(this)
-        streamBar.orientation = LinearLayout.HORIZONTAL
-        endButton = Button(this)
-        endButton.text = "End"
-        muteButton = Button(this)
-        muteButton.text = "Mute"
-        streamBar.addView(endButton)
-        streamBar.addView(muteButton)
-        val barLp = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP or Gravity.START,
-        )
-        barLp.setMargins(dp(8), dp(8), dp(8), dp(8))
-        root.addView(streamBar, barLp)
-
         metricsView = TextView(this)
         metricsView.setTextColor(Color.rgb(210, 240, 210))
         metricsView.textSize = 11f
@@ -277,7 +257,7 @@ class MainActivity : Activity(), NativeCallback {
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.TOP or Gravity.START,
         )
-        mLp.setMargins(dp(8), dp(64), dp(8), dp(8))
+        mLp.setMargins(dp(8), dp(8), dp(8), dp(8))
         root.addView(metricsView, mLp)
 
         setContentView(root)
@@ -296,13 +276,6 @@ class MainActivity : Activity(), NativeCallback {
         }
         connectButton.setOnClickListener { connect() }
         refreshAppsButton.setOnClickListener { refreshApps() }
-        endButton.setOnClickListener { endSession() }
-        muteButton.setOnClickListener {
-            muted = !muted
-            muteButton.text = if (muted) "Unmute" else "Mute"
-            if (handle != 0L) NativeClient.nativeSetMuted(handle, muted)
-        }
-        streamBar.visibility = View.GONE
         metricsView.visibility = View.GONE
         updateDefaultBitrate()
     }
@@ -549,7 +522,6 @@ class MainActivity : Activity(), NativeCallback {
         }
         if (requestedOrientation != orientation) requestedOrientation = orientation
         setupScroll.visibility = if (connected) View.GONE else View.VISIBLE
-        streamBar.visibility = if (connected) View.VISIBLE else View.GONE
         metricsView.visibility = if (connected) View.VISIBLE else View.GONE
         if (!connected) {
             streamWidth = 0
