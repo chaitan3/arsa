@@ -34,7 +34,17 @@ For startup/decoder diagnostics, filter logcat to the Rust session logs:
 adb logcat -s arsa-client
 ```
 
-A healthy stream logs `[media] first H.264 access unit queued`, then
+The H.264 decoder is selected the same way Moonlight Android does: the
+Java-side `CodecProbe` enumerates `MediaCodecList`, skips software/alias
+entries, and prefers a hardware decoder advertising Android 11+'s
+`FEATURE_LowLatency` (on Exynos this can be `OMX.Exynos.avc.dec` rather than
+the default C2 component). Configuration mirrors Moonlight's low-latency
+fallback chain: `low-latency=1`, then `vdec-lowlatency`, realtime priority
+(`priority=0`; `operating-rate=Short.MAX_VALUE` for Qualcomm), and vendor keys
+such as Exynos `vendor.rtc-ext-dec-low-latency.enable`.
+
+A healthy stream logs `[media] selected H.264 decoder ...`,
+`[media] first H.264 access unit queued`, then
 `[media] MediaCodec output format changed` and
 `[media] first decoded frame released to surface`. `ExynosC2H264DecComponent`
 should not report `output delay(18)` (that means the server sent an old H.264

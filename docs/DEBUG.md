@@ -597,8 +597,11 @@ If the app shows `video decoder stopped` or a black screen while logcat only
 reaches `[media] MediaCodec H.264 ... configured` with no `first decoded frame`,
 check for `ExynosC2H264DecComponent: ... output delay(18)`: old servers omitted
 `bitstream_restriction_flag` from the H.264 SPS (so Exynos decoders assumed the
-maximum reorder delay and held frames); rebuild/restart the server and keep the
-decoder's low-latency request. If logcat shows
+maximum reorder delay and held frames); rebuild/restart the server. The client
+also selects a hardware decoder advertising `FEATURE_LowLatency` and applies
+Moonlight-style low-latency format fallbacks (log lines `[media] selected H.264
+decoder ...` and `[media] MediaCodec ... configured (decoder ..., try ...)`).
+If logcat shows
 `audio loop ended: AAudio write: __Unknown(N)` with positive N, that was the
 ndk crate treating N written frames as an error; the adapter now handles the
 positive frame count correctly. The decoder logs `[media] first H.264 access

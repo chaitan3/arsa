@@ -450,6 +450,8 @@ class MainActivity : Activity(), NativeCallback {
         updateModeUi()
     }
 
+    override fun selectAvcDecoder(): String? = CodecProbe.selectAvcDecoder()
+
     override fun requestPin(): String? {
         if (isFinishing || isDestroyed) return null
         val latch = CountDownLatch(1)

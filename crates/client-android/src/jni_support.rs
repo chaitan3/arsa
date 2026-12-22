@@ -76,3 +76,34 @@ pub(crate) fn prompt_pin(vm: &JavaVM, callback: &GlobalRef) -> Result<String> {
     }
     Ok(pin)
 }
+
+/// Ask Kotlin to select the best H.264 decoder (preferring one that advertises
+/// FEATURE_LowLatency, like Moonlight Android). Returns `(decoder name,
+/// supports_low_latency_feature)`.
+pub(crate) fn select_avc_decoder(
+    vm: &JavaVM,
+    callback: &GlobalRef,
+) -> Option<(String, bool)> {
+    let mut env = vm.attach_current_thread().ok()?;
+    let result = env
+        .call_method(
+            callback.as_obj(),
+            "selectAvcDecoder",
+            "()Ljava/lang/String;",
+            &[],
+        )
+        .ok()?;
+    let obj = result.l().ok()?;
+    if obj.is_null() {
+        return None;
+    }
+    let js = JString::from(obj);
+    let text: String = env.get_string(&js).ok()?.into();
+    let mut lines = text.lines();
+    let name = lines.next()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let low_latency = lines.next().is_some_and(|v| v.trim() == "1");
+    Some((name.to_string(), low_latency))
+}

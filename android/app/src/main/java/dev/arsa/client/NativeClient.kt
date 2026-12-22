@@ -5,6 +5,9 @@ import android.view.Surface
 interface NativeCallback {
     /** Called from a client-core thread; must block until the user answers. */
     fun requestPin(): String?
+
+    /** Returns "decoderName\n<0|1 low-latency-feature>" for H.264. */
+    fun selectAvcDecoder(): String?
 }
 
 object NativeClient {

@@ -6,7 +6,7 @@
 //! renders each decoded frame directly to the Activity's `Surface` via
 //! `ANativeWindow`.
 
-use std::ffi::c_void;
+use std::ffi::{c_void, CString};
 use std::os::raw::c_char;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -81,11 +81,19 @@ struct NativeCodec {
 }
 
 impl NativeCodec {
-    fn create_decoder() -> Result<Self> {
-        let mime = b"video/avc\0";
-        let ptr = unsafe { ffi::AMediaCodec_createDecoderByType(mime.as_ptr().cast()) };
+    fn create_decoder(name: Option<&str>) -> Result<Self> {
+        let ptr = if let Some(name) = name {
+            let cname = CString::new(name).context("decoder name contains NUL")?;
+            unsafe { ffi::AMediaCodec_createCodecByName(cname.as_ptr()) }
+        } else {
+            let mime = b"video/avc\0";
+            unsafe { ffi::AMediaCodec_createDecoderByType(mime.as_ptr().cast()) }
+        };
         if ptr.is_null() {
-            anyhow::bail!("MediaCodec H.264 decoder unavailable");
+            anyhow::bail!(
+                "MediaCodec H.264 decoder unavailable{}",
+                name.map(|n| format!(" (requested {n:?})")).unwrap_or_default()
+            );
         }
         Ok(Self {
             ptr,
@@ -262,6 +270,7 @@ pub(crate) struct AndroidVideoDecoder {
     metrics: Arc<AndroidMetrics>,
     presentation_feedback: bool,
     logged_first_input: bool,
+    decoder_probe: Option<(String, bool)>,
 }
 
 impl AndroidVideoDecoder {
@@ -271,6 +280,7 @@ impl AndroidVideoDecoder {
         width: u32,
         height: u32,
         metrics: Arc<AndroidMetrics>,
+        decoder_probe: Option<(String, bool)>,
     ) -> Self {
         Self {
             window,
@@ -281,6 +291,7 @@ impl AndroidVideoDecoder {
             presentation_feedback: false,
             codec: None,
             logged_first_input: false,
+            decoder_probe,
         }
     }
 
@@ -314,6 +325,7 @@ impl VideoDecoder for AndroidVideoDecoder {
                 self.slot_len,
                 self.width,
                 self.height,
+                self.decoder_probe.as_ref(),
             )?;
             self.presentation_feedback = codec.enable_frame_rendered(&self.metrics);
             self.codec = Some(codec);
@@ -395,6 +407,7 @@ pub fn decode_loop(
     width: u32,
     height: u32,
     stop: Arc<std::sync::atomic::AtomicBool>,
+    decoder_probe: Option<(String, bool)>,
 ) -> Result<()> {
     decode_inner(
         vm,
@@ -407,6 +420,7 @@ pub fn decode_loop(
         width,
         height,
         stop,
+        decoder_probe,
     )
 }
 
@@ -421,6 +435,7 @@ fn decode_inner(
     width: u32,
     height: u32,
     stop: Arc<std::sync::atomic::AtomicBool>,
+    decoder_probe: Option<(String, bool)>,
 ) -> Result<()> {
     let env = vm.attach_current_thread().context("attach decoder thread")?;
     let window = unsafe {
@@ -433,6 +448,7 @@ fn decode_inner(
         width,
         height,
         metrics_state.clone(),
+        decoder_probe,
     );
     decoder.configure(&VideoConfig {
         codec: Codec::H264,
@@ -564,12 +580,86 @@ fn drain_output(
     Ok(())
 }
 
+fn decoder_prefix(name: &str, prefixes: &[&str]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    prefixes.iter().any(|p| lower.starts_with(p))
+}
+
+fn is_qualcomm_decoder(name: &str) -> bool {
+    decoder_prefix(name, &["omx.qcom", "c2.qti"])
+}
+
+fn apply_low_latency_options(
+    format: &mut MediaFormat,
+    decoder_name: &str,
+    supports_low_latency: bool,
+    api: i32,
+    try_number: usize,
+) -> bool {
+    // Mirrors Moonlight Android's MediaCodecHelper.setDecoderLowLatencyOptions
+    // (most risky first, falling back on configure failure). Official Android
+    // 11+ FEATURE_LowLatency decoders only need KEY_LOW_LATENCY; other codecs
+    // get the legacy/vendor keys and realtime priority.
+    let mut new_option = false;
+    if try_number < 1 {
+        format.set_i32("low-latency", 1);
+        new_option = true;
+        if api >= 30 && supports_low_latency {
+            return true;
+        }
+    }
+    if try_number < 2 {
+        // MediaTek / Amlogic / Fire OS low-latency key, harmless elsewhere.
+        format.set_i32("vdec-lowlatency", 1);
+        new_option = true;
+    }
+    if try_number < 3 {
+        if is_qualcomm_decoder(decoder_name) && api >= 23 {
+            // Moonlight uses max operating rate on Qualcomm instead of
+            // priority 0 (which can crash on some devices).
+            format.set_i32("operating-rate", i16::MAX as i32);
+            new_option = true;
+        } else if api >= 23 {
+            format.set_i32("priority", 0);
+            new_option = true;
+        }
+    }
+    if api >= 26 && try_number < 4 {
+        if is_qualcomm_decoder(decoder_name) {
+            format.set_i32("vendor.qti-ext-dec-picture-order.enable", 1);
+            if try_number < 5 {
+                format.set_i32("vendor.qti-ext-dec-low-latency.enable", 1);
+            }
+            new_option = true;
+        } else if decoder_prefix(decoder_name, &["omx.hisi", "c2.hisi"]) {
+            format.set_i32(
+                "vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req",
+                1,
+            );
+            format.set_i32(
+                "vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-rdy",
+                -1,
+            );
+            new_option = true;
+        } else if decoder_prefix(decoder_name, &["omx.exynos", "c2.exynos"]) {
+            // Exynos low-latency vendor switch for H.264 decoder.
+            format.set_i32("vendor.rtc-ext-dec-low-latency.enable", 1);
+            new_option = true;
+        } else if decoder_prefix(decoder_name, &["omx.amlogic", "c2.amlogic"]) {
+            format.set_i32("vendor.low-latency.enable", 1);
+            new_option = true;
+        }
+    }
+    new_option
+}
+
 fn configure_decoder(
     window: &NativeWindow,
     first: &[u8],
     slot_len: usize,
     width: u32,
     height: u32,
+    decoder_probe: Option<&(String, bool)>,
 ) -> Result<(NativeCodec, String)> {
     let nals = annexb_nals(first);
     let sps = nals
@@ -590,60 +680,70 @@ fn configure_decoder(
         .clamp(256 * 1024, 4 * 1024 * 1024)
         .min(slot_len.max(1))
         .min(i32::MAX as usize);
-    let base_format = |low_latency: Option<&str>| {
-        let mut format = MediaFormat::new();
-        format.set_str("mime", "video/avc");
-        format.set_i32("width", width as i32);
-        format.set_i32("height", height as i32);
-        format.set_buffer("csd-0", &csd_sps);
-        format.set_buffer("csd-1", &csd_pps);
-        format.set_i32("max-input-size", max_input as i32);
-        if let Some(label) = low_latency {
-            format.set_i32("low-latency", 1);
-            if label.contains("exynos") {
-                format.set_i32("vendor.rtc-ext-dec-low-latency.enable", 1);
-            }
-        }
-        format
-    };
-    // API 30+ decoders expose the official low-latency key; Exynos C2
-    // components also support the older vendor switch. Request both first,
-    // then each fallback, rather than failing the stream if a codec rejects a
-    // key. Other decoders ignore an undeclared vendor key or fall through.
-    let attempts: &[Option<&str>] = if device_sdk_int() >= 30 {
-        &[Some("low-latency+exynos"), Some("low-latency"), None]
-    } else {
-        &[None]
+    let api = device_sdk_int();
+    let selected = decoder_probe.map(|(name, ll)| (name.as_str(), *ll));
+    let names: Vec<Option<&str>> = match selected {
+        Some((name, _)) => vec![Some(name), None],
+        None => vec![None],
     };
     let mut last_err: Option<anyhow::Error> = None;
-    for (i, option) in attempts.iter().copied().enumerate() {
-        let format = base_format(option);
-        let codec = NativeCodec::create_decoder()?;
-        let result = (|| -> Result<()> {
-            codec
-                .configure(&format, window)
-                .context("MediaCodec configure")?;
-            codec.start().context("MediaCodec start")
-        })();
-        match result {
-            Ok(()) => {
-                let description = format!(
-                    "SPS {} B, PPS {} B, max-input {} B{}",
-                    sps.len(),
-                    pps.len(),
-                    max_input,
-                    option.map(|o| format!(", {o}")).unwrap_or_default()
-                );
-                return Ok((codec, description));
-            }
-            Err(e) => {
-                if i + 1 < attempts.len() {
-                    log::warn!(
-                        "[media] MediaCodec configure with {} failed ({e:#}); retrying without it",
-                        option.unwrap_or("low-latency")
-                    );
+    for decoder_name in names {
+        let (name_for_options, supports_low_latency) = match (decoder_name, selected) {
+            (Some(name), Some((_, ll))) => (name, ll),
+            (Some(name), None) => (name, false),
+            (None, _) => ("", false),
+        };
+        for try_number in 0..=5usize {
+            let mut format = MediaFormat::new();
+            format.set_str("mime", "video/avc");
+            format.set_i32("width", width as i32);
+            format.set_i32("height", height as i32);
+            format.set_i32("frame-rate", 60);
+            format.set_buffer("csd-0", &csd_sps);
+            format.set_buffer("csd-1", &csd_pps);
+            format.set_i32("max-input-size", max_input as i32);
+            let new_option = apply_low_latency_options(
+                &mut format,
+                name_for_options,
+                supports_low_latency,
+                api,
+                try_number,
+            );
+            let codec = match NativeCodec::create_decoder(decoder_name) {
+                Ok(codec) => codec,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
                 }
-                last_err = Some(e);
+            };
+            let result = (|| -> Result<()> {
+                codec
+                    .configure(&format, window)
+                    .context("MediaCodec configure")?;
+                codec.start().context("MediaCodec start")
+            })();
+            match result {
+                Ok(()) => {
+                    let label = decoder_name.unwrap_or("default");
+                    let description = format!(
+                        "decoder {label}, SPS {} B, PPS {} B, max-input {} B, try {} (low-latency feature {})",
+                        sps.len(),
+                        pps.len(),
+                        max_input,
+                        try_number,
+                        supports_low_latency
+                    );
+                    return Ok((codec, description));
+                }
+                Err(e) => {
+                    log::debug!(
+                        "[media] decoder {decoder_name:?} try {try_number} failed: {e:#}"
+                    );
+                    last_err = Some(e);
+                    if !new_option {
+                        break;
+                    }
+                }
             }
         }
     }

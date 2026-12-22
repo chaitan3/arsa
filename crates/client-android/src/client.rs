@@ -182,6 +182,13 @@ fn spawn_session(inner: Arc<Inner>, host: String, port: u16, settings: StreamSet
                     };
                     let decode = inner.decode.clone();
                     let stop = stop.clone();
+                    let decoder_probe = crate::jni_support::select_avc_decoder(&vm, &inner.callback);
+                    if let Some((name, low_latency)) = decoder_probe.as_ref() {
+                        log::info!(
+                            "[media] selected H.264 decoder {:?} (FEATURE_LowLatency={low_latency})",
+                            name
+                        );
+                    }
                     let slot_len = tcp.slot_len;
                     let width = tcp.meta.width;
                     let height = tcp.meta.height;
@@ -203,6 +210,7 @@ fn spawn_session(inner: Arc<Inner>, host: String, port: u16, settings: StreamSet
                                     width,
                                     height,
                                     stop,
+                                    decoder_probe,
                                 );
                                 if let Err(e) = &result {
                                     log::error!("decode loop ended: {e:#}");
