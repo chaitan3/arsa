@@ -2108,6 +2108,12 @@ fn run_capture(
             let lease = native_lease.as_ref().unwrap();
             if let Some((seq, packet)) = lease.wait_video(native_last_seq, std::time::Duration::from_millis(20)) {
                 native_last_seq = seq;
+                // The shared backend measures capture-to-capture intervals
+                // from every source frame, so pacing stays independent of how
+                // often this loop drains the latest-wins mailbox.
+                if packet.capture_interval_us > 0 {
+                    src_period.observe_interval(packet.capture_interval_us);
+                }
                 // Send the parameter sets with every IDR. The native client
                 // decoder uses local session parameters, but Intel ANV also
                 // needs the in-band SPS/PPS present in the access unit. Write
@@ -2117,7 +2123,8 @@ fn run_capture(
                 let coded = &packet.data;
                 let total = sets.len() + coded.len();
                 let timing = packet.timing;
-                if let Err(e) = link.send_frame_checked(
+                let mat = packet.mat;
+                match link.send_frame_checked(
                     |_slot, mem| {
                         let rdma_display_rdma::SlotMem::Host(dst) = mem else {
                             anyhow::bail!("encoded video requires host staging")
@@ -2125,11 +2132,8 @@ fn run_capture(
                         ensure!(total <= dst.len(), "video packet exceeds slot");
                         dst[..sets.len()].copy_from_slice(sets);
                         dst[sets.len()..total].copy_from_slice(coded);
-                        let mut fill = rdma_display_rdma::FrameFill::host(
-                            true,
-                            total,
-                            rdma_display_proto::MatTimes::ZERO,
-                        );
+                        let mut fill =
+                            rdma_display_rdma::FrameFill::host(true, total, mat);
                         fill.ready_at_unix_us = Some(timing.t1_unix_us);
                         Ok(fill)
                     },
@@ -2137,8 +2141,16 @@ fn run_capture(
                     timing.t0p_unix_us,
                     timing.t0p_unix_us,
                 ) {
-                    log::warn!("[server] video session send failed: {e:#}");
-                    session = None;
+                    Ok(Some(_)) => {
+                        if client_metrics {
+                            push_bounded(&mut coded_sizes, link.last_sent_bytes(), 256);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        log::warn!("[server] video session send failed: {e:#}");
+                        session = None;
+                    }
                 }
             }
             continue;

@@ -324,7 +324,16 @@ i.e. the display period, which is the right denominator. It is then **clamped to
 `[mode_period, 2 × mode_period]`** (`display::Mode::period_us`): a sub-vblank
 interval is a measurement artifact (two `t0` reads close together), not a real
 flip, and letting it through shrinks the period and inflates the window; the
-upper clamp stops a sustained slow/idle source from halving the window.
+upper clamp stops a sustained slow/idle source from halving the window. Before
+the first interval measurement the known output period is used as the estimate
+(and remains the fallback for sources whose capture cadence is unknown), so a
+fresh session does not sit on the small "not measured" window.
+
+Encoded sessions (H.264/H.265/AV1) get their source period from the shared
+`VideoSession` producer, which measures every source frame before the
+latest-wins mailbox drops superseded frames. Feeding only the frames the
+sender drains would make the interval follow the send cadence instead of the
+source, re-introducing the self-throttling fixed point.
 
 The denominator must be the *source* period, **never the send interval**. The
 send interval is a consequence of the window — in steady state

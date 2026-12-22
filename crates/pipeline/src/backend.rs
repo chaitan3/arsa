@@ -58,6 +58,12 @@ pub struct EncodedVideo {
     pub height: u32,
     /// Per-frame server timing for the unified metrics panel.
     pub timing: VideoTiming,
+    /// Per-codec breakdown of the materialize/encode span.
+    pub mat: rdma_display_proto::MatTimes,
+    /// Capture-to-capture interval measured on the source (µs; 0 until a
+    /// second frame). Independent of how often the consumer drains the
+    /// latest-wins mailbox, so it is the right denominator for frame pacing.
+    pub capture_interval_us: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

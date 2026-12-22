@@ -84,8 +84,13 @@ stage reads `n/a` and the end-to-end figure is a lower bound. `e2e` above a
 threshold prints a `[metrics-spike]` line.
 
 The `material` span is codec-dependent and labelled by `MatKind`
-(`Raw`/`Lossless`/`Lossy`); every codec has a different set of stages inside
-it, so reporting them under one fixed label was misleading.
+(`Raw`/`Lossless`/`Lossy`/`H264`/`H265`/`Av1`); every codec has a different
+set of stages inside it, so reporting them under one fixed label was
+misleading. The Vulkan Video all-intra codecs report one `encode` stage
+(scanout conversion when used + hardware encode/copy-out). Encoded sessions use
+the shared backend; their per-frame `MatTimes` and capture-to-capture interval
+travel with the packet so the detailed dump and frame pacing stay accurate for
+H.264, H.265, and AV1 as well as the legacy raw/lossless/PyroWave paths.
 
 ### Audio (`--audio`, the default)
 

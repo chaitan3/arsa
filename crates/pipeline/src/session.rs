@@ -28,6 +28,10 @@ pub struct VideoSession {
     stop: Stop,
     out: Vec<u8>,
     last_output: Option<Instant>,
+    /// Capture timestamp of the previous source event, for the source-period
+    /// estimate. Updated for every source frame, including frames skipped by
+    /// the fps gate, so it tracks the source cadence rather than the consumer.
+    last_capture_t0: u64,
 }
 
 impl VideoSession {
@@ -54,6 +58,7 @@ impl VideoSession {
             stop,
             out: Vec::new(),
             last_output: None,
+            last_capture_t0: 0,
         })
     }
 
@@ -76,6 +81,15 @@ impl VideoSession {
             } else {
                 capture_t0
             };
+            let capture_interval_us = if self.last_capture_t0 != 0
+                && t0_unix_us > self.last_capture_t0
+                && t0_unix_us - self.last_capture_t0 < 1_000_000
+            {
+                t0_unix_us - self.last_capture_t0
+            } else {
+                0
+            };
+            self.last_capture_t0 = t0_unix_us;
             if self.stream.fps > 0 {
                 let period = Duration::from_secs_f64(1.0 / self.stream.fps as f64);
                 // Small tolerance so a 60 Hz source isn't halved by a 16.0 ms
@@ -110,7 +124,7 @@ impl VideoSession {
             }
             self.fc.set_scanout(&d)?;
             let t0p_unix_us = rdma_display_proto::unix_now_us();
-            let (_, n, _) = self.fc.encode_scanout(0, &mut self.out)?;
+            let (_, n, mat) = self.fc.encode_scanout(0, &mut self.out)?;
             if n == 0 {
                 continue;
             }
@@ -132,6 +146,8 @@ impl VideoSession {
                     t0p_unix_us,
                     t1_unix_us,
                 },
+                mat,
+                capture_interval_us,
             }));
         }
     }

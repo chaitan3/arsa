@@ -107,28 +107,43 @@ impl SourcePeriod {
     /// Feed one captured frame's `t0`.
     pub(crate) fn observe(&mut self, t0: u64) {
         if self.last_t0 != 0 && t0 > self.last_t0 {
-            let dt = t0 - self.last_t0;
-            // drop only absurd gaps (a paused/blanked screen), not the ordinary
-            // damage-driven ones — the percentile handles those
-            if dt < 1_000_000 {
-                self.recent.push_back(dt);
-                while self.recent.len() > Self::WINDOW {
-                    self.recent.pop_front();
-                }
-                let p = Self::percentile(&self.recent, Self::PCT);
-                self.estimate_us = if self.floor_us == 0 {
-                    p
-                } else {
-                    p.clamp(self.floor_us, self.floor_us * Self::MAX_FACTOR)
-                };
-            }
+            self.observe_interval(t0 - self.last_t0);
         }
         self.last_t0 = t0;
     }
 
-    /// The active source frame period (µs); 0 until measured.
+    /// Feed a capture-to-capture interval directly (µs). Used by encoded
+    /// sessions whose source runs inside the shared media backend: the
+    /// producer measures every source frame, including frames the latest-wins
+    /// mailbox supersedes, so the estimate cannot be trapped by the consumer's
+    /// current send cadence.
+    pub(crate) fn observe_interval(&mut self, dt: u64) {
+        // drop absurd/duplicate gaps (a paused/blanked screen), not the
+        // ordinary damage-driven ones — the percentile handles those
+        if dt == 0 || dt >= 1_000_000 {
+            return;
+        }
+        self.recent.push_back(dt);
+        while self.recent.len() > Self::WINDOW {
+            self.recent.pop_front();
+        }
+        let p = Self::percentile(&self.recent, Self::PCT);
+        self.estimate_us = if self.floor_us == 0 {
+            p
+        } else {
+            p.clamp(self.floor_us, self.floor_us * Self::MAX_FACTOR)
+        };
+    }
+
+    /// The active source frame period (µs). Before any samples, fall back to
+    /// the known output frame period so a fresh session does not stay on the
+    /// small "not measured" window (which capped high-latency links).
     pub(crate) fn period_us(&self) -> u64 {
-        self.estimate_us
+        if self.estimate_us != 0 {
+            self.estimate_us
+        } else {
+            self.floor_us
+        }
     }
 
     /// `pct`-th percentile of `v` (0..=100); 0 for an empty window.
@@ -212,6 +227,26 @@ mod tests {
         s.observe(1_000_000);
         assert_eq!(s.period_us(), 0);
         s.observe(1_016_667);
+        assert_eq!(s.period_us(), 16_667);
+    }
+
+    #[test]
+    fn known_display_period_is_the_initial_estimate() {
+        let s = SourcePeriod::new(16_666);
+        assert_eq!(s.period_us(), 16_666);
+        assert_eq!(pace_window(Pace::Auto, 50_000, s.period_us(), 5), 4);
+        assert_eq!(pace_window(Pace::Auto, 33_000, s.period_us(), 5), 2);
+    }
+
+    #[test]
+    fn observe_interval_tracks_capture_cadence() {
+        let mut s = SourcePeriod::new(16_666);
+        s.observe_interval(100_000); // clamped to 2x the display period
+        assert_eq!(s.period_us(), 33_332);
+        s.observe_interval(16_667);
+        assert_eq!(s.period_us(), 16_667);
+        s.observe_interval(0);
+        s.observe_interval(2_000_000);
         assert_eq!(s.period_us(), 16_667);
     }
 

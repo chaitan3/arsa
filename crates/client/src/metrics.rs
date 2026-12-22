@@ -1114,6 +1114,27 @@ mod tests {
         assert!(!t.contains("readback"), "raw label leaked into lossless:\n{t}");
     }
 
+    /// Vulkan Video codecs get their own label and encode stage, rather than
+    /// falling through to "plain".
+    #[test]
+    fn video_breakdown_is_labeled() {
+        for (kind, name) in [
+            (MatKind::H264, "h264"),
+            (MatKind::H265, "h265"),
+            (MatKind::Av1, "av1"),
+        ] {
+            let mut m = Metrics::new();
+            m.record(1, 10_000, 10_200, 10_500, Some(7));
+            let mut s = stamp(1);
+            s.mat = MatTimes::new(kind, [8_560, 0, 0, 0, 0, 0]);
+            m.on_control(ControlEvent::Stamp(s));
+            let t = m.refresh().expect("text changed");
+            assert!(t.contains(&format!("capture ({name})")), "{t}");
+            assert!(t.contains("encode") && t.contains("8.56"), "{t}");
+            assert!(!t.contains("capture (plain)"), "{t}");
+        }
+    }
+
     /// The raw materializer keeps its blit/readback/sync split.
     #[test]
     fn raw_breakdown_is_labeled() {

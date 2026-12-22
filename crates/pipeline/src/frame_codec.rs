@@ -283,7 +283,6 @@ impl FrameCodec {
             img.format
         );
         let view = img.view();
-        let t = std::time::Instant::now();
         let encoded = match self.video.as_mut().context("video encoder")? {
             VideoEncoder::H264(e) => e.encode_bgra_scanout(&gpu.core, view)?,
             VideoEncoder::H265(e) => e.encode_bgra_scanout(&gpu.core, view)?,
@@ -297,7 +296,6 @@ impl FrameCodec {
         );
         out[..n].copy_from_slice(&encoded.data);
         self.first = false;
-        let _ = t.elapsed();
         Ok(n)
     }
 
@@ -376,14 +374,18 @@ impl FrameCodec {
         out: &mut [u8],
     ) -> Result<(bool, usize, rdma_display_proto::MatTimes)> {
         if self.video.is_some() {
+            let started = std::time::Instant::now();
             let n = self.encode_video_scanout(out)?;
+            let encode_us = started.elapsed().as_micros() as u64;
+            let kind = match self.video.as_ref().expect("video encoder") {
+                VideoEncoder::H264(_) => rdma_display_proto::MatKind::H264,
+                VideoEncoder::H265(_) => rdma_display_proto::MatKind::H265,
+                VideoEncoder::Av1(_) => rdma_display_proto::MatKind::Av1,
+            };
             return Ok((
                 true,
                 n,
-                rdma_display_proto::MatTimes::new(
-                    rdma_display_proto::MatKind::Lossless,
-                    [0, 0, 0, 0, 0, 0],
-                ),
+                rdma_display_proto::MatTimes::new(kind, [encode_us, 0, 0, 0, 0, 0]),
             ));
         }
         let staging = self.staging.lock().unwrap().clone();

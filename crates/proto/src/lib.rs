@@ -148,6 +148,12 @@ pub enum MatKind {
     Lossless = 2,
     /// PyroWave lossy materializer.
     Lossy = 3,
+    /// Vulkan Video H.264 all-intra: `encode` is scanout conversion + encode.
+    H264 = 4,
+    /// Vulkan Video H.265 all-intra.
+    H265 = 5,
+    /// Vulkan Video AV1 all-intra.
+    Av1 = 6,
 }
 
 impl MatKind {
@@ -156,6 +162,9 @@ impl MatKind {
             1 => MatKind::Raw,
             2 => MatKind::Lossless,
             3 => MatKind::Lossy,
+            4 => MatKind::H264,
+            5 => MatKind::H265,
+            6 => MatKind::Av1,
             _ => MatKind::None,
         }
     }
@@ -167,6 +176,9 @@ impl MatKind {
             MatKind::Raw => "raw",
             MatKind::Lossless => "lossless",
             MatKind::Lossy => "lossy",
+            MatKind::H264 => "h264",
+            MatKind::H265 => "h265",
+            MatKind::Av1 => "av1",
         }
     }
 
@@ -185,6 +197,11 @@ impl MatKind {
             // into the slot. (The Vulkan dmabuf import happens in prepare,
             // before the t1s stamp, so it is not part of this span.)
             MatKind::Lossy => ["encode", "packetize", "", "", "", ""],
+            // Vulkan Video all-intra: one encode stage covering scanout
+            // conversion (when used) and the hardware encode/copy-out.
+            MatKind::H264 | MatKind::H265 | MatKind::Av1 => {
+                ["encode", "", "", "", "", ""]
+            }
         }
     }
 }
@@ -1100,6 +1117,20 @@ impl<T: Read + Write> Conn<T> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn mat_kind_round_trips_new_video_codecs() {
+        for (kind, name) in [
+            (MatKind::H264, "h264"),
+            (MatKind::H265, "h265"),
+            (MatKind::Av1, "av1"),
+        ] {
+            assert_eq!(MatKind::from_u8(kind as u8), kind);
+            assert_eq!(kind.name(), name);
+            assert_eq!(kind.labels()[0], "encode");
+        }
+        assert_eq!(MatKind::from_u8(0xff), MatKind::None);
+    }
 
     #[test]
     fn encrypted_conn_round_trip() {
