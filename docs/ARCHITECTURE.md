@@ -252,7 +252,11 @@ Version 21 adds Moonlight-style per-session stream options to `Hello`:
 `stream_bitrate_kbps` (single bitrate target: H.264 target or lossy
 bitstream budget; 0 = codec default), and `frame_pacing` (0 balanced/auto,
 1 lowest latency, 2 balanced, 3 cap-FPS, 4 smoothest). There is no server-wide
-`--fps` or `--pace`; pacing and FPS are per-session client requests.
+`--fps` or `--pace`; pacing and FPS are per-session client requests. In the
+shared encoded producer the FPS cap is applied against **capture timestamps**
+(with a 10% tolerance), not against post-encode completion time; otherwise
+encoder latency was counted as part of the frame period and a 60 fps request
+could skip every other 60 Hz frame.
 
 `Stamp` carries the per-frame server pipeline timestamps (`t0`, `t0d`, `t0p`,
 `t1s`, `t1`, `t2`, `t2c`, …) on a cross-host comparable wall clock; `Ping`/

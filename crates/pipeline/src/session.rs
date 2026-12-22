@@ -4,7 +4,7 @@
 //! `FrameCodec`, and returns encoded access units to the backend thread.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use rdma_display_capture::{CaptureEvent, CaptureSource, ScreenSize};
@@ -27,7 +27,10 @@ pub struct VideoSession {
     screen: Arc<ScreenSize>,
     stop: Stop,
     out: Vec<u8>,
-    last_output: Option<Instant>,
+    /// Capture timestamp (`t0`) of the last frame that passed the fps cap.
+    /// Comparing source timestamps (not post-encode wall time) avoids counting
+    /// encoder latency against the frame interval and halving a 60 fps stream.
+    last_output_t0: u64,
     /// Capture timestamp of the previous source event, for the source-period
     /// estimate. Updated for every source frame, including frames skipped by
     /// the fps gate, so it tracks the source cadence rather than the consumer.
@@ -57,7 +60,7 @@ impl VideoSession {
             screen,
             stop,
             out: Vec::new(),
-            last_output: None,
+            last_output_t0: 0,
             last_capture_t0: 0,
         })
     }
@@ -90,16 +93,8 @@ impl VideoSession {
                 0
             };
             self.last_capture_t0 = t0_unix_us;
-            if self.stream.fps > 0 {
-                let period = Duration::from_secs_f64(1.0 / self.stream.fps as f64);
-                // Small tolerance so a 60 Hz source isn't halved by a 16.0 ms
-                // capture interval when the client asks for 60 FPS.
-                let threshold = period.mul_f64(0.90);
-                if let Some(last) = self.last_output {
-                    if last.elapsed() < threshold {
-                        continue;
-                    }
-                }
+            if !fps_gate_accepts(self.last_output_t0, t0_unix_us, self.stream.fps) {
+                continue;
             }
             let f = &d.format;
             let key = (f.width, f.height, f.stride, f.frame_bytes() as usize);
@@ -132,7 +127,7 @@ impl VideoSession {
             let t1_unix_us = rdma_display_proto::unix_now_us();
             let (width, height) = (f.width, f.height);
             self.screen.set(width, height);
-            self.last_output = Some(Instant::now());
+            self.last_output_t0 = t0_unix_us;
             return Ok(Some(EncodedVideo {
                 codec: self.codec.id(),
                 data: coded,
@@ -153,8 +148,40 @@ impl VideoSession {
     }
 }
 
+/// Frame-rate cap used by the shared encoded producer. The comparison uses
+/// capture timestamps with a small tolerance so a 60 Hz source (16.67 ms)
+/// isn't halved by a 16 ms interval, and encoder latency after capture is not
+/// counted as part of the cap period.
+fn fps_gate_accepts(last_t0: u64, current_t0: u64, fps: u16) -> bool {
+    if fps == 0 || last_t0 == 0 || current_t0 <= last_t0 {
+        return true;
+    }
+    let period_us = 1_000_000 / fps as u64;
+    let threshold_us = period_us * 9 / 10;
+    current_t0 - last_t0 >= threshold_us
+}
+
 impl Drop for VideoSession {
     fn drop(&mut self) {
         self.source.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fps_gate_accepts;
+
+    #[test]
+    fn fps_gate_uses_capture_period_not_encoder_completion() {
+        assert!(fps_gate_accepts(0, 1_000_000, 60));
+        assert!(fps_gate_accepts(1_000_000, 1_016_667, 60));
+        assert!(fps_gate_accepts(1_000_000, 1_016_000, 60));
+        assert!(!fps_gate_accepts(1_000_000, 1_008_000, 60));
+        assert!(fps_gate_accepts(1_000_000, 1_033_334, 60));
+        // 30 fps cap skips every other 60 Hz capture.
+        assert!(!fps_gate_accepts(1_000_000, 1_016_667, 30));
+        assert!(fps_gate_accepts(1_000_000, 1_033_334, 30));
+        // Uncapped always accepts.
+        assert!(fps_gate_accepts(1_000_000, 1_000_001, 0));
     }
 }
