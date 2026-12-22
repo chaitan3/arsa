@@ -2328,9 +2328,14 @@ fn run_capture(
                 if let Some(slot) = link.try_claim_slot() {
                     // slot claimed: pickup -> here is the slot-credit wait
                     let t1s = rdma_display_proto::unix_now_us();
+                    let issue_started = std::time::Instant::now();
                     let out = link.slot_bytes_mut(slot);
                     match mat.issue_frame(slot, out) {
                         Ok(true) => {
+                            // The fps cap is anchored at when this frame was
+                            // taken/issued, not after finish+post, so encoder
+                            // and transport work don't stretch the interval.
+                            last_send = Some(issue_started);
                             issued.push_back((slot, t0_unix_us, t0d, t0p, t1s));
                             frame_dirty = false;
                         }
@@ -2348,6 +2353,7 @@ fn run_capture(
                     }
                 }
             } else {
+                let send_started = std::time::Instant::now();
                 match link.send_frame_checked(
                     |slot, mem| {
                         // Raw dma-buf direct: the scanout MR already holds the
@@ -2410,7 +2416,9 @@ fn run_capture(
                 ) {
                     Ok(Some(seq)) => {
                         frame_dirty = false;
-                        last_send = Some(std::time::Instant::now());
+                        // Anchor the cap at the send start (before materialize,
+                        // encode and transport), not at completion.
+                        last_send = Some(send_started);
                         if client_metrics {
                             push_bounded(&mut coded_sizes, link.last_sent_bytes(), 256);
                         }
@@ -2491,7 +2499,6 @@ fn run_capture(
                     mat_times,
                 ) {
                     Ok(Some(seq)) => {
-                        last_send = Some(std::time::Instant::now());
                         if client_metrics {
                             push_bounded(&mut coded_sizes, link.last_sent_bytes(), 256);
                         }

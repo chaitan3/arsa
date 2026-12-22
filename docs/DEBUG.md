@@ -593,7 +593,8 @@ the app's resolution/FPS/bitrate/frame-pacing fields, which are sent in
 `Hello` as `stream_fps`/`stream_bitrate_kbps`/`frame_pacing` (protocol v21).
 The server logs `[server] stream options: fps=... bitrate=... pacing=...`.
 The encoded producer checks the `fps` cap against capture timestamps so
-encoder work does not halve the requested cadence.
+encoder work does not halve the requested cadence; the legacy raw/lossless/
+PyroWave loop anchors its cap at send/issue start rather than completion.
 
 If the app shows `video decoder stopped` or a black screen while logcat only
 reaches `[media] MediaCodec H.264 ... configured` with no `first decoded frame`,
