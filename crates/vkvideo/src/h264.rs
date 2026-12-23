@@ -7,7 +7,7 @@ use anyhow::{bail, ensure, Context, Result};
 use ash::vk;
 use ash::vk::native::*;
 
-use crate::device::{align_up, Buffer, ImageResource, VideoContext, VideoQueue};
+use crate::device::{align_up, Buffer, ImageResource, ReusableSubmit, VideoContext, VideoQueue};
 use rdma_display_vkcore::VkCore;
 use crate::frame::EncodedFrame;
 use crate::surface::PlaneViews;
@@ -477,6 +477,7 @@ pub struct H264Encoder {
     input_views: PlaneViews,
     input_layout: vk::ImageLayout,
     converter: Option<crate::convert::BgraNv12Converter>,
+    submit: ReusableSubmit,
     dpb: [ImageResource; 2],
     staging: Buffer,
     bitstream: Buffer,
@@ -566,6 +567,7 @@ impl H264Encoder {
         );
 
         let query_pool = create_encode_query_pool(&context, profile.profile())?;
+        let submit = ReusableSubmit::new(&context.device, queue.queue, queue.family)?;
 
         let input = context.create_nv12_image(
             config.width,
@@ -647,6 +649,7 @@ impl H264Encoder {
             input_views,
             input_layout: vk::ImageLayout::UNDEFINED,
             converter: None,
+            submit,
             dpb: [dpb0, dpb1],
             staging,
             bitstream,
@@ -748,7 +751,6 @@ impl H264Encoder {
         let bitstream_range = self.bitstream_range;
         let session = self.session.handle();
         let session_params = self.session.params();
-        let queue = self.queue;
         let width = self.config.width;
         let height = self.config.height;
         let qp = self.rate.qp() as i32;
@@ -873,7 +875,7 @@ impl H264Encoder {
         };
 
         let context = self.context.clone();
-        context.one_shot(&queue, |cb| unsafe {
+        self.submit.run(|cb| unsafe {
             let dev = &context.device;
             if let Some(staging_buf) = staging_buf {
                 // Content arrives from the host-visible staging buffer.

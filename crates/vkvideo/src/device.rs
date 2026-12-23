@@ -86,6 +86,118 @@ pub(crate) struct VideoQueue {
     pub(crate) command_pool: vk::CommandPool,
 }
 
+/// Reusable one-command-buffer submission on one queue. The encode hot path
+/// submits two short command buffers per frame; allocating/freeing the command
+/// buffer and creating/destroying a fence each time costs ~0.6 ms/frame on the
+/// reference NVIDIA driver. Keep one reset-able command buffer and one fence
+/// per queue and reuse them instead.
+pub(crate) struct ReusableSubmit {
+    device: ash::Device,
+    queue: vk::Queue,
+    command_pool: vk::CommandPool,
+    command_buffer: vk::CommandBuffer,
+    fence: vk::Fence,
+}
+
+impl ReusableSubmit {
+    pub(crate) fn new(device: &ash::Device, queue: vk::Queue, family: u32) -> Result<Self> {
+        unsafe {
+            let command_pool = device
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo {
+                        flags: vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
+                        queue_family_index: family,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .context("create reusable command pool")?;
+            let command_buffer = match device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo {
+                    command_pool,
+                    level: vk::CommandBufferLevel::PRIMARY,
+                    command_buffer_count: 1,
+                    ..Default::default()
+                },
+            ) {
+                Ok(v) => v[0],
+                Err(e) => {
+                    device.destroy_command_pool(command_pool, None);
+                    return Err(e.into());
+                }
+            };
+            let fence = match device.create_fence(&vk::FenceCreateInfo::default(), None) {
+                Ok(f) => f,
+                Err(e) => {
+                    device.destroy_command_pool(command_pool, None);
+                    return Err(e.into());
+                }
+            };
+            Ok(Self {
+                device: device.clone(),
+                queue,
+                command_pool,
+                command_buffer,
+                fence,
+            })
+        }
+    }
+
+    /// Record, submit, and wait for one command buffer. The fence is reset
+    /// immediately after a successful wait so the next call starts clean.
+    pub(crate) fn run<F: FnOnce(vk::CommandBuffer) -> Result<()>>(
+        &mut self,
+        record: F,
+    ) -> Result<()> {
+        unsafe {
+            self.device
+                .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
+                .context("reset reusable command buffer")?;
+            self.device
+                .begin_command_buffer(
+                    self.command_buffer,
+                    &vk::CommandBufferBeginInfo {
+                        flags: vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT,
+                        ..Default::default()
+                    },
+                )
+                .context("begin reusable command buffer")?;
+            if let Err(e) = record(self.command_buffer) {
+                let _ = self.device.end_command_buffer(self.command_buffer);
+                return Err(e);
+            }
+            self.device
+                .end_command_buffer(self.command_buffer)
+                .context("end reusable command buffer")?;
+            let cbs = [self.command_buffer];
+            let submit = vk::SubmitInfo {
+                command_buffer_count: 1,
+                p_command_buffers: cbs.as_ptr(),
+                ..Default::default()
+            };
+            self.device
+                .queue_submit(self.queue, &[submit], self.fence)
+                .context("queue submit reusable command buffer")?;
+            self.device
+                .wait_for_fences(&[self.fence], true, u64::MAX)
+                .context("wait for reusable submit fence")?;
+            self.device
+                .reset_fences(&[self.fence])
+                .context("reset reusable submit fence")?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ReusableSubmit {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_fence(self.fence, None);
+            self.device.destroy_command_pool(self.command_pool, None);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct QFamilyInfo {
     flags: vk::QueueFlags,

@@ -12,6 +12,8 @@ use anyhow::{ensure, Context, Result};
 use ash::vk;
 use rdma_display_vkcore::VkCore;
 
+use crate::device::ReusableSubmit;
+
 const CONVERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bgra_to_nv12.spv"));
 
 pub(crate) struct BgraNv12Converter {
@@ -29,6 +31,7 @@ pub(crate) struct BgraNv12Converter {
     uv_memory: vk::DeviceMemory,
     uv_size: u64,
     layout: vk::ImageLayout,
+    submit: ReusableSubmit,
 }
 
 impl BgraNv12Converter {
@@ -42,6 +45,7 @@ impl BgraNv12Converter {
             core.shader_storage_image_extended_formats,
             "device lacks shaderStorageImageExtendedFormats"
         );
+        let submit = ReusableSubmit::new(&core.device, core.queue, core.queue_family)?;
         let mut families = vec![core.queue_family];
         if video_family != core.queue_family {
             families.push(video_family);
@@ -239,6 +243,7 @@ impl BgraNv12Converter {
                 uv_memory,
                 uv_size,
                 layout: vk::ImageLayout::UNDEFINED,
+                submit,
             })
         }
     }
@@ -274,13 +279,20 @@ impl BgraNv12Converter {
             base_array_layer: 0,
             layer_count: 1,
         };
-        core.one_shot_result(|cb| unsafe {
+        let y_image = self.y_image;
+        let uv_buffer = self.uv_buffer;
+        let uv_size = self.uv_size;
+        let pipeline = self.pipeline;
+        let pipeline_layout = self.pipeline_layout;
+        let set = self.set;
+        let dev = &core.device;
+        self.submit.run(|cb| unsafe {
             let to_general = vk::ImageMemoryBarrier {
                 old_layout: old,
                 new_layout: vk::ImageLayout::GENERAL,
                 src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
                 dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                image: self.y_image,
+                image: y_image,
                 subresource_range: range,
                 src_access_mask: if old == vk::ImageLayout::UNDEFINED {
                     vk::AccessFlags::empty()
@@ -291,7 +303,7 @@ impl BgraNv12Converter {
                 ..Default::default()
             };
             let barriers = [to_general];
-            core.device.cmd_pipeline_barrier(
+            dev.cmd_pipeline_barrier(
                 cb,
                 vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -300,24 +312,24 @@ impl BgraNv12Converter {
                 &[],
                 &barriers,
             );
-            core.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline);
-            core.device.cmd_bind_descriptor_sets(
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+            dev.cmd_bind_descriptor_sets(
                 cb,
                 vk::PipelineBindPoint::COMPUTE,
-                self.pipeline_layout,
+                pipeline_layout,
                 0,
-                &[self.set],
+                &[set],
                 &[],
             );
             let pc = [width, height, 0, 0];
-            core.device.cmd_push_constants(
+            dev.cmd_push_constants(
                 cb,
-                self.pipeline_layout,
+                pipeline_layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
                 std::slice::from_raw_parts(pc.as_ptr() as *const u8, 16),
             );
-            core.device.cmd_dispatch(cb, (width + 15) / 16, (height + 15) / 16, 1);
+            dev.cmd_dispatch(cb, (width + 15) / 16, (height + 15) / 16, 1);
             let to_src2 = vk::ImageMemoryBarrier2 {
                 src_stage_mask: vk::PipelineStageFlags2::COMPUTE_SHADER,
                 src_access_mask: vk::AccessFlags2::SHADER_WRITE,
@@ -327,7 +339,7 @@ impl BgraNv12Converter {
                 new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
                 dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                image: self.y_image,
+                image: y_image,
                 subresource_range: range,
                 ..Default::default()
             };
@@ -338,9 +350,9 @@ impl BgraNv12Converter {
                 dst_access_mask: vk::AccessFlags2::TRANSFER_READ,
                 src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
                 dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                buffer: self.uv_buffer,
+                buffer: uv_buffer,
                 offset: 0,
-                size: self.uv_size,
+                size: uv_size,
                 ..Default::default()
             };
             let dep = vk::DependencyInfo {
@@ -350,7 +362,7 @@ impl BgraNv12Converter {
                 p_buffer_memory_barriers: &uv_barrier,
                 ..Default::default()
             };
-            core.device.cmd_pipeline_barrier2(cb, &dep);
+            dev.cmd_pipeline_barrier2(cb, &dep);
             Ok(())
         })?;
         self.layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
