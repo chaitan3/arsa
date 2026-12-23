@@ -1979,7 +1979,7 @@ input[type=range]::-moz-range-thumb{width:20px;height:20px;border-radius:50%;bac
 <div id="s" class="show">connecting…</div>
 <div id="m"></div>
 <div id="ui">
- <button id="bcap" title="Capture / release mouse and keyboard (Ctrl+Alt+G)">Capture</button>
+ <button id="bcap" title="Grab / release mouse and keyboard (Ctrl+Alt+G)">Grab</button>
  <button id="bfs" title="Fullscreen (Ctrl+Alt+F)">Fullscreen</button>
  <button id="bend" title="End session (Ctrl+Alt+Q)">End</button>
 </div>
@@ -2195,7 +2195,7 @@ async function setCapture(on){
  if(on){
   resumeAudio();
   try{await c.requestPointerLock({unadjustedMovement:true})}
-  catch(_){try{await c.requestPointerLock()}catch(err){status('capture: '+err,true,true);return}}
+  catch(_){try{await c.requestPointerLock()}catch(err){status('grab: '+err,true,true);return}}
   await lockKeyboard();
  }else{
   try{document.exitPointerLock()}catch(_){}
@@ -2219,7 +2219,7 @@ function endSession(){
  if(returnUrl)setTimeout(goReturn,150);
 }
 function updateControls(){
- bcap.textContent=captureOn?'Release':'Capture';bcap.classList.toggle('on',captureOn);
+ bcap.textContent=captureOn?'Release':'Grab';bcap.classList.toggle('on',captureOn);
  bfs.textContent=document.fullscreenElement?'Windowed':'Fullscreen';
  ui.classList.toggle('off',captureOn);
 }
@@ -2253,7 +2253,7 @@ document.addEventListener('pointerlockchange',()=>{
  captureOn=document.pointerLockElement===c;
  if(!captureOn)releaseKeys();
  updateControls();
- status(captureOn?'input captured — Esc releases':'input released');
+ status(captureOn?'input grabbed — Esc releases':'input released');
 });
 document.addEventListener('pointerlockerror',()=>status('pointer lock unavailable',true,true));
 document.addEventListener('fullscreenchange',()=>{updateControls();applyCanvasLayout();if(captureOn)lockKeyboard()});
@@ -2483,7 +2483,7 @@ function startStream(){
  ui.style.display='flex';
  m.classList.remove('show');
  bend.textContent='End';bend.title='End session (Ctrl+Alt+Q)';bend.onclick=endSession;
- bcap.textContent='Capture';bcap.classList.remove('on');
+ bcap.textContent='Grab';bcap.classList.remove('on');
  bfs.textContent='Fullscreen';
  ui.classList.remove('off');
  status('connecting…',true);

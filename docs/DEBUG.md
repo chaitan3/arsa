@@ -587,7 +587,7 @@ the browser tab is starved or the audio device/session is wrong, not packet
 loss. The Audio button/`Ctrl+Alt+A` toggles mute.
 
 **Web mouse/keyboard does not reach the guest.** Click the canvas to request
-pointer lock (or press Capture/`Ctrl+Alt+G`). `Esc` is browser-controlled and
+pointer lock (or press Grab/`Ctrl+Alt+G`). `Esc` is browser-controlled and
 releases pointer lock; browser-reserved shortcuts cannot be captured reliably.
 Pressed keys/buttons/gamepads are released on blur, tab hide, pointer-lock
 exit, and disconnect, so re-capture after switching windows. Web mode has

@@ -54,7 +54,7 @@ local/LAN use, not a replacement for the native zero-copy client.
   WebCodecs/Canvas, with keyboard/mouse/gamepad input, optional PCM audio, an
   initial Material 3 stream-options config screen (resolution/FPS/bitrate/
   frame pacing/video scaling/audio/metrics, saved locally), minimal on-stream
-  Capture/Fullscreen/End buttons, and a client-side metrics overlay. With
+  Grab/Fullscreen/End buttons, and a client-side metrics overlay. With
   `--apps`, `/?app=NAME` launches that server-defined app. A browser pairs once
   with a one-time PIN printed by the server and is remembered with an HttpOnly
   cookie.
@@ -285,14 +285,14 @@ and a non-current resolution is requested from the compositor display-control
 backend like a native session (best-effort, restored when idle). WebTransport
 is deferred because it requires HTTPS, while the built-in listener has no TLS.
 
-Click the canvas (or press **Capture**) once to start pointer lock and audio;
+Click the canvas (or press **Grab**) once to start pointer lock and audio;
 `AudioContext` needs that user gesture. The on-stream strip is minimal — only
-**Capture**, **Fullscreen**, and **End** buttons — since audio, scaling, and
+**Grab**, **Fullscreen**, and **End** buttons — since audio, scaling, and
 metrics are configured on the initial screen. These shortcuts remain:
 
 | Shortcut | Action |
 | --- | --- |
-| `Ctrl+Alt+G` | Capture / release mouse and keyboard |
+| `Ctrl+Alt+G` | Grab / release mouse and keyboard |
 | `Ctrl+Alt+F` | Toggle fullscreen |
 | `Ctrl+Alt+M` | Toggle the client-side metrics overlay |
 | `Ctrl+Alt+A` | Mute / unmute audio |

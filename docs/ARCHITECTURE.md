@@ -497,7 +497,7 @@ screen matching Android's Stream card (Resolution, Frame rate, Bitrate, Frame
 pacing, Video scaling, Play audio, Show metrics overlay) with no connection or
 apps cards, saved in `localStorage`; Start opens the WebSocket. Video scaling is
 client-side (Stretch, Keep aspect ratio with black bars, or native 1:1
-Centered). The on-stream strip is reduced to Capture, Fullscreen, and End;
+Centered). The on-stream strip is reduced to Grab, Fullscreen, and End;
 Metrics and Audio moved to the config screen, though `Ctrl+Alt+M/A` shortcuts
 still toggle them at runtime. `Ctrl+Alt+G/F/Q` match the remaining buttons;
 `Esc` remains browser-controlled (it releases pointer lock and may exit
