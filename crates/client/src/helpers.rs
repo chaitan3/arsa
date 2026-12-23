@@ -292,8 +292,39 @@ pub(crate) fn init_logging(verbose: bool) {
         "warn,rdma_display=info,arsa_client=info"
     };
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default))
-        .format(|buf, record| writeln!(buf, "[{}] {}", record.level(), record.args()))
+        .format(|buf, record| {
+            writeln!(
+                buf,
+                "[{}] [{}] {}",
+                log_timestamp(),
+                record.level(),
+                record.args()
+            )
+        })
         .init();
+}
+
+/// UTC wall-clock timestamp with millisecond precision, for correlating server
+/// and client logs and measuring startup phases.
+fn log_timestamp() -> String {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = dur.as_secs() as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::gmtime_r(&secs, &mut tm);
+    }
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        dur.subsec_millis()
+    )
 }
 
 /// Append the default signaling port when the user gives only a host or IP

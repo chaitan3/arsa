@@ -174,6 +174,7 @@ impl MediaBackend {
         consumer: ActiveConsumer,
         config: MediaConfig,
     ) -> Result<MediaLease> {
+        let acquire_started = Instant::now();
         if consumer == ActiveConsumer::Idle {
             bail!("cannot acquire an idle media session");
         }
@@ -246,7 +247,11 @@ impl MediaBackend {
         }
         st.worker = Some(worker);
         drop(st);
-        log::info!("[media] acquired by {:?}", consumer);
+        log::info!(
+            "[media] acquired by {:?} in {} ms",
+            consumer,
+            acquire_started.elapsed().as_millis()
+        );
         Ok(MediaLease {
             backend: self.clone(),
             consumer,

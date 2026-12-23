@@ -133,26 +133,35 @@ impl FrameCodec {
         self.scanout = false;
         self.video = None;
         self.video_context = None;
+        let configure_started = std::time::Instant::now();
         match codec {
             rdma_display_codec::Codec::Raw | rdma_display_codec::Codec::Lossy => {}
             rdma_display_codec::Codec::Lossless => {
                 let geom = rdma_display_codec::Geometry::new(width, height, stride);
                 self.geom = Some(geom);
+                let started = std::time::Instant::now();
                 self.vk = Some(
                     rdma_display_vkcodec::Encoder::with_core(gpu.core.clone(), geom)
                         .context("lossless Vulkan encoder (no CPU fallback)")?,
                 );
                 log::info!("[server] lossless encoder: GPU (Vulkan compute)");
+                log::debug!(
+                    "[server] lossless encoder configured in {} ms",
+                    started.elapsed().as_millis()
+                );
             }
             rdma_display_codec::Codec::H264
             | rdma_display_codec::Codec::H265
             | rdma_display_codec::Codec::Av1 => {
                 let geom = rdma_display_codec::Geometry::new(width, height, stride);
                 self.geom = Some(geom);
+                let context_started = std::time::Instant::now();
                 let ctx = rdma_display_vkvideo::VideoContext::from_core(gpu.core.clone())
                     .context("Vulkan Video shared device")?;
+                let context_ms = context_started.elapsed().as_millis();
                 let fps = if requested_fps == 0 { 60 } else { requested_fps };
                 let max_packet = frame_bytes as u64;
+                let encoder_started = std::time::Instant::now();
                 self.video = Some(match codec {
                     rdma_display_codec::Codec::H264 => VideoEncoder::H264(
                         rdma_display_vkvideo::H264Encoder::new(
@@ -178,11 +187,14 @@ impl FrameCodec {
                     ),
                     _ => unreachable!(),
                 });
+                let encoder_ms = encoder_started.elapsed().as_millis();
+                let converter_started = std::time::Instant::now();
                 self.video_scanout = match self.video.as_mut().expect("video encoder") {
                     VideoEncoder::H264(e) => e.prepare_bgra_scanout(&gpu.core).is_ok(),
                     VideoEncoder::H265(e) => e.prepare_bgra_scanout(&gpu.core).is_ok(),
                     VideoEncoder::Av1(e) => e.prepare_bgra_scanout(&gpu.core).is_ok(),
                 };
+                let converter_ms = converter_started.elapsed().as_millis();
                 if !self.video_scanout {
                     log::warn!(
                         "[server] {}: GPU scanout conversion unavailable; using materializer",
@@ -191,8 +203,18 @@ impl FrameCodec {
                 }
                 self.video_context = Some(ctx);
                 log::info!(
-                    "[server] {} hardware encoder: Vulkan Video all-intra",
-                    codec.name()
+                    "[server] {} hardware encoder: Vulkan Video all-intra ({}x{})",
+                    codec.name(),
+                    width,
+                    height
+                );
+                log::debug!(
+                    "[server] {} encoder setup: context {} ms, encoder {} ms, scanout converter {} ms (total {} ms)",
+                    codec.name(),
+                    context_ms,
+                    encoder_ms,
+                    converter_ms,
+                    configure_started.elapsed().as_millis()
                 );
             }
         }
@@ -267,7 +289,14 @@ impl FrameCodec {
         Ok(n)
     }
 
-    fn encode_video_scanout(&mut self, out: &mut [u8]) -> Result<usize> {
+    /// Encode the imported Vulkan Video scanout and return the coded packet
+    /// directly, without copying it through a staging slice first. The shared
+    /// encoded session uses this so the driver's packet `Vec` becomes
+    /// `EncodedVideo.data` and only the final transport write copies it.
+    pub fn encode_video_scanout_owned(
+        &mut self,
+    ) -> Result<(Vec<u8>, rdma_display_proto::MatTimes)> {
+        let started = std::time::Instant::now();
         let gpu = self.gpu.clone().context("Vulkan Video scanout GPU")?;
         let img = self
             .last_image
@@ -288,15 +317,17 @@ impl FrameCodec {
             VideoEncoder::H265(e) => e.encode_bgra_scanout(&gpu.core, view)?,
             VideoEncoder::Av1(e) => e.encode_bgra_scanout(&gpu.core, view)?,
         };
-        let n = encoded.data.len();
-        ensure!(
-            n <= out.len(),
-            "video packet {n} exceeds staging slot {}",
-            out.len()
-        );
-        out[..n].copy_from_slice(&encoded.data);
+        let encode_us = started.elapsed().as_micros() as u64;
+        let kind = match self.video.as_ref().context("video encoder")? {
+            VideoEncoder::H264(_) => rdma_display_proto::MatKind::H264,
+            VideoEncoder::H265(_) => rdma_display_proto::MatKind::H265,
+            VideoEncoder::Av1(_) => rdma_display_proto::MatKind::Av1,
+        };
         self.first = false;
-        Ok(n)
+        Ok((
+            encoded.data,
+            rdma_display_proto::MatTimes::new(kind, [encode_us, 0, 0, 0, 0, 0]),
+        ))
     }
 
     pub fn has_gpu(&self) -> bool {
@@ -374,19 +405,15 @@ impl FrameCodec {
         out: &mut [u8],
     ) -> Result<(bool, usize, rdma_display_proto::MatTimes)> {
         if self.video.is_some() {
-            let started = std::time::Instant::now();
-            let n = self.encode_video_scanout(out)?;
-            let encode_us = started.elapsed().as_micros() as u64;
-            let kind = match self.video.as_ref().expect("video encoder") {
-                VideoEncoder::H264(_) => rdma_display_proto::MatKind::H264,
-                VideoEncoder::H265(_) => rdma_display_proto::MatKind::H265,
-                VideoEncoder::Av1(_) => rdma_display_proto::MatKind::Av1,
-            };
-            return Ok((
-                true,
-                n,
-                rdma_display_proto::MatTimes::new(kind, [encode_us, 0, 0, 0, 0, 0]),
-            ));
+            let (data, mat) = self.encode_video_scanout_owned()?;
+            let n = data.len();
+            ensure!(
+                n <= out.len(),
+                "video packet {n} exceeds staging slot {}",
+                out.len()
+            );
+            out[..n].copy_from_slice(&data);
+            return Ok((true, n, mat));
         }
         let staging = self.staging.lock().unwrap().clone();
         let target = staging.as_ref().and_then(|s| {

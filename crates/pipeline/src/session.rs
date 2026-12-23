@@ -4,7 +4,7 @@
 //! `FrameCodec`, and returns encoded access units to the backend thread.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rdma_display_capture::{CaptureEvent, CaptureSource, ScreenSize};
@@ -35,6 +35,14 @@ pub struct VideoSession {
     /// estimate. Updated for every source frame, including frames skipped by
     /// the fps gate, so it tracks the source cadence rather than the consumer.
     last_capture_t0: u64,
+    /// Backend producer start time, for startup diagnostics.
+    started: Instant,
+    first_capture_logged: bool,
+    first_frame_logged: bool,
+}
+
+fn is_video_codec(codec: Codec) -> bool {
+    matches!(codec, Codec::H264 | Codec::H265 | Codec::Av1)
 }
 
 impl VideoSession {
@@ -62,6 +70,9 @@ impl VideoSession {
             out: Vec::new(),
             last_output_t0: 0,
             last_capture_t0: 0,
+            started: Instant::now(),
+            first_capture_logged: false,
+            first_frame_logged: false,
         })
     }
 
@@ -96,10 +107,24 @@ impl VideoSession {
             if !fps_gate_accepts(self.last_output_t0, t0_unix_us, self.stream.fps) {
                 continue;
             }
+            if !self.first_capture_logged {
+                self.first_capture_logged = true;
+                log::debug!(
+                    "[media] first scanout event after {} ms ({}x{}, codec {})",
+                    self.started.elapsed().as_millis(),
+                    d.format.width,
+                    d.format.height,
+                    self.codec.name()
+                );
+            }
             let f = &d.format;
             let key = (f.width, f.height, f.stride, f.frame_bytes() as usize);
+            let mut configure_ms = 0u128;
             if self.geometry != Some(key) {
-                self.out.resize(key.3, 0);
+                let configure_started = Instant::now();
+                if !is_video_codec(self.codec) {
+                    self.out.resize(key.3, 0);
+                }
                 self.fc.configure(
                     &self.gpu,
                     &self.staging,
@@ -111,23 +136,56 @@ impl VideoSession {
                     self.stream.fps as u32,
                     self.stream.bitrate_kbps,
                 )?;
+                configure_ms = configure_started.elapsed().as_millis();
+                log::debug!(
+                    "[media] {} configured {}x{} in {} ms",
+                    self.codec.name(),
+                    f.width,
+                    f.height,
+                    configure_ms
+                );
                 self.geometry = Some(key);
             }
             let picked = rdma_display_proto::unix_now_us();
             if t0_unix_us == 0 || picked.saturating_sub(t0_unix_us) > 1_000_000 {
                 t0_unix_us = picked;
             }
+            let scanout_started = Instant::now();
             self.fc.set_scanout(&d)?;
+            let scanout_ms = scanout_started.elapsed().as_millis();
             let t0p_unix_us = rdma_display_proto::unix_now_us();
-            let (_, n, mat) = self.fc.encode_scanout(0, &mut self.out)?;
-            if n == 0 {
-                continue;
-            }
-            let coded = self.out[..n].to_vec();
+            let encode_started = Instant::now();
+            let (coded, mat) = if is_video_codec(self.codec) {
+                let (data, mat) = self.fc.encode_video_scanout_owned()?;
+                if data.is_empty() {
+                    continue;
+                }
+                (data, mat)
+            } else {
+                let (_, n, mat) = self.fc.encode_scanout(0, &mut self.out)?;
+                if n == 0 {
+                    continue;
+                }
+                (self.out[..n].to_vec(), mat)
+            };
+            let encode_ms = encode_started.elapsed().as_millis();
             let t1_unix_us = rdma_display_proto::unix_now_us();
             let (width, height) = (f.width, f.height);
             self.screen.set(width, height);
             self.last_output_t0 = t0_unix_us;
+            if !self.first_frame_logged {
+                self.first_frame_logged = true;
+                log::debug!(
+                    "[media] first encoded frame after {} ms (configure {} ms, scanout import {} ms, encode {} ms, {} B, {}x{})",
+                    self.started.elapsed().as_millis(),
+                    configure_ms,
+                    scanout_ms,
+                    encode_ms,
+                    coded.len(),
+                    width,
+                    height
+                );
+            }
             return Ok(Some(EncodedVideo {
                 codec: self.codec.id(),
                 data: coded,

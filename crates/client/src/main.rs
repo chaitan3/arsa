@@ -355,8 +355,11 @@ fn main() -> Result<()> {
     let mut presenter = match output.as_str() {
         "none" => None,
         "vk" => {
+            let presenter_started = Instant::now();
             let p = wayland::Presenter::new(link.meta.width, link.meta.height, input_tx, fullscreen, grab)?;
+            let presenter_ms = presenter_started.elapsed().as_millis();
             let (swap_w, swap_h) = p.buffer_size();
+            let renderer_started = Instant::now();
             // Keep the Renderer first in the tuple: its Drop destroys the
             // swapchain/surface, and NVIDIA's Wayland WSI needs the Presenter's
             // wl_display/wl_surface to still be alive at that point.
@@ -373,6 +376,11 @@ fn main() -> Result<()> {
                 metrics_on,
                 scale_filter,
             )?;
+            log::debug!(
+                "[client] presenter setup: wayland {} ms, renderer {} ms",
+                presenter_ms,
+                renderer_started.elapsed().as_millis()
+            );
             Some((renderer, p))
         }
         other => bail!("--output must be none|vk, got {other:?}"),
@@ -603,6 +611,14 @@ fn main() -> Result<()> {
                 }
                 if let Some(m) = metrics.as_mut() {
                     m.record(seq, t3, t4, t5, fb);
+                }
+                if frames == 0 {
+                    log::debug!(
+                        "[client] first frame presented t={} ms (decode+acquire {} us, present {} us, seq {seq})",
+                        t0.elapsed().as_millis(),
+                        t4.saturating_sub(t3),
+                        t5.saturating_sub(t4)
+                    );
                 }
                 last_seq = seq;
                 frames += 1;

@@ -90,7 +90,10 @@ misleading. The Vulkan Video all-intra codecs report one `encode` stage
 (scanout conversion when used + hardware encode/copy-out). Encoded sessions use
 the shared backend; their per-frame `MatTimes` and capture-to-capture interval
 travel with the packet so the detailed dump and frame pacing stay accurate for
-H.264, H.265, and AV1 as well as the legacy raw/lossless/PyroWave paths.
+H.264, H.265, and AV1 as well as the legacy raw/lossless/PyroWave paths. The
+shared encoded producer hands the encoder's own packet buffer to the
+`EncodedVideo` record directly, avoiding the intermediate `self.out` copy;
+only the native transport's final slot/TCP write copies the packet.
 
 ### Audio (`--audio`, the default)
 
@@ -171,12 +174,17 @@ preference defaults to Balanced so existing installs migrate off the old key.
 
 ## 2. Overlays, logs, and diagnostics
 
-Both native binaries log through `log` + `env_logger`. By default they print the
-user-facing lines — init, connection/disconnect, and feature-disabling failures
-(`info`/`warn`). `-v`/`--verbose` adds per-frame/per-event/setup/timing detail
-(`debug`). The `RUST_LOG` environment variable overrides either default, e.g.
-`RUST_LOG=rdma_display_capture=debug`. Output format is `[LEVEL] message` (the
-`[tag]` prefix is kept inside the message).
+Both native binaries log through `log` + `env_logger`. Every line carries a UTC
+millisecond timestamp: `[YYYY-MM-DDTHH:MM:SS.mmmZ] [LEVEL] message` (the
+`[tag]` prefix is kept inside the message), so server and client logs can be
+correlated directly. By default they print the user-facing lines — init,
+connection/disconnect, and feature-disabling failures (`info`/`warn`).
+`-v`/`--verbose` adds per-frame/per-event/setup/timing detail (`debug`). It also
+logs startup phases: `[media] first scanout event ...`, `[media] ... configured
+... in N ms`, encoder sub-phases (`context`/`encoder`/`scanout converter`),
+`[media] first encoded frame after ... ms` and the matching server/client
+first-frame-presented timings. The `RUST_LOG` environment variable overrides
+either default, e.g. `RUST_LOG=rdma_display_capture=debug`.
 
 - **`--metrics`** (client): unified friendly latency overlay (resolution/codec,
   FPS, bandwidth, Capture/Encoder/Network/Decode/Presentation/End-to-end) plus

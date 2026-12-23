@@ -85,8 +85,39 @@ fn init_logging(verbose: bool) {
         "warn,rdma_display=info,arsa_server=info"
     };
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default))
-        .format(|buf, record| writeln!(buf, "[{}] {}", record.level(), record.args()))
+        .format(|buf, record| {
+            writeln!(
+                buf,
+                "[{}] [{}] {}",
+                log_timestamp(),
+                record.level(),
+                record.args()
+            )
+        })
         .init();
+}
+
+/// UTC wall-clock timestamp with millisecond precision, for correlating server
+/// and client logs and measuring startup phases.
+fn log_timestamp() -> String {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = dur.as_secs() as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::gmtime_r(&secs, &mut tm);
+    }
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        dur.subsec_millis()
+    )
 }
 
 fn main() -> Result<()> {
@@ -1142,6 +1173,7 @@ fn run_capture(
     let mut native_lease: Option<MediaLease> = None;
     let mut legacy_lease: Option<MediaLease> = None;
     let mut native_last_seq = 0u64;
+    let mut first_encoded_frame_logged = false;
     // Sunshine-style app launched for the current session. Dropping/terminating
     // it kills the whole process group.
     let mut app_process: Option<apps::AppProcess> = None;
@@ -1218,6 +1250,7 @@ fn run_capture(
             native_lease = None;
             let _ = legacy_lease.take();
             native_last_seq = 0;
+            first_encoded_frame_logged = false;
             // put the display mode back if a session changed it (also covers a
             // client that requested a change and then never established a
             // session)
@@ -1859,6 +1892,7 @@ fn run_capture(
                         };
                         native_lease = Some(lease);
                         native_last_seq = 0;
+                        first_encoded_frame_logged = false;
                         log::info!("[server] encoded video: shared media backend acquired");
                         (None, None, input_tx)
                     } else {
@@ -2113,6 +2147,7 @@ fn run_capture(
                             native_lease = None;
                             let _ = legacy_lease.take();
                             native_last_seq = 0;
+                            first_encoded_frame_logged = false;
                             if let Some(w) = workers.take() {
                                 w.stop();
                             }
@@ -2173,9 +2208,23 @@ fn run_capture(
                     timing.t0p_unix_us,
                     timing.t0p_unix_us,
                 ) {
-                    Ok(Some(_)) => {
+                    Ok(Some(link_seq)) => {
                         if client_metrics {
                             push_bounded(&mut coded_sizes, link.last_sent_bytes(), 256);
+                        }
+                        if !first_encoded_frame_logged {
+                            first_encoded_frame_logged = true;
+                            if let Some(t) = session_connected_at {
+                                log::info!(
+                                    "[session] first frame {} ms after connect (encoded seq {link_seq}, {}x{}, {} B, capture {:.2} ms, encode {:.2} ms)",
+                                    t.elapsed().as_millis(),
+                                    packet.width,
+                                    packet.height,
+                                    total,
+                                    timing.capture_us() as f64 / 1000.0,
+                                    timing.encode_us() as f64 / 1000.0
+                                );
+                            }
                         }
                     }
                     Ok(None) => {}
