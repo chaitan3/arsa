@@ -324,7 +324,9 @@ printed by the server, and remembers the server in app-private storage. It
 offers Desktop or any `--apps` entry; first connection to a server pairs, then
 subsequent connections use Noise IK. The setup screen uses a Material 3
 card/field/dropdown/slider layout with inline pacing and scaling descriptions,
-validation and connection progress, plus a Material pairing PIN dialog.
+validation and connection progress, plus a Material pairing PIN dialog. A
+persisted Show metrics overlay switch controls the in-stream metrics panel;
+stream letterbox bars and the post-session setup background are black.
 Stream settings mirror Moonlight Android:
 resolution, FPS (30/60/90/120), bitrate (1–150 Mbit/s, default from the
 Moonlight resolution/FPS table), frame pacing (Lowest latency, Balanced —

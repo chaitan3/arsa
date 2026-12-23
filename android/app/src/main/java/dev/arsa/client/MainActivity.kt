@@ -102,6 +102,7 @@ class MainActivity : AppCompatActivity(), NativeCallback {
     private lateinit var bitrateSlider: Slider
     private lateinit var bitrateText: TextView
     private lateinit var audioSwitch: MaterialSwitch
+    private lateinit var metricsSwitch: MaterialSwitch
     private lateinit var connectButton: MaterialButton
     private lateinit var refreshAppsButton: MaterialButton
     private var surfaceReady = false
@@ -114,6 +115,7 @@ class MainActivity : AppCompatActivity(), NativeCallback {
     private var fpsIndex = 1
     private var pacingIndex = 1
     private var scaleIndex = SCALE_KEEP_ASPECT
+    private var showMetrics = true
     private var refreshingApps = false
     private var normalStatusColor = 0
     private var errorStatusColor = 0
@@ -190,6 +192,7 @@ class MainActivity : AppCompatActivity(), NativeCallback {
         bitrateSlider = findViewById(R.id.bitrateSlider)
         bitrateText = findViewById(R.id.bitrateText)
         audioSwitch = findViewById(R.id.audioSwitch)
+        metricsSwitch = findViewById(R.id.metricsSwitch)
         connectButton = findViewById(R.id.connectButton)
         refreshAppsButton = findViewById(R.id.refreshAppsButton)
 
@@ -270,6 +273,11 @@ class MainActivity : AppCompatActivity(), NativeCallback {
 
         connectButton.setOnClickListener { connect() }
         refreshAppsButton.setOnClickListener { refreshApps() }
+        metricsSwitch.setOnCheckedChangeListener { _, checked ->
+            showMetrics = checked
+            prefs.edit().putBoolean("show_metrics", checked).apply()
+            updateMetricsVisibility()
+        }
         metricsView.visibility = View.GONE
         setupInsets()
     }
@@ -360,6 +368,8 @@ class MainActivity : AppCompatActivity(), NativeCallback {
         bitrateUserSet = prefs.getBoolean("bitrate_user", false)
         if (!bitrateUserSet) updateDefaultBitrate()
         audioSwitch.isChecked = prefs.getBoolean("audio", true)
+        showMetrics = prefs.getBoolean("show_metrics", true)
+        metricsSwitch.isChecked = showMetrics
     }
 
     private fun savePrefs() {
@@ -373,6 +383,7 @@ class MainActivity : AppCompatActivity(), NativeCallback {
             .putInt("bitrate", bitrateSlider.value.toInt().coerceIn(1, 150))
             .putBoolean("bitrate_user", bitrateUserSet)
             .putBoolean("audio", audioSwitch.isChecked)
+            .putBoolean("show_metrics", showMetrics)
             .apply()
     }
 
@@ -574,6 +585,11 @@ class MainActivity : AppCompatActivity(), NativeCallback {
         statusProgress.visibility = if (busy) View.VISIBLE else View.GONE
     }
 
+    private fun updateMetricsVisibility() {
+        if (!::metricsView.isInitialized) return
+        metricsView.visibility = if (lastStatus == "connected" && showMetrics) View.VISIBLE else View.GONE
+    }
+
     private fun updateFromState(raw: String) {
         try {
             val o = JSONObject(raw)
@@ -623,7 +639,7 @@ class MainActivity : AppCompatActivity(), NativeCallback {
         }
         if (requestedOrientation != orientation) requestedOrientation = orientation
         setupScroll.visibility = if (connected) View.GONE else View.VISIBLE
-        metricsView.visibility = if (connected) View.VISIBLE else View.GONE
+        updateMetricsVisibility()
         if (!connected) {
             streamWidth = 0
             streamHeight = 0

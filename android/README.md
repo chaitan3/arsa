@@ -21,10 +21,12 @@ dropdowns, slider/switch controls, inline pacing/scaling descriptions, field
 validation, a connection progress indicator, and a Material pairing PIN
 dialog. The Connection card leads with Connect (disabled until a server
 address is entered, and focused on launch when a saved server is available),
-with port defaulting to 4791; App comes before Stream. The card column is
+with port defaulting to 4791; App comes before Stream. The Stream card includes
+a persisted **Show metrics overlay** switch (default on). The card column is
 centered and width-capped on tablets/TV, handles system-bar/cutout/IME insets
-edge-to-edge, and keeps the connected stream view immersive with only the
-metrics overlay and no on-stream controls.
+edge-to-edge, and keeps the connected stream view immersive with no on-stream
+controls; the viewport and letterbox bars are black, and the setup screen
+covers the last video frame with an opaque black background when a stream ends.
 
 The setup screen follows the device orientation; landscape is forced only
 while connecting/streaming. **Video scaling** is client-side only: `Stretch`

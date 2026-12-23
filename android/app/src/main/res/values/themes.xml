@@ -34,7 +34,7 @@
         <item name="colorSurfaceInverse">@color/arsa_on_surface</item>
         <item name="colorOnSurfaceInverse">@color/arsa_bg</item>
 
-        <item name="android:windowBackground">@color/arsa_bg</item>
+        <item name="android:windowBackground">@android:color/black</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLightStatusBar">false</item>

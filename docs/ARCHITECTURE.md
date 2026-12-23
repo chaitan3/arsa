@@ -911,9 +911,11 @@ The Android client is a native Rust client with a thin Kotlin shell:
   Stream card. It provides server host/port, pairing PIN dialog,
   resolution/FPS/bitrate/frame-pacing/video scaling settings (stretch to fill,
   keep aspect ratio fit, or native 1:1 centered), desktop/app selection via
-  `--apps` (`--list-apps` handshake), touch/mouse/keyboard/gamepad forwarding,
-  metrics and disconnect. The connected stream view stays full-screen
-  immersive with only the rounded metrics overlay and no on-stream controls.
+  `--apps` (`--list-apps` handshake), a persisted Show metrics overlay switch,
+  touch/mouse/keyboard/gamepad forwarding, metrics and disconnect. The
+  connected stream view stays full-screen immersive with black letterbox bars,
+  an optional rounded metrics overlay, and no on-stream controls; returning to
+  setup covers the last decoded frame with an opaque black background.
 - H.264 all-intra is the only codec for v1; the client requests codec id 3 and
   rejects any other server choice. Raw/lossless/PyroWave are not requested.
   The server picks an H.264 level from the negotiated resolution/FPS and the
