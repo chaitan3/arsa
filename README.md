@@ -51,10 +51,13 @@ local/LAN use, not a replacement for the native zero-copy client.
   `--apps` app selection, and Moonlight-style resolution/FPS/bitrate/frame
   pacing controls. Built at `android/`.
 - **Browser client** (`--web`): H.264 all-intra over WebSocket to
-  WebCodecs/Canvas, with keyboard/mouse/gamepad input, optional PCM audio, a
-  bottom-right control strip, and a client-side metrics overlay. With `--apps`,
-  `/?app=NAME` launches that server-defined app. A browser pairs once with a
-  one-time PIN printed by the server and is remembered with an HttpOnly cookie.
+  WebCodecs/Canvas, with keyboard/mouse/gamepad input, optional PCM audio, an
+  initial Material 3 stream-options config screen (resolution/FPS/bitrate/
+  frame pacing/video scaling/audio/metrics, saved locally), minimal on-stream
+  Capture/Fullscreen/End buttons, and a client-side metrics overlay. With
+  `--apps`, `/?app=NAME` launches that server-defined app. A browser pairs once
+  with a one-time PIN printed by the server and is remembered with an HttpOnly
+  cookie.
   Chrome/Chromium is recommended; the built-in listener is plain HTTP, so use
   HTTPS when browsing from another machine.
 - **Input forwarding**: keyboard, absolute + relative pointer, and gamepads
@@ -258,8 +261,8 @@ expose it. For testing, Chrome accepts
 remote use, terminate HTTPS in front of the server. Chrome/Chromium is the
 recommended browser. Firefox works, but its WebCodecs H.264 path is slower and
 mouse movement can be choppier. The web path requires server-side Vulkan Video
-H.264 encoding; it does not support raw/lossless/PyroWave or client-requested
-display modes. With `--apps`, it can launch an allowlisted app via `?app=NAME`.
+H.264 encoding; it does not support raw/lossless/PyroWave. With `--apps`, it
+can launch an allowlisted app via `?app=NAME`.
 
 Capture, encode, audio, and input are owned by one shared media backend; a
 browser acquires it on WebSocket connect and releases it on close. A running
@@ -272,14 +275,20 @@ the same credit-window pacing as the native client: the browser acknowledges
 displayed/superseded frames (`{t:"credit",seq}`), keeps at most one frame in
 WebCodecs plus one latest queued frame, and the server keeps at most the
 flow-control window in flight, so a slow link or browser drops stale frames
-instead of queueing them. `?pacing=latency` or `?pacing=smoothness` selects a
-non-default pacing policy (default Auto); web sessions currently use the
-default stream options (no client-requested FPS or bitrate cap). WebTransport
+instead of queueing them. Before starting, the page shows a Material 3 config
+screen matching the Android app's Stream card: Resolution, Frame rate, Bitrate,
+Frame pacing, Video scaling (Stretch / Keep aspect ratio / Centered), Play
+audio, and Show metrics overlay. Choices are saved in `localStorage` and sent
+as `/ws` query options (`width`, `height`, `fps`, `bitrate`, `pacing`,
+`audio`); FPS/bitrate/pacing feed the shared server stream policy and encoder,
+and a non-current resolution is requested from the compositor display-control
+backend like a native session (best-effort, restored when idle). WebTransport
 is deferred because it requires HTTPS, while the built-in listener has no TLS.
 
 Click the canvas (or press **Capture**) once to start pointer lock and audio;
-`AudioContext` needs that user gesture. The web player has a compact
-bottom-right control strip and these shortcuts:
+`AudioContext` needs that user gesture. The on-stream strip is minimal — only
+**Capture**, **Fullscreen**, and **End** buttons — since audio, scaling, and
+metrics are configured on the initial screen. These shortcuts remain:
 
 | Shortcut | Action |
 | --- | --- |
@@ -297,8 +306,8 @@ p95). Capture/Encoder come from the server's per-frame timing, Network from the
 WebSocket ping RTT estimate, and Decode/Presentation from WebCodecs output and
 the next canvas paint.
 
-When the native client or server ends the session, the browser shows the session
-ended state and the End button becomes Reload.
+When the session ends, the browser returns to the stream config screen with the
+saved options (launch sessions with a `return=` URL still redirect back).
 
 ### Android client
 
@@ -585,7 +594,8 @@ Transport, codec, and presenter are independent axes:
 - **Resolution control** — the server's compositor must be **Hyprland**
   (`hyprctl`) or **KDE/KWin** (`kscreen-doctor`) for `--native`/`--set-mode`
   to do anything; otherwise the request is reported as failed and the session
-  runs at the server's current resolution. Web sessions do not request a mode.
+  runs at the server's current resolution. Browser resolution selection uses the
+  same best-effort mode request before acquiring the media backend.
 - **GPUs** — the server capture path was developed and tested on NVIDIA
   (KMS + Vulkan dmabuf import); a `plain` materializer handles host-linear
   scanouts. The client presenter uses Vulkan (host-buffer upload for raw/lossless,

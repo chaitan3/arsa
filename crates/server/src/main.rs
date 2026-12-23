@@ -954,8 +954,9 @@ fn run_capture(
         None
     };
     // the mode the session changed away from, put back on disconnect (and on
-    // SIGINT/SIGTERM via the shared signal watcher)
-    let mut original_mode: Option<display::Mode> = None;
+    // SIGINT/SIGTERM via the shared signal watcher). Shared with the browser
+    // endpoint so web resolution selection and native sessions agree.
+    let original_mode = Arc::new(std::sync::Mutex::new(None::<display::Mode>));
     // output frame period (µs) from the current mode: the floor for the
     // measured source period (0 = unknown, e.g. portal/guest sources)
     let mut mode_period_us: u64 = 0;
@@ -1066,6 +1067,14 @@ fn run_capture(
         let backend = backend.clone();
         let listen = web_listen.to_string();
         let web_apps = app_catalog.clone();
+        let web_state = web::WebServerState {
+            server_bitrate_kbps,
+            display_ctl: display_ctl.clone(),
+            original_mode: original_mode.clone(),
+            drm_card: drm_card.clone(),
+            capture_connector: capture_connector.clone(),
+            source_is_drm: source_name == "drm",
+        };
         std::thread::spawn(move || {
             if let Err(e) = web::run_web(
                 &listen,
@@ -1075,6 +1084,7 @@ fn run_capture(
                 web_control,
                 slots,
                 mode_period_us,
+                web_state,
             ) {
                 log::error!("[web] endpoint failed: {e:#}");
             }
@@ -1251,17 +1261,22 @@ fn run_capture(
             let _ = legacy_lease.take();
             native_last_seq = 0;
             first_encoded_frame_logged = false;
-            // put the display mode back if a session changed it (also covers a
-            // client that requested a change and then never established a
-            // session)
-            if let Some(orig) = original_mode.take() {
-                if let Some(c) = display_ctl.as_deref() {
-                    match c.set(orig) {
-                        Ok(()) => log::info!("[display] restored {}", orig.label()),
-                        Err(e) => log::warn!("[display] restore failed: {e:#}"),
+            // put the display mode back once no native or browser session owns
+            // the backend (also covers a client that requested a change and then
+            // never established a session)
+            if backend.active() == ActiveConsumer::Idle {
+                let mut orig = original_mode.lock().unwrap();
+                if backend.active() == ActiveConsumer::Idle {
+                    if let Some(orig) = orig.take() {
+                        if let Some(c) = display_ctl.as_deref() {
+                            match c.set(orig) {
+                                Ok(()) => log::info!("[display] restored {}", orig.label()),
+                                Err(e) => log::warn!("[display] restore failed: {e:#}"),
+                            }
+                        }
+                        display::disarm_restore();
                     }
                 }
-                display::disarm_restore();
             }
         }
         session_active.store(
@@ -1650,8 +1665,10 @@ fn run_capture(
                             continue;
                         }
                     };
-                let mut reply =
-                    apply_mode_request(&mode_req, display_ctl.as_ref(), &mut original_mode);
+                let mut reply = {
+                    let mut orig = original_mode.lock().unwrap();
+                    apply_mode_request(&mode_req, display_ctl.as_ref(), &mut orig)
+                };
                 // Re-probe the DRM scanout before answering ModeReply so a
                 // compositor that accepted the command but rejected/fell back
                 // on the actual modeset is reported as a failure, and the
@@ -2817,7 +2834,7 @@ fn meta_from_size(w: u32, h: u32) -> DisplayMeta {
 /// Apply the client's pre-handshake display-mode request to the server's
 /// compositor. On an actual change, remembers the previous mode in `original`
 /// (and arms the signal-restore hook) so it can be put back on disconnect.
-fn apply_mode_request(
+pub(crate) fn apply_mode_request(
     req: &rdma_display_proto::ModeRequest,
     ctl: Option<&Arc<dyn display::DisplayControl>>,
     original: &mut Option<display::Mode>,
@@ -2978,7 +2995,7 @@ fn resolve_codec(
 /// frame. `connector` is the captured output (None = first active); `want_w`/
 /// `want_h` are the mode reply's dimensions; `0` means no mode was requested
 /// and the first probe is used as-is.
-fn reprobe_scanout(
+pub(crate) fn reprobe_scanout(
     card: Option<&str>,
     connector: Option<&str>,
     want_w: u32,

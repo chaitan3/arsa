@@ -7,8 +7,8 @@ For design and architecture see [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ### Unified user-facing panel
 
-Native (`--metrics` overlay), web (Metrics button / `Ctrl+Alt+M`), and Android
-(always shown while connected) render the same seven-line summary:
+Native (`--metrics` overlay), web (Show metrics overlay option / `Ctrl+Alt+M`), and Android
+(Show metrics overlay switch, default on) render the same seven-line summary:
 
 ```
 1920x1080 H.264  60.0 fps  12.4 Mbps
@@ -199,7 +199,8 @@ either default, e.g. `RUST_LOG=rdma_display_capture=debug`.
   clock-sync pings; the 5 s `[metrics]` stderr dump keeps the detailed stage
   breakdown and audio e2e/A-V offset.
 - **Browser overlay** (`--web`): the same unified panel, enabled with the
-  Metrics button or `Ctrl+Alt+M`. See the Browser metrics subsection above.
+  initial config screen's Show metrics overlay switch or `Ctrl+Alt+M`. See the
+  Browser metrics subsection above.
 - **`--idle-metrics N`** (server): log RSS/CPU/threads every N seconds.
 - **`--input-test`** (server): synthesize a test input sequence.
 - Lossy decode planes are sampled directly on the client Vulkan device; the old dma-buf import diagnostics and CPU fallback switch no longer apply.

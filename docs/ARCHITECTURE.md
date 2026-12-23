@@ -412,10 +412,15 @@ the controller token never leaves the Mandala↔arsa loopback request.
 
 The HTTP listener itself owns no capture resources. Each `/ws` connection
 acquires the shared `MediaBackend` with `ActiveConsumer::Browser`, a forced
-H.264 codec, the server-default connector, and a fresh rumble hub. Acquisition
-starts capture, encode, input, and audio; releasing the `MediaLease` on socket
-close stops them. The lease is exclusive, so a running browser and a native
-display session cannot coexist (§6).
+H.264 codec, the session connector, and a fresh rumble hub. Query options from
+the initial config screen (`width`/`height`, `fps`, `bitrate`, `pacing`,
+`audio`) resolve through the shared stream policy into `StreamOptions` (FPS
+cap, H.264 bitrate, pacing policy) before acquisition; a non-current resolution
+is applied as a best-effort display-mode request and DRM scanout re-probe while
+holding the shared display-mode state, and is restored by the main loop once
+the backend is idle. Acquisition starts capture, encode, input, and audio;
+releasing the `MediaLease` on socket close stops them. The lease is exclusive,
+so a running browser and a native display session cannot coexist (§6).
 
 **Video.** The server waits for the first H.264 access unit, extracts its
 SPS/PPS, builds a WebCodecs `avc1.PPCCLL` configuration with an
@@ -447,9 +452,10 @@ server's WebSocket loop owns the shared `WindowState`/`SourcePeriod`, waits for
 window room without draining the latest-wins mailbox, and keeps the browser's
 decode queue bounded. The JS side keeps at most one frame in the decoder and
 one latest queued frame, crediting stale frames immediately; H.264 all-intra
-makes skipping safe. The default policy is Auto; `?pacing=latency` or
-`?pacing=smoothness` selects the other policies. Web sessions currently acquire
-with `StreamOptions::default()` (no client-requested FPS or bitrate cap).
+makes skipping safe. The initial config screen sends the Android-equivalent
+Stream options (`fps`, `bitrate` in kbit/s, `pacing` values `latency`,
+`balanced`, `cap-fps`, `smoothness`) which map to `StreamOptions` and the
+shared pacing policy; a persisted `audio=0` skips audio delivery/playback.
 
 The WebCodecs chunk timestamp is the browser's local decode-submission time;
 the server's `unix_us` is carried on the wire but is not currently used to
@@ -486,11 +492,18 @@ Linux keycodes/qnum on the server. Held keys, buttons, and gamepad state are
 released on blur, visibility change, pointer-lock exit, page hide, or socket
 close, so a browser disconnect cannot leave a key stuck in `uinput`.
 
-**UI and metrics.** The compact bottom-right strip exposes Capture, Fullscreen,
-Metrics, Audio, and End. `Ctrl+Alt+G/F/M/A/Q` mirror those actions;
-`Ctrl+Alt+G` matches the native capture shortcut. `Esc` remains
-browser-controlled (it releases pointer lock and may exit fullscreen). The
-metrics panel uses the unified summary shared with native and Android:
+**UI and metrics.** The page opens on a Material 3 dark stream-options config
+screen matching Android's Stream card (Resolution, Frame rate, Bitrate, Frame
+pacing, Video scaling, Play audio, Show metrics overlay) with no connection or
+apps cards, saved in `localStorage`; Start opens the WebSocket. Video scaling is
+client-side (Stretch, Keep aspect ratio with black bars, or native 1:1
+Centered). The on-stream strip is reduced to Capture, Fullscreen, and End;
+Metrics and Audio moved to the config screen, though `Ctrl+Alt+M/A` shortcuts
+still toggle them at runtime. `Ctrl+Alt+G/F/Q` match the remaining buttons;
+`Esc` remains browser-controlled (it releases pointer lock and may exit
+fullscreen). Ending a session without a `return=` URL returns to the config
+screen with the saved options. The metrics panel uses the unified summary
+shared with native and Android:
 resolution/codec, received FPS and bandwidth, then median Capture, Encoder,
 Network, Decode, Presentation, and End-to-end (with p95). The server includes
 per-frame capture/encode durations in each binary frame header; Network is the
@@ -505,9 +518,11 @@ numbers and the reverted OffscreenCanvas-worker experiment are in
 
 Web mode uses the standalone PIN/cookie authentication described above (not
 the native Noise/SPAKE2 handshake), and does **not** implement TLS,
-WebTransport, lossless/PyroWave, or a display-mode request. It streams the
-server's current desktop, and with `--apps` a `?app=NAME` query (on `/` or
-`/ws`) launches that allowlisted app the same way as a native session (§5.6).
+WebTransport, or lossless/PyroWave. Resolution selection uses the same
+best-effort display-mode request as native when a display-control backend is
+available; otherwise the session streams the server's current desktop. With
+`--apps` a `?app=NAME` query (on `/` or `/ws`) launches that allowlisted app
+the same way as a native session (§5.6).
 A browser can also
 launch a game directly with `?source=lutris&key=<slug>` or
 `?source=steam&key=<appid>`; those descriptors synthesize an internal wrapper

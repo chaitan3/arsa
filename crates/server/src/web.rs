@@ -9,15 +9,14 @@ use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use rdma_display_codec::Codec;
 use rdma_display_pipeline::{ActiveConsumer, MediaBackend, MediaConfig};
-use rdma_display_proto::InputEvent;
-use rdma_display_pacing::{pace_window, Pace, SourcePeriod, WindowState};
+use rdma_display_proto::{InputEvent, ModeRequest, StreamOptions};
+use rdma_display_pacing::{pace_window, SourcePeriod, WindowState};
 
 use crate::apps::{AppCatalog, AppEntry, AppProcess};
 use crate::controller::{
@@ -32,6 +31,16 @@ struct WebConfig {
     description: Vec<u8>,
 }
 
+#[derive(Clone)]
+pub struct WebServerState {
+    pub server_bitrate_kbps: u32,
+    pub display_ctl: Option<Arc<dyn crate::display::DisplayControl>>,
+    pub original_mode: Arc<Mutex<Option<crate::display::Mode>>>,
+    pub drm_card: Option<String>,
+    pub capture_connector: Option<String>,
+    pub source_is_drm: bool,
+}
+
 /// Bind the browser endpoint. No capture/encode is started here; a `/ws`
 /// connection acquires the shared backend. This keeps an idle `--web` server
 /// from holding the capture/encoder/audio resources and lets a native client
@@ -44,6 +53,7 @@ pub fn run_web(
     web_control: bool,
     slots: usize,
     mode_period_us: u64,
+    state: WebServerState,
 ) -> Result<()> {
     let listener = TcpListener::bind(listen).with_context(|| format!("bind web {listen}"))?;
     let web_auth = Arc::new(WebAuth::load().context("load browser pairing store")?);
@@ -69,6 +79,7 @@ pub fn run_web(
         let web_auth = web_auth.clone();
         let controller = controller.clone();
         let launches = launches.clone();
+        let state = state.clone();
         if let Err(e) = std::thread::Builder::new()
             .name("web-conn".into())
             .spawn(move || {
@@ -83,6 +94,7 @@ pub fn run_web(
                     launches.as_ref(),
                     slots,
                     mode_period_us,
+                    &state,
                 ) {
                     log::debug!("[web] connection ended: {e:#}");
                 }
@@ -132,6 +144,7 @@ fn handle_http(
     launches: Option<&Arc<LaunchStore>>,
     slots: usize,
     mode_period_us: u64,
+    state: &WebServerState,
 ) -> Result<()> {
     let mut buf = Vec::with_capacity(8192);
     let mut chunk = [0u8; 2048];
@@ -656,21 +669,83 @@ fn handle_http(
                 .map(|(source, key)| format!("{source}:{key}"))
         });
 
-    let web_pace = match query_value(query, "pacing")
-        .as_deref()
-        .unwrap_or("auto")
+    let resolved = resolve_web_stream(query, state.server_bitrate_kbps);
+    let web_pace = resolved.pace;
+    let browser_audio = query_value(query, "audio")
+        .map(|v| !matches!(v.as_str(), "0" | "false" | "off"))
+        .unwrap_or(true);
+    if resolved.stream.fps != 0
+        || resolved.stream.bitrate_kbps != 0
+        || resolved.stream.frame_pacing != 0
     {
-        "latency" | "low-latency" => Pace::Latency,
-        "smooth" | "smoothness" => Pace::Smooth,
-        _ => Pace::Auto,
-    };
+        log::info!(
+            "[web] stream options: fps={} bitrate={} kbps pacing={} ({:?})",
+            resolved.stream.fps,
+            resolved.stream.bitrate_kbps,
+            resolved.stream.frame_pacing,
+            resolved.pace
+        );
+    }
+
+    let mut active_mode_period_us = mode_period_us;
+    let mut mode_guard = None;
+    let requested_width = query_value(query, "width")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
+    let requested_height = query_value(query, "height")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
+    if requested_width > 0 && requested_height > 0 {
+        let mut guard = state.original_mode.lock().unwrap();
+        let req = ModeRequest::Set {
+            width: requested_width,
+            height: requested_height,
+            refresh_mhz: 0,
+        };
+        let reply = crate::apply_mode_request(&req, state.display_ctl.as_ref(), &mut guard);
+        log::info!(
+            "[web] display mode {:?} -> {} ({})",
+            req,
+            reply.mode_label(),
+            reply.message
+        );
+        if reply.ok {
+            if reply.refresh_mhz > 0 {
+                active_mode_period_us = 1_000_000_000 / reply.refresh_mhz as u64;
+            }
+            if state.source_is_drm {
+                match crate::reprobe_scanout(
+                    state.drm_card.as_deref(),
+                    state.capture_connector.as_deref(),
+                    reply.width,
+                    reply.height,
+                ) {
+                    Ok(fmt) => {
+                        if (fmt.width, fmt.height) != (reply.width, reply.height) {
+                            log::warn!(
+                                "[web] requested {}x{} but scanout stayed {}x{}",
+                                reply.width,
+                                reply.height,
+                                fmt.width,
+                                fmt.height
+                            );
+                        }
+                    }
+                    Err(e) => log::warn!("[display] scanout re-probe failed: {e:#}"),
+                }
+            }
+        }
+        // Keep the shared display-mode lock held across acquire so the native
+        // loop cannot restore the old mode while the browser session starts.
+        mode_guard = Some(guard);
+    }
     let lease = match backend.acquire(
         ActiveConsumer::Browser,
         MediaConfig {
             codec: Codec::H264,
-            connector: None,
+            connector: state.capture_connector.clone(),
             rumble: rdma_display_proto::gamepad::RumbleHub::new(),
-            stream: rdma_display_proto::StreamOptions::default(),
+            stream: resolved.stream,
         },
     ) {
         Ok(lease) => lease,
@@ -679,6 +754,7 @@ fn handle_http(
             return Ok(());
         }
     };
+    drop(mode_guard);
     // Detect a closed tab even when the display is static and no video or
     // audio frame needs to be written. The read side sees the WebSocket close
     // frame / TCP FIN; the writer loop polls this flag.
@@ -740,10 +816,14 @@ fn handle_http(
         packet.height,
         config.description.len()
     );
-    let audio = lease.audio_mailbox();
+    let audio = if browser_audio {
+        lease.audio_mailbox()
+    } else {
+        None
+    };
     send_config(stream, &config, audio.is_some())?;
     let mut window = WindowState::new(slots);
-    let mut src_period = SourcePeriod::new(mode_period_us);
+    let mut src_period = SourcePeriod::new(active_mode_period_us);
     if packet.capture_interval_us > 0 {
         src_period.observe_interval(packet.capture_interval_us);
     }
@@ -1564,6 +1644,35 @@ fn js_key_to_linux(code: &str) -> Option<u32> {
     rdma_display_proto::keymap::linux_to_qnum(c)
 }
 
+fn resolve_web_stream(
+    query: &str,
+    server_default_kbps: u32,
+) -> crate::stream_policy::ResolvedStream {
+    let fps = query_value(query, "fps")
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|v| (1..=240).contains(v))
+        .unwrap_or(0);
+    let bitrate_kbps = query_value(query, "bitrate")
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|v| (1..=1_000_000).contains(v))
+        .unwrap_or(0);
+    let frame_pacing = match query_value(query, "pacing").as_deref() {
+        Some("latency" | "low-latency") => StreamOptions::PACING_LATENCY,
+        Some("cap-fps" | "capfps") => StreamOptions::PACING_CAP_FPS,
+        Some("smoothness" | "smooth") => StreamOptions::PACING_SMOOTH,
+        Some("balanced") => StreamOptions::PACING_BALANCED,
+        _ => StreamOptions::PACING_DEFAULT,
+    };
+    crate::stream_policy::resolve(
+        StreamOptions {
+            fps,
+            bitrate_kbps,
+            frame_pacing,
+        },
+        server_default_kbps,
+    )
+}
+
 fn query_value(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
@@ -1750,41 +1859,135 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
-const INDEX_HTML: &str = r##"<!doctype html><html><head><meta charset="utf-8"><title>arsa web</title>
+const INDEX_HTML: &str = r##"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>arsa web</title>
 <link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
 <link rel="manifest" href="/site.webmanifest">
-<meta name="theme-color" content="#0b1328">
+<meta name="theme-color" content="#070c18">
 <style>
-html,body{margin:0;background:#000;color:#e8e8e8;font:12px system-ui,sans-serif;height:100%;overflow:hidden}
-canvas{display:block;width:100vw;height:100vh;object-fit:contain;background:#000}
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+html,body{margin:0;background:#000;color:#E7EEF9;font:14px/1.45 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;height:100%;overflow:hidden}
+canvas#c{position:fixed;display:none;background:#000;outline:none}
+#setup{position:fixed;inset:0;z-index:40;background:#000;overflow-y:auto;padding:24px 20px 28px;display:flex;justify-content:center;align-items:flex-start}
+#setup.off{display:none}
+.setup-inner{width:min(640px,100%);margin:0 auto}
+.hero{display:flex;align-items:center;gap:14px;margin-bottom:18px}
+.logo{width:56px;height:56px;border-radius:16px;padding:6px;background:linear-gradient(135deg,#14213F,#0B1328 55%,#050913);border:1px solid rgba(56,189,248,.33);flex:none;overflow:hidden}
+.logo img{width:100%;height:100%;object-fit:contain;display:block}
+.hero h1{margin:0;font-size:28px;line-height:1.15;font-weight:600;letter-spacing:-.01em}
+.hero p{margin:3px 0 0;font-size:13px;color:#B9C6DA}
+.card{background:#111C30;border:1px solid #34435B;border-radius:20px;padding:18px}
+.card h2{margin:0;font-size:17px;font-weight:600}
+.card .sub{margin:3px 0 0;font-size:12px;color:#B9C6DA}
+.field{margin-top:14px}
+.field label,.row-label{display:block;font-size:12px;color:#B9C6DA;margin:0 0 5px;font-weight:500}
+.select-wrap{position:relative}
+.select-wrap:after{content:"";position:absolute;right:16px;top:50%;width:8px;height:8px;border-right:2px solid #E7EEF9;border-bottom:2px solid #E7EEF9;transform:translateY(-65%) rotate(45deg);pointer-events:none;opacity:.85}
+select,button,input{font:inherit}
+select{appearance:none;-webkit-appearance:none;width:100%;min-height:52px;padding:14px 44px 14px 14px;border-radius:10px;border:1px solid #61718A;background:#0A111F;color:#E7EEF9;outline:none;cursor:pointer}
+select:focus{border-color:#F4C45C;box-shadow:0 0 0 1px #F4C45C}
+select option{background:#243854;color:#E7EEF9}
+.helper{margin:6px 0 0;font-size:12px;line-height:1.4;color:#B9C6DA}
+.bitrate-head{display:flex;align-items:center;justify-content:space-between;margin-top:16px}
+.bitrate-head .label{font-size:14px;font-weight:600;color:#E7EEF9}
+.bitrate-head .value{font-size:13px;font-weight:600;color:#F4C45C}
+input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:36px;margin:0;background:transparent;accent-color:#F4C45C;cursor:pointer}
+input[type=range]::-webkit-slider-runnable-track{height:4px;border-radius:2px;background:#34435B}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;height:20px;border-radius:50%;background:#F4C45C;margin-top:-8px;border:0;box-shadow:0 1px 4px rgba(0,0,0,.4)}
+input[type=range]::-moz-range-track{height:4px;border-radius:2px;background:#34435B}
+input[type=range]::-moz-range-thumb{width:20px;height:20px;border-radius:50%;background:#F4C45C;border:0}
+.switch-row{display:flex;align-items:center;justify-content:space-between;gap:14px;min-height:48px;margin-top:8px;color:#E7EEF9;font-size:14px;cursor:pointer;user-select:none;position:relative}
+.switch-row input{position:absolute;opacity:0;width:1px;height:1px;pointer-events:none}
+.switch{width:52px;height:32px;border-radius:999px;border:2px solid #61718A;background:#0A111F;position:relative;flex:none;transition:background .15s,border-color .15s}
+.switch:after{content:"";position:absolute;width:16px;height:16px;border-radius:50%;background:#B9C6DA;left:5px;top:6px;transition:transform .15s,background .15s}
+.switch-row input:checked + .switch{background:#58430F;border-color:#F4C45C}
+.switch-row input:checked + .switch:after{transform:translateX(20px);background:#F4C45C}
+.switch-row input:focus-visible + .switch{outline:2px solid #F4C45C;outline-offset:2px}
+.primary{margin-top:18px;width:100%;min-height:56px;border:none;border-radius:999px;background:#F4C45C;color:#2A1E00;font-weight:700;font-size:15px;letter-spacing:.01em;display:flex;align-items:center;justify-content:center;gap:8px;cursor:pointer;box-shadow:0 1px 4px rgba(0,0,0,.35)}
+.primary:hover{filter:brightness(1.06)}
+.primary:disabled{opacity:.55;cursor:default;filter:none}
+.primary svg{width:20px;height:20px;fill:currentColor}
+.setup-msg{margin-top:10px;min-height:20px;font-size:13px;color:#B9C6DA;text-align:center}
+.setup-msg.err{color:#FFB4AB}
 #s{position:fixed;left:50%;bottom:64px;transform:translateX(-50%);max-width:80vw;padding:8px 12px;border-radius:8px;background:rgba(10,10,10,.82);border:1px solid rgba(255,255,255,.14);color:#ddd;opacity:0;transition:opacity .18s;pointer-events:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;z-index:30}
 #s.show{opacity:1}
 #s.err{color:#ffb4b4;border-color:rgba(255,90,90,.5)}
-#ui{position:fixed;right:14px;bottom:14px;display:flex;gap:6px;z-index:20;opacity:.94;transition:opacity .15s}
+#ui{position:fixed;right:14px;bottom:14px;display:none;gap:6px;z-index:20;opacity:.94;transition:opacity .15s}
 #ui.off{opacity:0;pointer-events:none}
 #ui button{appearance:none;border:1px solid rgba(255,255,255,.16);background:rgba(15,15,15,.72);color:#e9e9e9;border-radius:8px;padding:7px 10px;font:600 11px/1 system-ui,sans-serif;letter-spacing:.02em;backdrop-filter:blur(8px);cursor:pointer}
 #ui button:hover{background:rgba(40,40,40,.86);border-color:rgba(255,255,255,.3)}
 #ui button.on{background:rgba(70,120,200,.55);border-color:rgba(140,190,255,.7)}
 #m{position:fixed;left:12px;top:12px;margin:0;padding:9px 12px;border-radius:8px;background:rgba(8,8,8,.74);border:1px solid rgba(255,255,255,.14);color:#d8f0d8;font:11px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre;pointer-events:none;z-index:15;display:none;backdrop-filter:blur(8px)}
 #m.show{display:block}
+@media (max-width:420px){.hero h1{font-size:25px}.card{padding:16px}#setup{padding:20px 14px 24px}}
 </style>
 </head><body>
+<div id="setup">
+ <div class="setup-inner">
+  <header class="hero">
+   <div class="logo"><img src="/icon-192.png" alt=""></div>
+   <div>
+    <h1>Arsa</h1>
+    <p>Low-latency desktop streaming</p>
+   </div>
+  </header>
+  <section class="card">
+   <h2>Stream</h2>
+   <p class="sub">Tune quality and pacing for this session.</p>
+   <div class="field">
+    <label for="resSel">Resolution</label>
+    <div class="select-wrap"><select id="resSel"></select></div>
+   </div>
+   <div class="field">
+    <label for="fpsSel">Frame rate</label>
+    <div class="select-wrap"><select id="fpsSel"></select></div>
+   </div>
+   <div class="bitrate-head">
+    <span class="label">Bitrate</span>
+    <span class="value" id="bitrateVal">10 Mbps</span>
+   </div>
+   <input type="range" id="bitrateEl" min="1" max="150" step="1" value="10" aria-label="Bitrate in megabits per second">
+   <div class="field">
+    <label for="pacingSel">Frame pacing</label>
+    <div class="select-wrap"><select id="pacingSel"></select></div>
+    <p class="helper" id="pacingHelp">Adaptive queue to stay smooth without building latency.</p>
+   </div>
+   <div class="field">
+    <label for="scaleSel">Video scaling</label>
+    <div class="select-wrap"><select id="scaleSel"></select></div>
+    <p class="helper" id="scaleHelp">Fit the stream with black bars when needed.</p>
+   </div>
+   <label class="switch-row">
+    <span>Play audio</span>
+    <input type="checkbox" id="audioChk" checked>
+    <span class="switch"></span>
+   </label>
+   <label class="switch-row">
+    <span>Show metrics overlay</span>
+    <input type="checkbox" id="metricsChk" checked>
+    <span class="switch"></span>
+   </label>
+  </section>
+  <button id="startBtn" class="primary" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>Start stream</button>
+  <div id="setupMsg" class="setup-msg">Ready to stream</div>
+ </div>
+</div>
 <canvas id="c" tabindex="0"></canvas>
 <div id="s" class="show">connecting…</div>
 <div id="m"></div>
 <div id="ui">
  <button id="bcap" title="Capture / release mouse and keyboard (Ctrl+Alt+G)">Capture</button>
  <button id="bfs" title="Fullscreen (Ctrl+Alt+F)">Fullscreen</button>
- <button id="bst" title="Metrics (Ctrl+Alt+M)">Metrics</button>
- <button id="bau" title="Mute / unmute audio (Ctrl+Alt+A)">Audio</button>
  <button id="bend" title="End session (Ctrl+Alt+Q)">End</button>
 </div>
 <script>
 const c=document.getElementById('c'),x=c.getContext('2d'),s=document.getElementById('s'),m=document.getElementById('m'),ui=document.getElementById('ui');
-const bcap=document.getElementById('bcap'),bfs=document.getElementById('bfs'),bst=document.getElementById('bst'),bau=document.getElementById('bau'),bend=document.getElementById('bend');
+const bcap=document.getElementById('bcap'),bfs=document.getElementById('bfs'),bend=document.getElementById('bend');
+const setup=document.getElementById('setup'),setupMsg=document.getElementById('setupMsg'),startBtn=document.getElementById('startBtn');
+const resSel=document.getElementById('resSel'),fpsSel=document.getElementById('fpsSel'),bitrateEl=document.getElementById('bitrateEl'),bitrateVal=document.getElementById('bitrateVal'),pacingSel=document.getElementById('pacingSel'),pacingHelp=document.getElementById('pacingHelp'),scaleSel=document.getElementById('scaleSel'),scaleHelp=document.getElementById('scaleHelp'),audioChk=document.getElementById('audioChk'),metricsChk=document.getElementById('metricsChk');
 const launchInfo=window.__ARSA_LAUNCH__||null;
 const params=new URLSearchParams(location.search);
 const appName=(launchInfo&&launchInfo.app)||params.get('app')||((params.get('source')&&params.get('key'))?params.get('source')+':'+params.get('key'):'');
@@ -1792,10 +1995,107 @@ const rawReturn=(launchInfo&&launchInfo.return)||params.get('return')||'';
 let returnUrl='';
 if(rawReturn){try{const u=new URL(rawReturn,location.href);if(u.protocol==='http:'||u.protocol==='https:')returnUrl=u.href}catch(_){}}
 const goReturn=()=>{if(returnUrl)location.replace(returnUrl)};
-if(appName){document.title='arsa web — '+appName;s.textContent='launching '+appName+'…'}
-const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+(launchInfo?'/ws':'/ws'+location.search));
-ws.binaryType='arraybuffer';
-let dec=null,cfg=null,audioCtx=null,audioNode=null,gainNode=null,audioPending=[],muted=false,metricsOn=false,ended=false,captureOn=false,lastError='';
+if(appName){document.title='arsa web — '+appName}
+
+const RES_LABELS=['Current display','360p','480p','720p','1080p','1440p','4K'];
+const RES_SIZES=[[0,0],[640,360],[854,480],[1280,720],[1920,1080],[2560,1440],[3840,2160]];
+const FPS_VALUES=[30,60,90,120];
+const PACING_LABELS=['Lowest latency','Balanced','Cap FPS','Smoothest'];
+const PACING_VALUES=['latency','balanced','cap-fps','smoothness'];
+const PACING_DESCRIPTIONS=[
+ 'Present-paced with a minimal queue. Best on fast links.',
+ 'Adaptive queue to stay smooth without building latency.',
+ 'Limit capture to the target FPS while pacing the link.',
+ 'Buffer further ahead for the smoothest motion; adds latency.'
+];
+const SCALE_LABELS=['Stretch','Keep aspect ratio','Centered'];
+const SCALE_VALUES=['stretch','contain','center'];
+const SCALE_DESCRIPTIONS=[
+ 'Fill the screen; may distort the aspect ratio.',
+ 'Fit the stream with black bars when needed.',
+ 'Show 1:1 pixels, centered on screen.'
+];
+const CFG_KEY='arsa_web_stream_v1';
+let bitrateUserSet=false;
+function addOptions(sel,labels){for(let i=0;i<labels.length;i++){const o=document.createElement('option');o.value=String(i);o.textContent=labels[i];sel.add(o)}}
+addOptions(resSel,RES_LABELS);
+addOptions(fpsSel,FPS_VALUES.map(v=>v+' fps'));
+addOptions(pacingSel,PACING_LABELS);
+addOptions(scaleSel,SCALE_LABELS);
+function clampInt(v,lo,hi,fallback){const n=Number(v);if(!Number.isFinite(n))return fallback;return Math.max(lo,Math.min(hi,Math.round(n)))}
+function defaultBitrateMbps(width0,height0,fps){
+ const width=width0===0?1280:width0,height=height0===0?720:height0;
+ const pixels=[640*360,854*480,1280*720,1920*1080,2560*1440,3840*2160];
+ const factors=[1,2,5,10,20,40];
+ const p=width*height;
+ let resFactor=factors[5];
+ if(p<=pixels[0])resFactor=factors[0];
+ else if(p<pixels[5]){
+  for(let i=1;i<pixels.length;i++){
+   if(p<=pixels[i]){
+    const t=(p-pixels[i-1])/(pixels[i]-pixels[i-1]);
+    resFactor=factors[i-1]+t*(factors[i]-factors[i-1]);
+    break;
+   }
+  }
+ }
+ const fpsF=Math.max(1,fps);
+ const frameFactor=fpsF<=60?fpsF/30:Math.sqrt(fpsF/60)*60/30;
+ return Math.max(1,Math.round(resFactor*frameFactor));
+}
+function updateBitrateLabel(){bitrateVal.textContent=bitrateEl.value+' Mbps'}
+function updateDefaultBitrate(){
+ const r=RES_SIZES[+resSel.value]||RES_SIZES[3];
+ const fps=FPS_VALUES[+fpsSel.value]||60;
+ const mbps=Math.max(1,Math.min(150,defaultBitrateMbps(r[0],r[1],fps)));
+ bitrateEl.value=String(mbps);updateBitrateLabel();
+}
+function updatePacingHelp(){pacingHelp.textContent=PACING_DESCRIPTIONS[+pacingSel.value]||PACING_DESCRIPTIONS[1]}
+function updateScaleHelp(){scaleHelp.textContent=SCALE_DESCRIPTIONS[+scaleSel.value]||SCALE_DESCRIPTIONS[1]}
+function loadStreamConfig(){
+ let saved=null;try{saved=JSON.parse(localStorage.getItem(CFG_KEY)||'null')}catch(_){}
+ if(saved&&typeof saved==='object'){
+  resSel.value=String(clampInt(saved.res,0,RES_LABELS.length-1,0));
+  fpsSel.value=String(clampInt(saved.fps,0,FPS_VALUES.length-1,1));
+  pacingSel.value=String(clampInt(saved.pacing,0,PACING_LABELS.length-1,1));
+  scaleSel.value=String(clampInt(saved.scale,0,SCALE_LABELS.length-1,1));
+  audioChk.checked=saved.audio!==false;
+  metricsChk.checked=saved.metrics!==false;
+  bitrateUserSet=!!saved.bitrateUserSet;
+  const b=clampInt(saved.bitrate,1,150,10);
+  bitrateEl.value=String(b);updateBitrateLabel();
+ }else{
+  resSel.value='0';fpsSel.value='1';pacingSel.value='1';scaleSel.value='1';
+  audioChk.checked=true;metricsChk.checked=true;bitrateUserSet=false;
+ }
+ if(!bitrateUserSet)updateDefaultBitrate();
+ updatePacingHelp();updateScaleHelp();
+}
+function saveStreamConfig(){
+ try{localStorage.setItem(CFG_KEY,JSON.stringify({
+  res:+resSel.value,fps:+fpsSel.value,bitrate:+bitrateEl.value,bitrateUserSet:bitrateUserSet,
+  pacing:+pacingSel.value,scale:+scaleSel.value,audio:audioChk.checked,metrics:metricsChk.checked
+ }))}catch(_){}
+}
+function selectedStreamOptions(){
+ const res=RES_SIZES[+resSel.value]||RES_SIZES[0];
+ return {
+  width:res[0],height:res[1],
+  fps:FPS_VALUES[+fpsSel.value]||60,
+  bitrate:Math.max(1,Math.min(150,+bitrateEl.value||10))*1000,
+  pacing:PACING_VALUES[+pacingSel.value]||'balanced',
+  scale:SCALE_VALUES[+scaleSel.value]||'contain',
+  audio:audioChk.checked,metrics:metricsChk.checked
+ };
+}
+resSel.addEventListener('change',()=>{if(!bitrateUserSet)updateDefaultBitrate()});
+fpsSel.addEventListener('change',()=>{if(!bitrateUserSet)updateDefaultBitrate()});
+bitrateEl.addEventListener('input',()=>{bitrateUserSet=true;updateBitrateLabel()});
+pacingSel.addEventListener('change',updatePacingHelp);
+scaleSel.addEventListener('change',updateScaleHelp);
+
+let ws=null;
+let dec=null,cfg=null,audioCtx=null,audioNode=null,gainNode=null,audioPending=[],muted=false,metricsOn=true,ended=true,captureOn=false,lastError='',audioEnabled=true,scaleMode='contain';
 let statusTimer=0;
 const MT={samples:[],rx:[],rtt:[],pending:new Map(),lastPts:0,pingTimer:0,queued:null,inflight:false,gen:0};
 // MT-BEGIN
@@ -1841,8 +2141,18 @@ function status(text,sticky=false,err=false){
  s.textContent=text;s.classList.toggle('err',!!err);s.classList.add('show');
  clearTimeout(statusTimer);if(!sticky)statusTimer=setTimeout(()=>s.classList.remove('show'),2400);
 }
+function showSetup(message,err=false){
+ setup.classList.remove('off');
+ c.style.display='none';
+ m.classList.remove('show');
+ ui.style.display='none';
+ s.classList.remove('show');
+ setupMsg.textContent=message||'Ready to stream';
+ setupMsg.classList.toggle('err',!!err);
+ startBtn.disabled=false;
+}
 const b64=v=>Uint8Array.from(atob(v),b=>b.charCodeAt(0));
-const send=o=>{if(ws.readyState===1)ws.send(JSON.stringify(o))};
+const send=o=>{if(ws&&ws.readyState===1)ws.send(JSON.stringify(o))};
 const keysDown=new Set(),suppressed=new Set();
 const key=(code,down,e)=>{
  if(e){
@@ -1857,12 +2167,31 @@ const keyCode=e=>e.code||(e.key&&e.key.length===1?'Key'+e.key.toUpperCase():e.ke
 const releaseKeys=()=>{for(const code of keysDown)send({t:'key',code,down:false});keysDown.clear();suppressed.clear();releaseGamepads()};
 const MODS=['ShiftLeft','ShiftRight','ControlLeft','ControlRight','AltLeft','AltRight','MetaLeft','MetaRight'];
 const releaseMods=()=>{for(const code of MODS){if(keysDown.has(code)){send({t:'key',code,down:false});keysDown.delete(code)}}};
-const abs=e=>{if(!cfg)return;const r=c.getBoundingClientRect();const sc=Math.min(r.width/cfg.width,r.height/cfg.height);const ox=(r.width-cfg.width*sc)/2,oy=(r.height-cfg.height*sc)/2;const px=(e.clientX-r.left-ox)/sc,py=(e.clientY-r.top-oy)/sc;send({t:'abs',x:Math.max(0,Math.min(cfg.width-1,Math.round(px))),y:Math.max(0,Math.min(cfg.height-1,Math.round(py)))})};
+const abs=e=>{
+ if(!cfg)return;
+ const r=c.getBoundingClientRect();
+ if(!r.width||!r.height)return;
+ const px=(e.clientX-r.left)*cfg.width/r.width;
+ const py=(e.clientY-r.top)*cfg.height/r.height;
+ send({t:'abs',x:Math.max(0,Math.min(cfg.width-1,Math.round(px))),y:Math.max(0,Math.min(cfg.height-1,Math.round(py)))});
+};
 const lockKeyboard=async()=>{try{await navigator.keyboard?.lock()}catch(_){}};
 const resumeAudio=()=>{if(audioCtx&&audioCtx.state!=='running')audioCtx.resume().catch(()=>{})};
-
+function applyCanvasLayout(){
+ if(!cfg){c.style.width='100vw';c.style.height='100vh';c.style.left='0';c.style.top='0';return}
+ const vw=window.innerWidth,vh=window.innerHeight;
+ let w,h;
+ if(scaleMode==='stretch'){w=vw;h=vh}
+ else if(scaleMode==='center'){w=cfg.width;h=cfg.height}
+ else {
+  const sc=Math.min(vw/cfg.width,vh/cfg.height);
+  w=Math.max(1,Math.round(cfg.width*sc));h=Math.max(1,Math.round(cfg.height*sc));
+ }
+ c.style.width=w+'px';c.style.height=h+'px';
+ c.style.left=Math.round((vw-w)/2)+'px';c.style.top=Math.round((vh-h)/2)+'px';
+}
 async function setCapture(on){
- if(ended||ws.readyState!==1)return;
+ if(ended||!ws||ws.readyState!==1)return;
  if(on){
   resumeAudio();
   try{await c.requestPointerLock({unadjustedMovement:true})}
@@ -1878,12 +2207,12 @@ async function toggleFullscreen(){
   else await document.documentElement.requestFullscreen();
  }catch(err){status('fullscreen: '+err,true,true)}
 }
-function toggleMetrics(){metricsOn=!metricsOn;updateMetrics();updateControls();status(metricsOn?'metrics on':'metrics off')}
-function setMuted(v){muted=v;if(gainNode)gainNode.gain.value=muted?0:1;updateControls();status(muted?'audio muted':'audio on')}
+function toggleMetrics(){metricsOn=!metricsOn;updateMetrics();status(metricsOn?'metrics on':'metrics off')}
+function setMuted(v){muted=v;if(gainNode)gainNode.gain.value=muted?0:1;status(muted?'audio muted':'audio on')}
 function endSession(){
  if(ended)return;ended=true;
  try{if(document.pointerLockElement)document.exitPointerLock()}catch(_){}
- try{ws.close(1000,'client ended')}catch(_){}
+ try{ws?.close(1000,'client ended')}catch(_){}
  try{audioNode?.disconnect()}catch(_){}
  try{audioCtx?.close()}catch(_){}
  status('ending session…',true);
@@ -1892,12 +2221,10 @@ function endSession(){
 function updateControls(){
  bcap.textContent=captureOn?'Release':'Capture';bcap.classList.toggle('on',captureOn);
  bfs.textContent=document.fullscreenElement?'Windowed':'Fullscreen';
- bst.classList.toggle('on',metricsOn);
- bau.textContent=muted?'Unmute':'Audio';bau.classList.toggle('on',muted);
  ui.classList.toggle('off',captureOn);
 }
 function shortcut(e){
- if(!e.ctrlKey||!e.altKey||e.metaKey)return false;
+ if(!cfg||!e.ctrlKey||!e.altKey||e.metaKey)return false;
  let fn=null;
  if(e.code==='KeyG')fn=()=>setCapture(!captureOn);
  else if(e.code==='KeyF')fn=toggleFullscreen;
@@ -1919,7 +2246,8 @@ c.addEventListener('wheel',e=>{e.preventDefault();const b=e.deltaY<0?3:4;send({t
 document.addEventListener('keydown',e=>{if(shortcut(e))return;resumeAudio();if(!cfg)return;e.preventDefault();key(keyCode(e),true,e)},{capture:true});
 document.addEventListener('keyup',e=>{if(suppressed.delete(e.code)){e.preventDefault();return}if(!cfg)return;e.preventDefault();key(keyCode(e),false,e)},{capture:true});
 window.addEventListener('blur',releaseKeys);
-window.addEventListener('pagehide',()=>{releaseKeys();try{ws.close()}catch(_){}});
+window.addEventListener('resize',applyCanvasLayout);
+window.addEventListener('pagehide',()=>{releaseKeys();try{ws?.close()}catch(_){}});
 document.addEventListener('visibilitychange',()=>{if(document.hidden)releaseKeys()});
 document.addEventListener('pointerlockchange',()=>{
  captureOn=document.pointerLockElement===c;
@@ -1928,12 +2256,10 @@ document.addEventListener('pointerlockchange',()=>{
  status(captureOn?'input captured — Esc releases':'input released');
 });
 document.addEventListener('pointerlockerror',()=>status('pointer lock unavailable',true,true));
-document.addEventListener('fullscreenchange',()=>{updateControls();if(captureOn)lockKeyboard()});
+document.addEventListener('fullscreenchange',()=>{updateControls();applyCanvasLayout();if(captureOn)lockKeyboard()});
 
 bcap.onclick=()=>setCapture(!captureOn);
 bfs.onclick=toggleFullscreen;
-bst.onclick=toggleMetrics;
-bau.onclick=()=>setMuted(!muted);
 bend.onclick=endSession;
 
 function workletProcessor(){
@@ -1982,7 +2308,7 @@ async function startAudio(rate){
  }
 }
 function playAudio(data,stamp){
- if(!audioCtx)return;
+ if(!audioEnabled||!audioCtx)return;
  if(audioCtx.state==='suspended')resumeAudio();
  const a=(data.byteOffset&3)===0?data:data.slice();
  if(a.byteLength<4)return;
@@ -1992,7 +2318,7 @@ function playAudio(data,stamp){
  else if(audioPending.length<64)audioPending.push(f.slice());
 }
 function updateMetrics(){
- if(!metricsOn){m.classList.remove('show');return}
+ if(!metricsOn||!cfg||ended){m.classList.remove('show');return}
  const now=performance.now();
  while(MT.rx.length&&now-MT.rx[0].t>1000)MT.rx.shift();
  let rxBytes=0;for(const e of MT.rx)rxBytes+=e.b;
@@ -2012,7 +2338,7 @@ function releaseGamepads(){
  gpPrev.clear();
 }
 function pollGamepads(){
- if(ws.readyState!==1)return;
+ if(!ws||ws.readyState!==1)return;
  const pads=navigator.getGamepads?navigator.getGamepads():[];
  const live=new Set();
  for(const gp of pads){
@@ -2042,8 +2368,8 @@ function pollGamepads(){
   gpPrev.delete(slot);
  }
 }
-const gpTimer=setInterval(pollGamepads,16);
-ws.onmessage=async e=>{
+setInterval(pollGamepads,16);
+async function onWsMessage(e){
  if(typeof e.data==='string'){
   const msg=JSON.parse(e.data);
   if(msg.type==='error'){lastError=msg.message;status(msg.message,true,true);return}
@@ -2052,9 +2378,10 @@ ws.onmessage=async e=>{
    MT.rtt.push(rtt);if(MT.rtt.length>16)MT.rtt.shift();
    return;
   }
-  if(msg.type==='ended'){ended=true;status((msg.app?msg.app+': ':'')+'session ended',true);if(returnUrl){location.replace(returnUrl)}return}
+  if(msg.type==='ended'){ended=true;lastError=(msg.app?msg.app+': ':'')+'session ended';status(lastError,true);if(returnUrl)location.replace(returnUrl);return}
   cfg=msg;
-  if(!('VideoDecoder' in window)){status('WebCodecs is unavailable. Use HTTPS or localhost (or Chrome --unsafely-treat-insecure-origin-as-secure), and a WebCodecs-capable browser.',true,true);return}
+  if(!('VideoDecoder' in window)){lastError='WebCodecs is unavailable. Use HTTPS or localhost (or Chrome --unsafely-treat-insecure-origin-as-secure), and a WebCodecs-capable browser.';status(lastError,true,true);return}
+  applyCanvasLayout();
   try{
    if(MT.queued){credit(MT.queued.seq);MT.queued=null}
    for(const meta of MT.pending.values())credit(meta.seq);
@@ -2064,7 +2391,7 @@ ws.onmessage=async e=>{
    dec=new VideoDecoder({
     output:f=>{
      if(gen!==MT.gen){f.close();return}
-     if(c.width!==f.displayWidth){c.width=f.displayWidth;c.height=f.displayHeight}
+     if(c.width!==f.displayWidth||c.height!==f.displayHeight){c.width=f.displayWidth;c.height=f.displayHeight;applyCanvasLayout()}
      x.drawImage(f,0,0);
      const outNow=performance.now();
      const meta=MT.pending.get(f.timestamp);
@@ -2086,12 +2413,13 @@ ws.onmessage=async e=>{
      }
      mtSubmitQueued();
     },
-    error:err=>status('decoder: '+err,true,true)
+    error:err=>{lastError='decoder: '+err;status(lastError,true,true)}
    });
    dec.configure({codec:cfg.codec,description:b64(cfg.description),codedWidth:cfg.width,codedHeight:cfg.height,optimizeForLatency:true,hardwareAcceleration:'prefer-hardware'});
    status('connected '+cfg.codec);
-  }catch(err){status('WebCodecs: '+err,true,true)}
-  if(cfg.audio&&!audioCtx)startAudio(cfg.audio.rate);
+  }catch(err){lastError='WebCodecs: '+err;status(lastError,true,true)}
+  if(cfg.audio&&audioEnabled&&!audioCtx)startAudio(cfg.audio.rate);
+  updateMetrics();
  }else{
   const all=new Uint8Array(e.data);if(all.length<9)return;
   const kind=all[0];
@@ -2110,32 +2438,78 @@ ws.onmessage=async e=>{
    MT.queued={seq,data,tRx,captureUs,encodeUs};
    mtSubmitQueued();
   }else if(kind===1){
+   if(!audioEnabled)return;
    const stamp=Number(new DataView(all.buffer,all.byteOffset+1,8).getBigUint64(0,true));
    const data=all.subarray(9);
    try{playAudio(data,stamp)}catch(err){status('audio: '+err,true,true)}
   }
  }
-};
-ws.onopen=()=>{
- const ping=()=>{if(ws.readyState===1)ws.send(JSON.stringify({t:'ping',c:Math.round(performance.now()*1000)}))};
+}
+function onWsOpen(){
+ const ping=()=>{if(ws&&ws.readyState===1)ws.send(JSON.stringify({t:'ping',c:Math.round(performance.now()*1000)}))};
  ping();MT.pingTimer=setInterval(ping,2000);
-};
-ws.onerror=()=>status('connection error',true,true);
-ws.onclose=()=>{
- clearInterval(gpTimer);clearInterval(MT.pingTimer);releaseKeys();
+}
+function cleanupStream(){
+ clearInterval(MT.pingTimer);
+ releaseKeys();
  try{if(document.pointerLockElement)document.exitPointerLock()}catch(_){}
  try{audioNode?.disconnect()}catch(_){}
  try{audioCtx?.close()}catch(_){}
+ audioNode=null;audioCtx=null;gainNode=null;audioPending=[];muted=false;
+ try{dec?.close()}catch(_){}
+ dec=null;cfg=null;
+}
+function onWsClose(){
+ cleanupStream();
  const wasEnded=ended;
- if(!ended){ended=true;status('connection lost',true,true)}else status('session ended',true);
- if(lastError)status(lastError,true,true);
+ if(!wasEnded){ended=true;if(!lastError)lastError='connection lost'}
  if(returnUrl&&wasEnded){location.replace(returnUrl);return}
- if(returnUrl){bend.textContent='Back';bend.title='Return to Mandala';bend.onclick=goReturn}
- else{bend.textContent='Reload';bend.title='Reload page';bend.onclick=()=>location.reload()}
- updateControls();
-};
-updateControls();
-</script></body></html>"##;
+ if(returnUrl&&!wasEnded){status(lastError||'connection lost',true,true);bend.textContent='Back';bend.title='Return to Mandala';bend.onclick=goReturn;updateControls();return}
+ showSetup(wasEnded?(lastError||'Session ended'):(lastError||'Connection lost'),!wasEnded);
+}
+function startStream(){
+ const opts=selectedStreamOptions();
+ saveStreamConfig();
+ scaleMode=opts.scale;
+ audioEnabled=opts.audio;
+ metricsOn=opts.metrics;
+ ended=false;lastError='';cfg=null;captureOn=false;muted=false;
+ cleanupStream();
+ MT.samples=[];MT.rx=[];MT.rtt=[];MT.pending.clear();MT.lastPts=0;MT.queued=null;MT.inflight=false;MT.gen++;
+ keysDown.clear();suppressed.clear();gpPrev.clear();
+ setup.classList.add('off');
+ c.style.display='block';
+ c.style.width='100vw';c.style.height='100vh';c.style.left='0';c.style.top='0';
+ ui.style.display='flex';
+ m.classList.remove('show');
+ bend.textContent='End';bend.title='End session (Ctrl+Alt+Q)';bend.onclick=endSession;
+ bcap.textContent='Capture';bcap.classList.remove('on');
+ bfs.textContent='Fullscreen';
+ ui.classList.remove('off');
+ status('connecting…',true);
+ const qs=new URLSearchParams(launchInfo?'':location.search);
+ qs.set('width',String(opts.width));
+ qs.set('height',String(opts.height));
+ qs.set('fps',String(opts.fps));
+ qs.set('bitrate',String(opts.bitrate));
+ qs.set('pacing',opts.pacing);
+ qs.set('audio',opts.audio?'1':'0');
+ try{
+  ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws?'+qs.toString());
+ }catch(err){
+  lastError='websocket: '+err;ended=true;showSetup(lastError,true);return;
+ }
+ ws.binaryType='arraybuffer';
+ ws.onmessage=onWsMessage;
+ ws.onopen=onWsOpen;
+ ws.onerror=()=>{if(!lastError)lastError='connection error'};
+ ws.onclose=onWsClose;
+}
+startBtn.onclick=startStream;
+loadStreamConfig();
+showSetup('Ready to stream');
+</script></body></html>
+"##;
 
 const PAIR_HTML: &str = r##"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>arsa web — pair browser</title>
 <link rel="icon" href="/favicon.ico" sizes="any">
@@ -2410,6 +2784,52 @@ mod tests {
         assert!(released_gp_btn);
         assert!(released_gp_axis);
         assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn web_stream_query_options_apply() {
+        let cap = resolve_web_stream("fps=30&bitrate=20000&pacing=cap-fps", 0);
+        assert_eq!(cap.stream.fps, 30);
+        assert_eq!(cap.stream.bitrate_kbps, 20_000);
+        assert_eq!(cap.cap_period, Some(Duration::from_millis(33)));
+        assert!(cap.pace == rdma_display_pacing::Pace::Auto);
+
+        let latency = resolve_web_stream("pacing=latency&fps=60&bitrate=8000", 50_000);
+        assert_eq!(latency.stream.fps, 60);
+        assert_eq!(latency.stream.bitrate_kbps, 8_000);
+        assert!(latency.pace == rdma_display_pacing::Pace::Latency);
+
+        let smooth = resolve_web_stream("pacing=smoothness", 50_000);
+        assert_eq!(smooth.stream.bitrate_kbps, 50_000);
+        assert!(smooth.pace == rdma_display_pacing::Pace::Smooth);
+
+        let defaults = resolve_web_stream("fps=999&bitrate=abc&pacing=nope", 0);
+        assert_eq!(defaults.stream.fps, 0);
+        assert_eq!(defaults.stream.bitrate_kbps, 0);
+        assert!(defaults.pace == rdma_display_pacing::Pace::Auto);
+    }
+
+    #[test]
+    fn web_has_stream_config_screen_and_minimal_controls() {
+        for token in [
+            "id=\"setup\"",
+            "id=\"resSel\"",
+            "id=\"fpsSel\"",
+            "id=\"bitrateEl\"",
+            "id=\"pacingSel\"",
+            "id=\"scaleSel\"",
+            "id=\"audioChk\"",
+            "id=\"metricsChk\"",
+            "id=\"startBtn\"",
+            "id=\"bcap\"",
+            "id=\"bfs\"",
+            "id=\"bend\"",
+        ] {
+            assert!(INDEX_HTML.contains(token), "missing {token:?}");
+        }
+        for removed in ["id=\"bst\"", "id=\"bau\"", ">Metrics</button>", ">Audio</button>"] {
+            assert!(!INDEX_HTML.contains(removed), "unexpected {removed:?}");
+        }
     }
 
     #[test]
