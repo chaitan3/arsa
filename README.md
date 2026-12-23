@@ -285,6 +285,14 @@ and a non-current resolution is requested from the compositor display-control
 backend like a native session (best-effort, restored when idle). WebTransport
 is deferred because it requires HTTPS, while the built-in listener has no TLS.
 
+Switching tabs or backgrounding the browser pauses the web stream
+(`visibilitychange`): the client closes its WebCodecs decoder, returns
+outstanding frame credits, suspends/clears audio, releases input, and sends
+`{t:"pause",paused:true}`. The server stops sending video and discards queued
+audio while paused; returning sends `paused:false`, recreates the decoder from
+the fresh frame, and resumes audio. Closing/ending still terminates the session
+and releases the server media lease.
+
 Click the canvas (or press **Grab**) once to start pointer lock and audio;
 `AudioContext` needs that user gesture. The on-stream strip is minimal — only
 **Grab**, **Fullscreen**, and **End** buttons — since audio, scaling, and

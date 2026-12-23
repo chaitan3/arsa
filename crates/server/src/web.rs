@@ -776,15 +776,17 @@ fn handle_http(
     };
 
     let closed = Arc::new(AtomicBool::new(false));
+    let paused = Arc::new(AtomicBool::new(false));
     let (pong_tx, pong_rx) = mpsc::channel::<u64>();
     let (credit_tx, credit_rx) = mpsc::channel::<(u64, u64)>();
     if let Ok(mut reader) = stream.try_clone() {
         let input = lease.input_sender();
         let closed = closed.clone();
+        let paused = paused.clone();
         let pong_tx = pong_tx.clone();
         let credit_tx = credit_tx.clone();
         std::thread::spawn(move || {
-            read_client_frames(&mut reader, input, closed, pong_tx, credit_tx)
+            read_client_frames(&mut reader, input, closed, paused, pong_tx, credit_tx)
         });
     }
 
@@ -869,6 +871,15 @@ fn handle_http(
         // Answer metrics pings promptly; the short video wait below keeps the
         // RTT estimate free of avoidable server-loop delay.
         send_pongs(stream, &pong_rx)?;
+        if paused.load(Ordering::SeqCst) {
+            // Tab hidden/backgrounded: stop sending video and discard queued
+            // audio so resuming starts from the freshest frame/packet.
+            if let Some(mailbox) = audio.as_ref() {
+                while drain_audio(mailbox).is_some() {}
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
         let writable = websocket_writable(stream);
         if writable {
             if let Some(pcm) = audio.as_ref().and_then(drain_audio) {
@@ -1316,6 +1327,7 @@ fn read_client_frames(
     stream: &mut TcpStream,
     input: Option<mpsc::Sender<InputEvent>>,
     closed: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     pong_tx: mpsc::Sender<u64>,
     credit_tx: mpsc::Sender<(u64, u64)>,
 ) {
@@ -1380,6 +1392,13 @@ fn read_client_frames(
                         if let Some(seq) = v.get("seq").and_then(|v| v.as_u64()) {
                             let _ = credit_tx
                                 .send((seq, rdma_display_proto::unix_now_us()));
+                        }
+                        continue;
+                    }
+                    Some("pause") => {
+                        if let Some(value) = v.get("paused").and_then(|v| v.as_bool()) {
+                            paused.store(value, Ordering::SeqCst);
+                            log::debug!("[web] pause={value}");
                         }
                         continue;
                     }
@@ -2095,7 +2114,7 @@ pacingSel.addEventListener('change',updatePacingHelp);
 scaleSel.addEventListener('change',updateScaleHelp);
 
 let ws=null;
-let dec=null,cfg=null,audioCtx=null,audioNode=null,gainNode=null,audioPending=[],muted=false,metricsOn=true,ended=true,captureOn=false,lastError='',audioEnabled=true,scaleMode='contain';
+let dec=null,cfg=null,audioCtx=null,audioNode=null,gainNode=null,audioPending=[],muted=false,metricsOn=true,ended=true,captureOn=false,lastError='',audioEnabled=true,scaleMode='contain',paused=false;
 let statusTimer=0;
 const MT={samples:[],rx:[],rtt:[],pending:new Map(),lastPts:0,pingTimer:0,queued:null,inflight:false,gen:0};
 // MT-BEGIN
@@ -2248,7 +2267,10 @@ document.addEventListener('keyup',e=>{if(suppressed.delete(e.code)){e.preventDef
 window.addEventListener('blur',releaseKeys);
 window.addEventListener('resize',applyCanvasLayout);
 window.addEventListener('pagehide',()=>{releaseKeys();try{ws?.close()}catch(_){}});
-document.addEventListener('visibilitychange',()=>{if(document.hidden)releaseKeys()});
+document.addEventListener('visibilitychange',()=>{
+ if(document.hidden){releaseKeys();pauseStream()}
+ else resumeStream();
+});
 document.addEventListener('pointerlockchange',()=>{
  captureOn=document.pointerLockElement===c;
  if(!captureOn)releaseKeys();
@@ -2271,7 +2293,9 @@ function workletProcessor(){
    this.cap+=this.cap&1; this.max+=this.max&1; this.target+=this.target&1;
    this.buf=new Float32Array(this.cap); this.r=0; this.w=0; this.n=0;
    this.port.onmessage=e=>{
-    const d=e.data; if(!d||!d.length)return;
+    const d=e.data; if(!d)return;
+    if(d.clear){this.r=0;this.w=0;this.n=0;return}
+    if(!d.length)return;
     const len=d.length&~1; if(!len)return;
     if(len>=this.cap){const s=len-this.cap;for(let i=0;i<this.cap;i++)this.buf[i]=d[s+i];this.r=0;this.w=0;this.n=this.cap;return}
     if(this.n+len>this.cap){const drop=this.n+len-this.cap;this.r=(this.r+drop)%this.cap;this.n-=drop}
@@ -2369,6 +2393,86 @@ function pollGamepads(){
  }
 }
 setInterval(pollGamepads,16);
+function creditOutstanding(){
+ if(MT.queued){credit(MT.queued.seq);MT.queued=null}
+ for(const meta of MT.pending.values())credit(meta.seq);
+ MT.pending.clear();MT.inflight=false;
+}
+function configureDecoder(){
+ if(!cfg)return;
+ try{
+  if(MT.queued){credit(MT.queued.seq);MT.queued=null}
+  for(const meta of MT.pending.values())credit(meta.seq);
+  MT.pending.clear();MT.inflight=false;
+  try{dec?.close()}catch(_){}
+  const gen=++MT.gen;
+  dec=new VideoDecoder({
+   output:f=>{
+    if(gen!==MT.gen){f.close();return}
+    if(c.width!==f.displayWidth||c.height!==f.displayHeight){c.width=f.displayWidth;c.height=f.displayHeight;applyCanvasLayout()}
+    x.drawImage(f,0,0);
+    const outNow=performance.now();
+    const meta=MT.pending.get(f.timestamp);
+    f.close();
+    MT.inflight=false;
+    if(meta){
+     MT.pending.delete(f.timestamp);
+     credit(meta.seq);
+     const decodeUs=(outNow-meta.rx)*1000;
+     const networkUs=MT.rtt.length?Math.min(...MT.rtt)/2:0;
+     requestAnimationFrame(()=>{
+      const presUs=(performance.now()-outNow)*1000;
+      const e2e=meta.captureUs+meta.encodeUs+networkUs+decodeUs+presUs;
+      if(e2e>0&&e2e<=3e6){
+       MT.samples.push({capture:meta.captureUs,encoder:meta.encodeUs,network:networkUs,decode:decodeUs,presentation:presUs,e2e});
+       if(MT.samples.length>64)MT.samples.shift();
+      }
+     });
+    }
+    mtSubmitQueued();
+   },
+   error:err=>{lastError='decoder: '+err;status(lastError,true,true)}
+  });
+  dec.configure({codec:cfg.codec,description:b64(cfg.description),codedWidth:cfg.width,codedHeight:cfg.height,optimizeForLatency:true,hardwareAcceleration:'prefer-hardware'});
+  status('connected '+cfg.codec);
+ }catch(err){lastError='WebCodecs: '+err;status(lastError,true,true)}
+}
+function pauseStream(){
+ if(ended||paused)return;
+ paused=true;
+ if(ws&&ws.readyState===1)send({t:'pause',paused:true});
+ creditOutstanding();
+ MT.gen++;
+ try{dec?.close()}catch(_){}
+ dec=null;
+ releaseKeys();
+ try{if(document.pointerLockElement)document.exitPointerLock()}catch(_){}
+ audioPending=[];
+ if(audioCtx){
+  try{audioNode?.port.postMessage({clear:true})}catch(_){}
+  try{audioCtx.suspend().catch(()=>{})}catch(_){}
+ }
+}
+function resumeStream(){
+ if(!paused)return;
+ paused=false;
+ if(ws&&ws.readyState===1)send({t:'pause',paused:false});
+ MT.samples=[];MT.rx=[];MT.rtt=[];MT.queued=null;MT.pending.clear();MT.inflight=false;
+ applyCanvasLayout();
+ if(cfg){
+  configureDecoder();
+  if(cfg.audio&&audioEnabled){
+   if(!audioCtx)startAudio(cfg.audio.rate);
+   else {
+    try{audioNode?.port.postMessage({clear:true})}catch(_){}
+    audioCtx.resume().catch(()=>{});
+   }
+  }
+ } else if(audioCtx){
+  audioCtx.resume().catch(()=>{});
+ }
+ updateControls();updateMetrics();
+}
 async function onWsMessage(e){
  if(typeof e.data==='string'){
   const msg=JSON.parse(e.data);
@@ -2382,42 +2486,8 @@ async function onWsMessage(e){
   cfg=msg;
   if(!('VideoDecoder' in window)){lastError='WebCodecs is unavailable. Use HTTPS or localhost (or Chrome --unsafely-treat-insecure-origin-as-secure), and a WebCodecs-capable browser.';status(lastError,true,true);return}
   applyCanvasLayout();
-  try{
-   if(MT.queued){credit(MT.queued.seq);MT.queued=null}
-   for(const meta of MT.pending.values())credit(meta.seq);
-   MT.pending.clear();MT.inflight=false;
-   try{dec?.close()}catch(_){}
-   const gen=++MT.gen;
-   dec=new VideoDecoder({
-    output:f=>{
-     if(gen!==MT.gen){f.close();return}
-     if(c.width!==f.displayWidth||c.height!==f.displayHeight){c.width=f.displayWidth;c.height=f.displayHeight;applyCanvasLayout()}
-     x.drawImage(f,0,0);
-     const outNow=performance.now();
-     const meta=MT.pending.get(f.timestamp);
-     f.close();
-     MT.inflight=false;
-     if(meta){
-      MT.pending.delete(f.timestamp);
-      credit(meta.seq);
-      const decodeUs=(outNow-meta.rx)*1000;
-      const networkUs=MT.rtt.length?Math.min(...MT.rtt)/2:0;
-      requestAnimationFrame(()=>{
-       const presUs=(performance.now()-outNow)*1000;
-       const e2e=meta.captureUs+meta.encodeUs+networkUs+decodeUs+presUs;
-       if(e2e>0&&e2e<=3e6){
-        MT.samples.push({capture:meta.captureUs,encoder:meta.encodeUs,network:networkUs,decode:decodeUs,presentation:presUs,e2e});
-        if(MT.samples.length>64)MT.samples.shift();
-       }
-      });
-     }
-     mtSubmitQueued();
-    },
-    error:err=>{lastError='decoder: '+err;status(lastError,true,true)}
-   });
-   dec.configure({codec:cfg.codec,description:b64(cfg.description),codedWidth:cfg.width,codedHeight:cfg.height,optimizeForLatency:true,hardwareAcceleration:'prefer-hardware'});
-   status('connected '+cfg.codec);
-  }catch(err){lastError='WebCodecs: '+err;status(lastError,true,true)}
+  if(paused){updateMetrics();return}
+  configureDecoder();
   if(cfg.audio&&audioEnabled&&!audioCtx)startAudio(cfg.audio.rate);
   updateMetrics();
  }else{
@@ -2429,7 +2499,7 @@ async function onWsMessage(e){
    const captureUs=dv.getUint32(9,true);
    const encodeUs=dv.getUint32(13,true);
    const seq=Number(dv.getBigUint64(17,true));
-   if(!dec){credit(seq);return}
+   if(paused||!dec){credit(seq);return}
    const data=all.subarray(25);
    const tRx=performance.now();
    MT.rx.push({t:tRx,b:data.length});
@@ -2438,7 +2508,7 @@ async function onWsMessage(e){
    MT.queued={seq,data,tRx,captureUs,encodeUs};
    mtSubmitQueued();
   }else if(kind===1){
-   if(!audioEnabled)return;
+   if(paused||!audioEnabled)return;
    const stamp=Number(new DataView(all.buffer,all.byteOffset+1,8).getBigUint64(0,true));
    const data=all.subarray(9);
    try{playAudio(data,stamp)}catch(err){status('audio: '+err,true,true)}
@@ -2446,6 +2516,7 @@ async function onWsMessage(e){
  }
 }
 function onWsOpen(){
+ if(paused&&ws&&ws.readyState===1)ws.send(JSON.stringify({t:'pause',paused:true}));
  const ping=()=>{if(ws&&ws.readyState===1)ws.send(JSON.stringify({t:'ping',c:Math.round(performance.now()*1000)}))};
  ping();MT.pingTimer=setInterval(ping,2000);
 }
@@ -2455,9 +2526,9 @@ function cleanupStream(){
  try{if(document.pointerLockElement)document.exitPointerLock()}catch(_){}
  try{audioNode?.disconnect()}catch(_){}
  try{audioCtx?.close()}catch(_){}
- audioNode=null;audioCtx=null;gainNode=null;audioPending=[];muted=false;
+ audioNode=null;audioCtx=null;gainNode=null;audioPending=[];muted=false;paused=false;
  try{dec?.close()}catch(_){}
- dec=null;cfg=null;
+ dec=null;cfg=null;MT.pending.clear();MT.queued=null;MT.inflight=false;MT.gen++;
 }
 function onWsClose(){
  cleanupStream();
@@ -2473,7 +2544,7 @@ function startStream(){
  scaleMode=opts.scale;
  audioEnabled=opts.audio;
  metricsOn=opts.metrics;
- ended=false;lastError='';cfg=null;captureOn=false;muted=false;
+ ended=false;lastError='';cfg=null;captureOn=false;muted=false;paused=false;
  cleanupStream();
  MT.samples=[];MT.rx=[];MT.rtt=[];MT.pending.clear();MT.lastPts=0;MT.queued=null;MT.inflight=false;MT.gen++;
  keysDown.clear();suppressed.clear();gpPrev.clear();
@@ -2821,6 +2892,8 @@ mod tests {
             "id=\"audioChk\"",
             "id=\"metricsChk\"",
             "id=\"startBtn\"",
+            "visibilitychange",
+            "{t:'pause'",
             "id=\"bcap\"",
             "id=\"bfs\"",
             "id=\"bend\"",

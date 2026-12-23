@@ -456,6 +456,12 @@ makes skipping safe. The initial config screen sends the Android-equivalent
 Stream options (`fps`, `bitrate` in kbit/s, `pacing` values `latency`,
 `balanced`, `cap-fps`, `smoothness`) which map to `StreamOptions` and the
 shared pacing policy; a persisted `audio=0` skips audio delivery/playback.
+Switching tabs/backgrounding sends `{t:"pause",paused:true}` and closes the
+client decoder after returning outstanding credits; the server loop skips
+video/audio sends (draining/discarding queued audio) while paused and still
+answers pongs. On visibility return the client sends `paused:false`, recreates
+`VideoDecoder` from the saved config, and resets metrics baselines; the server
+sends the freshest frame from the backend mailbox.
 
 The WebCodecs chunk timestamp is the browser's local decode-submission time;
 the server's `unix_us` is carried on the wire but is not currently used to
