@@ -2173,6 +2173,15 @@ fn run_capture(
         if session.is_some() && native_lease.is_some() {
             let link = session.as_mut().unwrap();
             let lease = native_lease.as_ref().unwrap();
+            // TCP video starts on a separate socket that arrives slightly
+            // after the control handshake. Do not consume the backend's
+            // latest frame before that socket exists: send_frame_tcp would
+            // return Ok(None) and advance native_last_seq, dropping the only
+            // frame on a static screen until the next compositor repaint.
+            if link.transport() == rdma_display_rdma::Transport::Tcp && !link.has_video() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                continue;
+            }
             if let Some((seq, packet)) = lease.wait_video(native_last_seq, std::time::Duration::from_millis(20)) {
                 native_last_seq = seq;
                 // The shared backend measures capture-to-capture intervals
