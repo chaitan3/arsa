@@ -197,18 +197,15 @@ pub(super) fn video_loop(
             len
         };
         payload.truncate(plain_len);
-        let mut frame = FramePacket {
+        let frame = FramePacket {
             seq,
             data: payload,
             received_at: Instant::now(),
             credit: Some(credit.clone()),
         };
         if pause.is_paused() {
-            // Hold the credit instead of returning it: the server's flow
-            // window fills and its capture/encode loop stalls while paused.
-            if let Some(frame_credit) = frame.take_credit() {
-                pause.park_credit_if_paused(frame_credit);
-            }
+            // Pause is explicit (the server stops sending); return any
+            // in-flight frame credit immediately by dropping the packet.
             stats.add_dropped(1);
             drop(frame);
             continue;

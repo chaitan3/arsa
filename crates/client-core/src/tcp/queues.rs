@@ -74,6 +74,9 @@ impl ControlSender {
     pub fn ping(&self, c0: u64) -> bool {
         self.send(Message::Ping(c0))
     }
+    pub fn pause(&self, paused: bool) -> bool {
+        self.send(Message::Pause(paused))
+    }
 }
 
 #[derive(Clone)]
@@ -102,14 +105,13 @@ impl FrameCredit {
     }
 }
 
-/// Shared pause gate for a session. While paused, video frames read from the
-/// socket are discarded with their credits parked (so the server's flow-control
-/// window fills and capture/encoding stops); audio readers stop reading. On
-/// resume the parked credits are returned so the server sends fresh frames.
+/// Shared pause gate for a session. Pause is explicit (`Message::Pause`):
+/// the client stops decoding/audio and returns any in-flight frame credits
+/// immediately; the server stops sending video/audio until resume. This
+/// matches the browser client's pause mechanism.
 pub struct PauseState {
     paused: Mutex<bool>,
     cv: Condvar,
-    held_credits: Mutex<Vec<FrameCredit>>,
 }
 
 impl PauseState {
@@ -117,7 +119,6 @@ impl PauseState {
         Arc::new(Self {
             paused: Mutex::new(false),
             cv: Condvar::new(),
-            held_credits: Mutex::new(Vec::new()),
         })
     }
 
@@ -125,32 +126,15 @@ impl PauseState {
         *self.paused.lock().unwrap()
     }
 
-    pub fn set_paused(&self, paused: bool) {
-        let credits = {
-            let mut current = self.paused.lock().unwrap();
-            if *current == paused {
-                return;
-            }
-            *current = paused;
-            let credits = if paused {
-                Vec::new()
-            } else {
-                std::mem::take(&mut *self.held_credits.lock().unwrap())
-            };
-            self.cv.notify_all();
-            credits
-        };
-        // Dropping FrameCredit returns it to the server's control channel.
-        drop(credits);
-    }
-
-    pub(crate) fn park_credit_if_paused(&self, credit: FrameCredit) -> bool {
-        let current = self.paused.lock().unwrap();
-        if !*current {
-            drop(current);
+    /// Returns true when the state changed (so the transport sends one
+    /// `Message::Pause` per transition).
+    pub fn set_paused(&self, paused: bool) -> bool {
+        let mut current = self.paused.lock().unwrap();
+        if *current == paused {
             return false;
         }
-        self.held_credits.lock().unwrap().push(credit);
+        *current = paused;
+        self.cv.notify_all();
         true
     }
 
@@ -452,19 +436,16 @@ mod tests {
     }
 
     #[test]
-    fn pause_parks_credits_until_resume() {
-        let (tx, rx) = mpsc::channel();
-        let control = ControlSender { tx };
+    fn pause_state_reports_transitions() {
         let pause = PauseState::new();
-        pause.set_paused(true);
-        assert!(pause.is_paused());
-        let credit = FrameCredit {
-            credit: Some(control.clone()),
-        };
-        assert!(pause.park_credit_if_paused(credit));
-        assert!(rx.try_recv().is_err(), "parked credit must not be returned");
-        pause.set_paused(false);
         assert!(!pause.is_paused());
-        assert!(rx.try_recv().is_ok(), "resume returns parked credits");
+        assert!(pause.set_paused(true));
+        assert!(!pause.set_paused(true));
+        assert!(pause.is_paused());
+        assert!(pause.set_paused(false));
+        let stop = AtomicBool::new(false);
+        assert!(pause.wait_unpaused(&stop));
+        stop.store(true, Ordering::SeqCst);
+        assert!(!pause.wait_unpaused(&stop));
     }
 }

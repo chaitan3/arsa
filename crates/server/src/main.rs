@@ -529,6 +529,10 @@ fn run_testcard(link: &mut rdma_display_rdma::ServerLink, fps: u64) -> Result<()
     let mut sent: u64 = 0;
     let mut last_report = std::time::Instant::now();
     loop {
+        if link.is_paused() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            continue;
+        }
         let t0 = rdma_display_proto::unix_now_us();
         link.send_frame(|bytes| testcard_fill(bytes, frame), t0)?;
         frame += 1;
@@ -1284,6 +1288,14 @@ fn run_capture(
             std::sync::atomic::Ordering::Relaxed,
         );
 
+        // Explicit client pause (native TCP/RDMA): stop sending video and let
+        // the per-session audio sender discard its mailbox until resume. Keep
+        // draining credits/hangups at the top of the loop.
+        if session.as_ref().is_some_and(|l| l.is_paused()) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            continue;
+        }
+
         // frame pacing: size the flow-control window from the measured link.
         // Cheap, so recompute every iteration; log on change *and* every 2 s so
         // the turnaround is visible after startup (it used to be logged only
@@ -1480,9 +1492,10 @@ fn run_capture(
                                     rdma_display_auth::Seal::new(&key)
                                 })
                             };
+                            let audio_pause = session.as_ref().map(|l| l.pause_handle());
                             std::thread::spawn(move || {
                                 if let Err(e) = rdma_display_audio::capture::serve_connection(
-                                    stream, &mbox, audio_seal,
+                                    stream, &mbox, audio_seal, audio_pause,
                                 ) {
                                     log::info!("[audio] stream ended: {e:#}");
                                 }

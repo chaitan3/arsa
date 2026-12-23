@@ -89,6 +89,9 @@ pub enum MsgType {
     /// server → client: an app could not be listed/launched. The message is a
     /// human-readable reason; the session ends before Meta.
     AppError = 17,
+    /// client → server: explicit stream pause/resume. While paused the server
+    /// stops sending video/audio; in-flight credits are still accepted.
+    Pause = 18,
 }
 
 /// Server-side pipeline timestamps for one frame (all `unix_now_us`).
@@ -555,6 +558,9 @@ pub enum Message {
     AppList(Vec<String>),
     /// server → client: app listing/launch failed; the session stops
     AppError(String),
+    /// client → server: pause/resume video and audio delivery without closing
+    /// the session (true = paused)
+    Pause(bool),
 }
 
 /// Encode + frame one message onto any writer. `Conn::send` is a wrapper;
@@ -723,6 +729,7 @@ pub fn encode_msg(msg: &Message) -> std::io::Result<(u32, Vec<u8>)> {
                 v
             },
         ),
+        Message::Pause(paused) => (MsgType::Pause as u32, vec![u8::from(*paused)]),
     };
     if payload.len() > MAX_PAYLOAD {
         return Err(std::io::Error::new(
@@ -1102,6 +1109,7 @@ impl<T: Read + Write> Conn<T> {
                     String::from_utf8_lossy(payload.get(2..2 + n).unwrap_or(&[])).into_owned(),
                 )
             }
+            t if t == MsgType::Pause as u32 => Message::Pause(payload.first().copied().unwrap_or(0) != 0),
             other => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -1233,6 +1241,8 @@ mod tests {
             Message::ModeReply(ModeReply::err(1920, 1080, 0, "no display-control backend")),
             Message::AppList(vec!["Desktop".into(), "Steam Big Picture".into()]),
             Message::AppError("unknown app \"lutris\"".into()),
+            Message::Pause(true),
+            Message::Pause(false),
         ];
         for m in msgs {
             let mut buf: Vec<u8> = Vec::new();

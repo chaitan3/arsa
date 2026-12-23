@@ -35,6 +35,7 @@ use std::net::TcpStream;
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -483,6 +484,7 @@ pub fn serve_connection(
     mut stream: TcpStream,
     mbox: &Mailbox,
     mut seal: Option<rdma_display_auth::Seal>,
+    paused: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
     stream
         .write_all(&wire::encode_format())
@@ -490,8 +492,24 @@ pub fn serve_connection(
         .map_err(|e| anyhow::anyhow!("audio socket: format send failed: {e}"))?;
     let mut warned = false;
     loop {
+        if paused
+            .as_ref()
+            .is_some_and(|p| p.load(Ordering::SeqCst))
+        {
+            // Explicit client pause: discard captured packets and send
+            // nothing until resume, so the client starts fresh.
+            while mbox.take_wait(Duration::ZERO).is_some() {}
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
         match mbox.take_wait(Duration::from_secs(10)) {
             Some(pkt) => {
+                if paused
+                    .as_ref()
+                    .is_some_and(|p| p.load(Ordering::SeqCst))
+                {
+                    continue;
+                }
                 warned = false;
                 let hdr = wire::encode_packet_header(pkt.seq, pkt.host_unix_us, pkt.frames);
                 match seal.as_mut() {

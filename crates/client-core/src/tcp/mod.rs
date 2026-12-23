@@ -112,7 +112,9 @@ impl TcpSession {
         self.closed.load(Ordering::SeqCst)
     }
     pub fn set_paused(&self, paused: bool) {
-        self.pause.set_paused(paused);
+        if self.pause.set_paused(paused) {
+            self.control.pause(paused);
+        }
     }
     pub fn pause_state(&self) -> Arc<PauseState> {
         self.pause.clone()

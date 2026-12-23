@@ -172,13 +172,13 @@ Moonlight-style low-latency option/fallback chain. The default pacing is
 Balanced (Adaptive window), matching native's default Auto; the `pacing_v2`
 preference defaults to Balanced so existing installs migrate off the old key.
 When Android backgrounds a stream (Home/Recents/app switch/transient pause),
-client-core's `PauseState` stops audio reads and discards incoming video while
-parking their frame credits instead of returning them. The server's
-flow-control window fills and its capture/encode loop stalls at
-`wait_for_window()` until resume releases the parked credits; the decoder is
-recreated from the next IDR on the rebound surface and metrics baselines reset.
-Screen off, Back/predictive back, activity destruction, and
-server/connection/decoder failures kill the session instead of pausing it.
+client-core sends `Message::Pause(true)` over the control channel, stops
+decoding/audio, and returns in-flight frame credits immediately; the server
+sender loop pauses on `ServerLink::is_paused()` and the audio sender discards
+its mailbox. Resume sends `Pause(false)`, recreates the decoder from the next
+IDR on the rebound surface, and resets metrics baselines. Screen off,
+Back/predictive back, activity destruction, and server/connection/decoder
+failures kill the session instead of pausing it.
 
 ## 2. Overlays, logs, and diagnostics
 

@@ -215,8 +215,9 @@ fn spawn_session(inner: Arc<Inner>, host: String, port: u16, settings: StreamSet
                 inner.set_connected(&tcp);
                 let stop = Arc::new(AtomicBool::new(false));
                 let pause = tcp.pause_state();
-                let paused = inner.paused.load(Ordering::SeqCst);
-                pause.set_paused(paused);
+                if inner.paused.load(Ordering::SeqCst) {
+                    tcp.set_paused(true);
+                }
                 let surface_store = inner.surface.clone();
                 let input_state = Arc::new(InputState::new(inner.meta.clone()));
                 input_state.set_sender(Some(tcp.input_sender()));

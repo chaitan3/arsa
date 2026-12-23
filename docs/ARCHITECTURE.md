@@ -937,13 +937,17 @@ The Android client is a native Rust client with a thin Kotlin shell:
   connected stream view stays full-screen immersive with black letterbox bars,
   an optional rounded metrics overlay, and no on-stream controls; returning to
   setup covers the last decoded frame with an opaque black background.
-  Backgrounding (Home/Recents/app switch/transient pause) pauses the session:
-  the decoder and AAudio output stop, the surface is released without killing
-  the TCP session, and the shared client-core `PauseState` parks incoming frame
-  credits so the server's flow-control window fills and its capture/encode
-  loop stalls; on resume the surface is rebound, the decoder is recreated from
-  the next IDR (all-intra frames carry SPS/PPS), metrics baselines reset, and
-  parked credits are returned. Screen off (`ACTION_SCREEN_OFF` plus an
+  Backgrounding (Home/Recents/app switch/transient pause) pauses the session
+  with the same explicit control mechanism as the web client: the client
+  sends `Message::Pause(true)`, stops the decoder and AAudio output, releases
+  the surface without killing the TCP session, and returns in-flight frame
+  credits immediately (client-core `PauseState` is shared without credit
+  parking). The server sender loop checks `ServerLink::is_paused()` and stops
+  sending video; the per-session audio sender also discards its mailbox while
+  paused, while the control reader still handles credits/pings/hangups. On
+  resume the client sends `Message::Pause(false)`, rebinds the surface,
+  recreates the decoder from the next IDR (all-intra frames carry SPS/PPS),
+  and resets metrics baselines. Screen off (`ACTION_SCREEN_OFF` plus an
   interactive check in `onStop`), Back/predictive back, activity destruction,
   and server/connection/decoder failures kill the session and tear down its
   workers.

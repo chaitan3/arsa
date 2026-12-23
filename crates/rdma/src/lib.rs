@@ -16,7 +16,7 @@ use std::io::Write;
 use std::net::TcpStream;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -701,6 +701,8 @@ pub struct ServerLink {
     /// Shared seal for the control direction (handshake `Conn` + stamp/rumble
     /// writers); None when unencrypted.
     ctrl_seal: Option<std::sync::Arc<std::sync::Mutex<rdma_display_auth::Seal>>>,
+    /// Explicit client pause state (control message), read by the sender loop.
+    paused: Arc<AtomicBool>,
 }
 
 impl ServerLink {
@@ -892,6 +894,8 @@ impl ServerLink {
         // the capture side (QEMU D-Bus input injection). Reading ONLY inside
         // wait_free_slot would starve input while slots are busy.
         let (credit_tx, credit_rx) = mpsc::channel::<Option<(u32, u64)>>();
+        let paused = Arc::new(AtomicBool::new(false));
+        let reader_paused = paused.clone();
         let reader_rumble = rumble.clone();
         let reader = std::thread::Builder::new()
             .name("control-reader".into())
@@ -917,6 +921,10 @@ impl ServerLink {
                             {
                                 log::debug!("[rdma] pong failed: {e}");
                             }
+                        }
+                        Ok(proto::Message::Pause(value)) => {
+                            reader_paused.store(value, Ordering::SeqCst);
+                            log::debug!("[rdma] client stream paused={value}");
                         }
                         Ok(proto::Message::Bye(_)) => {
                             let _ = credit_tx.send(None);
@@ -957,12 +965,23 @@ impl ServerLink {
             last_sent_bytes: 0,
             video_seal: video_key.map(|k| rdma_display_auth::Seal::new(&k)),
             ctrl_seal,
+            paused,
         })
     }
 
     /// The negotiated video transport.
     pub fn transport(&self) -> Transport {
         self.transport
+    }
+
+    /// Whether the client sent an explicit `Pause(true)` and has not resumed.
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    /// Shared pause flag for per-session audio delivery.
+    pub fn pause_handle(&self) -> Arc<AtomicBool> {
+        self.paused.clone()
     }
 
     /// Attach the client's TAG_VIDEO socket (TCP transport). Until this is
