@@ -27,6 +27,7 @@ import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -279,6 +280,9 @@ class MainActivity : AppCompatActivity(), NativeCallback {
         onSelected: (Int) -> Unit,
     ) {
         view.threshold = 0
+        ContextCompat.getDrawable(this, R.drawable.bg_dropdown_menu)?.let { background ->
+            view.setDropDownBackgroundDrawable(background.mutate())
+        }
         view.setAdapter(ArrayAdapter(this, R.layout.item_dropdown, items.toList()))
         view.setOnItemClickListener { _, _, position, _ ->
             if (position in items.indices) onSelected(position)

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="@color/arsa_popup_bg" />
+    <corners android:radius="12dp" />
+    <stroke
+        android:width="1dp"
+        android:color="@color/arsa_popup_stroke" />
+    <padding
+        android:bottom="6dp"
+        android:left="4dp"
+        android:right="4dp"
+        android:top="6dp" />
+</shape>

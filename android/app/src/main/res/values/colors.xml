@@ -27,4 +27,6 @@
     <color name="arsa_metrics_text">#D8F3E2</color>
     <color name="arsa_metrics_bg">#D90B1328</color>
     <color name="arsa_metrics_stroke">#55657F9A</color>
+    <color name="arsa_popup_bg">#243854</color>
+    <color name="arsa_popup_stroke">#8296B4</color>
 </resources>
