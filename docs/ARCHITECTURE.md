@@ -898,13 +898,19 @@ The Android client is a native Rust client with a thin Kotlin shell:
   mapping, and Android logging. It is built for `aarch64-linux-android`
   (primary) and `x86_64-linux-android` (emulator) with the NDK clang linker
   configured by Gradle.
-- `android/` is a dependency-light Kotlin/Views application (`minSdk 26`,
-  sensor orientation on the setup screen, forced landscape only while
-  connecting/streaming, phone/tablet/TV launcher). It provides server
-  host/port, pairing PIN dialog, resolution/FPS/bitrate/frame-pacing/video
-  scaling settings (stretch to fill, keep aspect ratio fit, or native 1:1
-  centered), desktop/app selection via `--apps` (`--list-apps` handshake),
-  touch/mouse/keyboard/gamepad forwarding, metrics and disconnect.
+- `android/` is a thin Kotlin/Views application using Material 3 components
+  (Material Components for Android; `minSdk 26`, sensor orientation on the
+  setup screen, forced landscape only while connecting/streaming,
+  phone/tablet/TV launcher). The setup screen is a centered, scrollable
+  Material card column with outlined text fields, exposed dropdowns, bitrate
+  slider, audio switch, inline descriptions, validation errors, connection
+  progress status, edge-to-edge system-bar/IME inset handling, and a Material
+  pairing PIN dialog. It provides server host/port, pairing PIN dialog,
+  resolution/FPS/bitrate/frame-pacing/video scaling settings (stretch to fill,
+  keep aspect ratio fit, or native 1:1 centered), desktop/app selection via
+  `--apps` (`--list-apps` handshake), touch/mouse/keyboard/gamepad forwarding,
+  metrics and disconnect. The connected stream view stays full-screen
+  immersive with only the rounded metrics overlay and no on-stream controls.
 - H.264 all-intra is the only codec for v1; the client requests codec id 3 and
   rejects any other server choice. Raw/lossless/PyroWave are not requested.
   The server picks an H.264 level from the negotiated resolution/FPS and the

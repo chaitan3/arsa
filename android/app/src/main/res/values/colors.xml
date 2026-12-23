@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="arsa_bg">#070C18</color>
+    <color name="arsa_surface">#0C1424</color>
+    <color name="arsa_surface_container_lowest">#080E1B</color>
+    <color name="arsa_surface_container_low">#0A111F</color>
+    <color name="arsa_surface_container">#111C30</color>
+    <color name="arsa_surface_container_high">#18263E</color>
+    <color name="arsa_surface_container_highest">#1E2F4A</color>
+    <color name="arsa_surface_variant">#243149</color>
+    <color name="arsa_on_surface">#E7EEF9</color>
+    <color name="arsa_on_surface_variant">#B9C6DA</color>
+    <color name="arsa_outline">#61718A</color>
+    <color name="arsa_outline_variant">#34435B</color>
+    <color name="arsa_gold">#F4C45C</color>
+    <color name="arsa_on_gold">#2A1E00</color>
+    <color name="arsa_gold_container">#58430F</color>
+    <color name="arsa_on_gold_container">#FFE8B5</color>
+    <color name="arsa_sky">#7DD3FC</color>
+    <color name="arsa_on_sky">#00344A</color>
+    <color name="arsa_sky_container">#004D6B</color>
+    <color name="arsa_on_sky_container">#C4E8FF</color>
+    <color name="arsa_error">#FFB4AB</color>
+    <color name="arsa_on_error">#690005</color>
+    <color name="arsa_error_container">#93000A</color>
+    <color name="arsa_on_error_container">#FFDAD6</color>
+    <color name="arsa_metrics_text">#D8F3E2</color>
+    <color name="arsa_metrics_bg">#D90B1328</color>
+    <color name="arsa_metrics_stroke">#55657F9A</color>
+</resources>

@@ -59,8 +59,9 @@ kotlin {
 }
 
 dependencies {
-    // Intentionally no AndroidX/framework dependencies: the Kotlin shell uses
-    // framework views, and all client/media/input logic lives in Rust.
+    // Material 3 setup UI only; all client/media/input logic lives in Rust.
+    implementation("androidx.appcompat:appcompat:1.7.1")
+    implementation("com.google.android.material:material:1.14.0")
 }
 
 val rustBuildTasks = rustTargets.map { target ->

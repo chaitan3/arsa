@@ -322,7 +322,10 @@ The Gradle task builds `crates/client-android` for `aarch64-linux-android`
 (server must use `--codec auto` or `--codec h264`), pairs with the one-time PIN
 printed by the server, and remembers the server in app-private storage. It
 offers Desktop or any `--apps` entry; first connection to a server pairs, then
-subsequent connections use Noise IK. Stream settings mirror Moonlight Android:
+subsequent connections use Noise IK. The setup screen uses a Material 3
+card/field/dropdown/slider layout with inline pacing and scaling descriptions,
+validation and connection progress, plus a Material pairing PIN dialog.
+Stream settings mirror Moonlight Android:
 resolution, FPS (30/60/90/120), bitrate (1–150 Mbit/s, default from the
 Moonlight resolution/FPS table), frame pacing (Lowest latency, Balanced —
 the default — Cap FPS, Smoothest), video scaling (Stretch / Keep aspect ratio / Centered),

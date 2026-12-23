@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Arsa" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">@color/arsa_gold</item>
+        <item name="colorOnPrimary">@color/arsa_on_gold</item>
+        <item name="colorPrimaryContainer">@color/arsa_gold_container</item>
+        <item name="colorOnPrimaryContainer">@color/arsa_on_gold_container</item>
+        <item name="colorSecondary">@color/arsa_sky</item>
+        <item name="colorOnSecondary">@color/arsa_on_sky</item>
+        <item name="colorSecondaryContainer">@color/arsa_sky_container</item>
+        <item name="colorOnSecondaryContainer">@color/arsa_on_sky_container</item>
+        <item name="colorTertiary">@color/arsa_sky</item>
+        <item name="colorOnTertiary">@color/arsa_on_sky</item>
+        <item name="colorTertiaryContainer">@color/arsa_sky_container</item>
+        <item name="colorOnTertiaryContainer">@color/arsa_on_sky_container</item>
+        <item name="colorError">@color/arsa_error</item>
+        <item name="colorOnError">@color/arsa_on_error</item>
+        <item name="colorErrorContainer">@color/arsa_error_container</item>
+        <item name="colorOnErrorContainer">@color/arsa_on_error_container</item>
+
+        <item name="android:colorBackground">@color/arsa_bg</item>
+        <item name="colorOnBackground">@color/arsa_on_surface</item>
+        <item name="colorSurface">@color/arsa_surface</item>
+        <item name="colorOnSurface">@color/arsa_on_surface</item>
+        <item name="colorSurfaceVariant">@color/arsa_surface_variant</item>
+        <item name="colorOnSurfaceVariant">@color/arsa_on_surface_variant</item>
+        <item name="colorSurfaceContainerLowest">@color/arsa_surface_container_lowest</item>
+        <item name="colorSurfaceContainerLow">@color/arsa_surface_container_low</item>
+        <item name="colorSurfaceContainer">@color/arsa_surface_container</item>
+        <item name="colorSurfaceContainerHigh">@color/arsa_surface_container_high</item>
+        <item name="colorSurfaceContainerHighest">@color/arsa_surface_container_highest</item>
+        <item name="colorOutline">@color/arsa_outline</item>
+        <item name="colorOutlineVariant">@color/arsa_outline_variant</item>
+        <item name="colorSurfaceInverse">@color/arsa_on_surface</item>
+        <item name="colorOnSurfaceInverse">@color/arsa_bg</item>
+
+        <item name="android:windowBackground">@color/arsa_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

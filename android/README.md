@@ -15,7 +15,13 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 `app/build.gradle.kts` builds `crates/client-android` with Cargo and copies
 `libarsa_android.so` into the APK. The Kotlin shell is deliberately small; all
 network/auth/protocol/media/input logic is Rust in `crates/client-core` and
-`crates/client-android`.
+`crates/client-android`. The setup UI uses Material 3 components (Material
+Components for Android): Material cards, outlined text fields, exposed
+dropdowns, slider/switch controls, inline pacing/scaling descriptions, field
+validation, a connection progress indicator, and a Material pairing PIN
+dialog. The card column is centered and width-capped on tablets/TV, handles
+system-bar/cutout/IME insets edge-to-edge, and keeps the connected stream view
+immersive with only the metrics overlay and no on-stream controls.
 
 The setup screen follows the device orientation; landscape is forced only
 while connecting/streaming. **Video scaling** is client-side only: `Stretch`

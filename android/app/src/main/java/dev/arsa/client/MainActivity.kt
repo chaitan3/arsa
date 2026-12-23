@@ -1,17 +1,16 @@
 package dev.arsa.client
 
-import android.app.Activity
-import android.app.AlertDialog
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
-import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.text.InputType
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -21,26 +20,34 @@ import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
-import android.widget.AdapterView
 import android.widget.ArrayAdapter
-import android.widget.Button
-import android.widget.CheckBox
-import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.SeekBar
-import android.widget.Spinner
 import android.widget.TextView
+import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.progressindicator.CircularProgressIndicator
+import com.google.android.material.slider.Slider
+import com.google.android.material.textfield.MaterialAutoCompleteTextView
+import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
-class MainActivity : Activity(), NativeCallback {
+class MainActivity : AppCompatActivity(), NativeCallback {
     companion object {
-        private val RES_LABELS = arrayOf("Server current", "360p", "480p", "720p", "1080p", "1440p", "4K")
+        private val RES_LABELS = arrayOf("Current display", "360p", "480p", "720p", "1080p", "1440p", "4K")
         private val RES_SIZES = arrayOf(
             intArrayOf(0, 0),
             intArrayOf(640, 360),
@@ -53,7 +60,18 @@ class MainActivity : Activity(), NativeCallback {
         private val FPS_VALUES = intArrayOf(30, 60, 90, 120)
         private val PACING_LABELS = arrayOf("Lowest latency", "Balanced", "Cap FPS", "Smoothest")
         private val PACING_VALUES = arrayOf("latency", "balanced", "cap-fps", "smoothness")
+        private val PACING_DESCRIPTIONS = arrayOf(
+            "Present-paced with a minimal queue. Best on fast links.",
+            "Adaptive queue to stay smooth without building latency.",
+            "Limit capture to the target FPS while pacing the link.",
+            "Buffer further ahead for the smoothest motion; adds latency.",
+        )
         private val SCALE_LABELS = arrayOf("Stretch", "Keep aspect ratio", "Centered")
+        private val SCALE_DESCRIPTIONS = arrayOf(
+            "Fill the screen; may distort the aspect ratio.",
+            "Fit the stream with black bars when needed.",
+            "Show 1:1 pixels, centered on screen.",
+        )
         private const val SCALE_STRETCH = 0
         private const val SCALE_KEEP_ASPECT = 1
         private const val SCALE_CENTERED = 2
@@ -64,25 +82,40 @@ class MainActivity : Activity(), NativeCallback {
     private lateinit var rootView: FrameLayout
     private lateinit var surfaceView: SurfaceView
     private lateinit var setupScroll: ScrollView
+    private lateinit var setupContent: android.widget.LinearLayout
     private lateinit var metricsView: TextView
-    private lateinit var hostEdit: EditText
-    private lateinit var portEdit: EditText
+    private lateinit var hostLayout: TextInputLayout
+    private lateinit var portLayout: TextInputLayout
+    private lateinit var hostEdit: TextInputEditText
+    private lateinit var portEdit: TextInputEditText
     private lateinit var statusText: TextView
-    private lateinit var resSpinner: Spinner
-    private lateinit var fpsSpinner: Spinner
-    private lateinit var pacingSpinner: Spinner
-    private lateinit var scaleSpinner: Spinner
-    private lateinit var appSpinner: Spinner
-    private lateinit var bitrateBar: SeekBar
+    private lateinit var statusProgress: CircularProgressIndicator
+    private lateinit var resDropdown: MaterialAutoCompleteTextView
+    private lateinit var fpsDropdown: MaterialAutoCompleteTextView
+    private lateinit var pacingLayout: TextInputLayout
+    private lateinit var pacingDropdown: MaterialAutoCompleteTextView
+    private lateinit var scaleLayout: TextInputLayout
+    private lateinit var scaleDropdown: MaterialAutoCompleteTextView
+    private lateinit var appLayout: TextInputLayout
+    private lateinit var appDropdown: MaterialAutoCompleteTextView
+    private lateinit var bitrateSlider: Slider
     private lateinit var bitrateText: TextView
-    private lateinit var audioCheck: CheckBox
-    private lateinit var connectButton: Button
-    private lateinit var refreshAppsButton: Button
+    private lateinit var audioSwitch: MaterialSwitch
+    private lateinit var connectButton: MaterialButton
+    private lateinit var refreshAppsButton: MaterialButton
     private var surfaceReady = false
     private var lastStatus = "idle"
+    private var lastMessage = ""
     private var bitrateUserSet = false
     private var streamWidth = 0
     private var streamHeight = 0
+    private var resIndex = 3
+    private var fpsIndex = 1
+    private var pacingIndex = 1
+    private var scaleIndex = SCALE_KEEP_ASPECT
+    private var refreshingApps = false
+    private var normalStatusColor = 0
+    private var errorStatusColor = 0
     private var appItems = mutableListOf("Desktop")
     private val handler = Handler(Looper.getMainLooper())
 
@@ -100,23 +133,66 @@ class MainActivity : Activity(), NativeCallback {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("arsa_client", Context.MODE_PRIVATE)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val attrs = window.attributes
+            attrs.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            window.attributes = attrs
+        }
         val storage = File(filesDir, "arsa")
         val model = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifEmpty { "android" }
         handle = NativeClient.nativeCreate(storage.absolutePath, model, this)
         buildUi()
         restorePrefs()
-        applyImmersive()
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (lastStatus == "connected") {
+                    endSession()
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
+        applySystemUi()
+        updateStatusUi()
         handler.post(poll)
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     private fun buildUi() {
-        val root = FrameLayout(this)
-        root.setBackgroundColor(Color.BLACK)
-        rootView = root
+        setContentView(R.layout.activity_main)
 
-        surfaceView = SurfaceView(this)
+        rootView = findViewById(R.id.root)
+        surfaceView = findViewById(R.id.videoSurface)
+        setupScroll = findViewById(R.id.setupScroll)
+        setupContent = findViewById(R.id.setupContent)
+        metricsView = findViewById(R.id.metricsView)
+        hostLayout = findViewById(R.id.hostLayout)
+        portLayout = findViewById(R.id.portLayout)
+        hostEdit = findViewById(R.id.hostEdit)
+        portEdit = findViewById(R.id.portEdit)
+        statusText = findViewById(R.id.statusText)
+        statusProgress = findViewById(R.id.statusProgress)
+        resDropdown = findViewById(R.id.resDropdown)
+        fpsDropdown = findViewById(R.id.fpsDropdown)
+        pacingLayout = findViewById(R.id.pacingLayout)
+        pacingDropdown = findViewById(R.id.pacingDropdown)
+        scaleLayout = findViewById(R.id.scaleLayout)
+        scaleDropdown = findViewById(R.id.scaleDropdown)
+        appLayout = findViewById(R.id.appLayout)
+        appDropdown = findViewById(R.id.appDropdown)
+        bitrateSlider = findViewById(R.id.bitrateSlider)
+        bitrateText = findViewById(R.id.bitrateText)
+        audioSwitch = findViewById(R.id.audioSwitch)
+        connectButton = findViewById(R.id.connectButton)
+        refreshAppsButton = findViewById(R.id.refreshAppsButton)
+
+        normalStatusColor = statusText.currentTextColor
+        errorStatusColor = getColor(R.color.arsa_error)
+
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
                 surfaceReady = true
@@ -139,189 +215,99 @@ class MainActivity : Activity(), NativeCallback {
             NativeClient.nativeTouch(handle, action, ev.x, ev.y, surfaceView.width, surfaceView.height)
             true
         }
-        root.addView(surfaceView, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            Gravity.CENTER,
-        ))
-        root.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+        rootView.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
             if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
                 applyVideoLayout()
             }
         }
 
-        setupScroll = ScrollView(this)
-        setupScroll.setBackgroundColor(Color.argb(235, 12, 12, 14))
-        val form = LinearLayout(this)
-        form.orientation = LinearLayout.VERTICAL
-        form.setPadding(dp(24), dp(18), dp(24), dp(18))
+        setupDropdown(resDropdown, RES_LABELS) { position ->
+            resIndex = position
+            if (!bitrateUserSet) updateDefaultBitrate()
+        }
+        setupDropdown(fpsDropdown, Array(FPS_VALUES.size) { "${FPS_VALUES[it]} fps" }) { position ->
+            fpsIndex = position
+            if (!bitrateUserSet) updateDefaultBitrate()
+        }
+        setupDropdown(pacingDropdown, PACING_LABELS) { position ->
+            pacingIndex = position
+            updatePacingHelper()
+        }
+        setupDropdown(scaleDropdown, SCALE_LABELS) { position ->
+            scaleIndex = position
+            updateScaleHelper()
+            applyVideoLayout()
+        }
+        updateAppAdapter("Desktop")
 
-        val title = TextView(this)
-        title.text = "Arsa"
-        title.textSize = 28f
-        title.setTextColor(Color.WHITE)
-        form.addView(title)
+        bitrateSlider.addOnChangeListener { _, value, fromUser ->
+            if (fromUser) bitrateUserSet = true
+            updateBitrateLabel(value.toInt())
+        }
+        updateBitrateLabel(10)
 
-        hostEdit = EditText(this)
-        hostEdit.hint = "Server host / IP"
-        hostEdit.setSingleLine(true)
-        hostEdit.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        form.addView(labeled("Server", hostEdit))
-
-        portEdit = EditText(this)
-        portEdit.hint = "4791"
-        portEdit.setSingleLine(true)
-        portEdit.inputType = InputType.TYPE_CLASS_NUMBER
-        form.addView(labeled("Port", portEdit))
-
-        resSpinner = spinner(RES_LABELS)
-        form.addView(labeled("Resolution", resSpinner))
-
-        fpsSpinner = spinner(Array(FPS_VALUES.size) { FPS_VALUES[it].toString() })
-        form.addView(labeled("Frame rate", fpsSpinner))
-
-        bitrateText = TextView(this)
-        bitrateText.setTextColor(Color.WHITE)
-        bitrateBar = SeekBar(this)
-        bitrateBar.max = 150
-        bitrateBar.progress = 10
-        bitrateBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                if (fromUser) bitrateUserSet = true
-                bitrateText.text = "Bitrate: ${progress.coerceAtLeast(1)} Mbps"
+        hostEdit.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                if (hostLayout.error != null) hostLayout.error = null
+                clearValidationStatus("Enter a server host")
+                clearValidationStatus("Enter a server host first")
             }
-            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
         })
-        val bitrateBox = LinearLayout(this)
-        bitrateBox.orientation = LinearLayout.VERTICAL
-        bitrateBox.addView(bitrateText)
-        bitrateBox.addView(bitrateBar)
-        form.addView(labeled("Bitrate", bitrateBox))
-
-        pacingSpinner = spinner(PACING_LABELS)
-        form.addView(labeled("Frame pacing", pacingSpinner))
-
-        scaleSpinner = spinner(SCALE_LABELS)
-        scaleSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                applyVideoLayout()
+        portEdit.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                if (portLayout.error != null) portLayout.error = null
+                clearValidationStatus("Enter a valid port (1–65535)")
             }
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
-        }
-        form.addView(labeled("Video scaling", scaleSpinner))
+        })
 
-        audioCheck = CheckBox(this)
-        audioCheck.text = "Play audio"
-        audioCheck.isChecked = true
-        audioCheck.setTextColor(Color.WHITE)
-        form.addView(audioCheck)
-
-        val appRow = LinearLayout(this)
-        appRow.orientation = LinearLayout.HORIZONTAL
-        appSpinner = spinner(appItems)
-        val appLp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        appRow.addView(appSpinner, appLp)
-        refreshAppsButton = Button(this)
-        refreshAppsButton.text = "Apps"
-        appRow.addView(refreshAppsButton)
-        form.addView(labeled("Stream", appRow))
-
-        val buttons = LinearLayout(this)
-        buttons.orientation = LinearLayout.HORIZONTAL
-        connectButton = Button(this)
-        connectButton.text = "Connect"
-        buttons.addView(connectButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        form.addView(buttons)
-
-        statusText = TextView(this)
-        statusText.setTextColor(Color.rgb(200, 200, 200))
-        statusText.text = "Idle"
-        statusText.setPadding(0, dp(8), 0, 0)
-        form.addView(statusText)
-
-        setupScroll.addView(form)
-        root.addView(setupScroll, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.MATCH_PARENT,
-        ))
-
-        metricsView = TextView(this)
-        metricsView.setTextColor(Color.rgb(210, 240, 210))
-        metricsView.textSize = 11f
-        metricsView.setBackgroundColor(Color.argb(150, 0, 0, 0))
-        metricsView.setPadding(dp(8), dp(6), dp(8), dp(6))
-        metricsView.typeface = android.graphics.Typeface.MONOSPACE
-        val mLp = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP or Gravity.START,
-        )
-        mLp.setMargins(dp(8), dp(8), dp(8), dp(8))
-        root.addView(metricsView, mLp)
-
-        setContentView(root)
-
-        resSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (!bitrateUserSet) updateDefaultBitrate()
-            }
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
-        }
-        fpsSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (!bitrateUserSet) updateDefaultBitrate()
-            }
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
-        }
         connectButton.setOnClickListener { connect() }
         refreshAppsButton.setOnClickListener { refreshApps() }
         metricsView.visibility = View.GONE
-        updateDefaultBitrate()
+        setupInsets()
     }
 
-    private fun spinner(items: Array<String>): Spinner {
-        val s = Spinner(this)
-        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, items)
-        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-        s.adapter = adapter
-        s.isFocusable = true
-        return s
+    private fun setupDropdown(
+        view: MaterialAutoCompleteTextView,
+        items: Array<String>,
+        onSelected: (Int) -> Unit,
+    ) {
+        view.threshold = 0
+        view.setAdapter(ArrayAdapter(this, R.layout.item_dropdown, items.toList()))
+        view.setOnItemClickListener { _, _, position, _ ->
+            if (position in items.indices) onSelected(position)
+        }
     }
 
-    private fun spinner(items: List<String>): Spinner {
-        val s = Spinner(this)
-        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, items)
-        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-        s.adapter = adapter
-        s.isFocusable = true
-        return s
+    private fun updateAppAdapter(selected: String) {
+        val adapter = ArrayAdapter(this, R.layout.item_dropdown, appItems)
+        appDropdown.setAdapter(adapter)
+        val choice = if (selected in appItems) selected else "Desktop"
+        appDropdown.setText(choice, false)
     }
 
-    private fun labeled(label: String, view: View): LinearLayout {
-        val box = LinearLayout(this)
-        box.orientation = LinearLayout.VERTICAL
-        val tv = TextView(this)
-        tv.text = label
-        tv.setTextColor(Color.rgb(170, 190, 220))
-        tv.textSize = 12f
-        box.addView(tv)
-        box.addView(view)
-        val lp = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-        )
-        lp.topMargin = dp(4)
-        box.layoutParams = lp
-        return box
+    private fun updatePacingHelper() {
+        pacingLayout.helperText = PACING_DESCRIPTIONS.getOrElse(pacingIndex) { PACING_DESCRIPTIONS[1] }
+    }
+
+    private fun updateScaleHelper() {
+        scaleLayout.helperText = SCALE_DESCRIPTIONS.getOrElse(scaleIndex) { SCALE_DESCRIPTIONS[SCALE_KEEP_ASPECT] }
+    }
+
+    private fun updateBitrateLabel(mbps: Int) {
+        bitrateText.text = "$mbps Mbps"
     }
 
     private fun updateDefaultBitrate() {
-        if (!::bitrateBar.isInitialized) return
-        val res = RES_SIZES.getOrElse(resSpinner.selectedItemPosition) { intArrayOf(1280, 720) }
-        val fps = FPS_VALUES.getOrElse(fpsSpinner.selectedItemPosition) { 60 }
-        val mbps = defaultBitrateMbps(res[0], res[1], fps)
-        bitrateBar.progress = mbps.coerceIn(1, 150)
+        if (!::bitrateSlider.isInitialized) return
+        val res = RES_SIZES.getOrElse(resIndex) { intArrayOf(1280, 720) }
+        val fps = FPS_VALUES.getOrElse(fpsIndex) { 60 }
+        val mbps = defaultBitrateMbps(res[0], res[1], fps).coerceIn(1, 150)
+        bitrateSlider.value = mbps.toFloat()
+        updateBitrateLabel(mbps)
     }
 
     // Same Moonlight Android default bitrate table as client-core.
@@ -350,44 +336,70 @@ class MainActivity : Activity(), NativeCallback {
     private fun restorePrefs() {
         hostEdit.setText(prefs.getString("host", ""))
         portEdit.setText(prefs.getString("port", "4791"))
-        resSpinner.setSelection(prefs.getInt("res", 3).coerceIn(0, RES_LABELS.size - 1))
-        fpsSpinner.setSelection(prefs.getInt("fps", 1).coerceIn(0, FPS_VALUES.size - 1))
-        pacingSpinner.setSelection(prefs.getInt("pacing_v2", 1).coerceIn(0, PACING_LABELS.size - 1))
-        scaleSpinner.setSelection(prefs.getInt("scale", SCALE_KEEP_ASPECT).coerceIn(0, SCALE_LABELS.size - 1))
-        bitrateBar.progress = prefs.getInt("bitrate", 10).coerceIn(1, 150)
+        resIndex = prefs.getInt("res", 3).coerceIn(0, RES_LABELS.size - 1)
+        fpsIndex = prefs.getInt("fps", 1).coerceIn(0, FPS_VALUES.size - 1)
+        pacingIndex = prefs.getInt("pacing_v2", 1).coerceIn(0, PACING_LABELS.size - 1)
+        scaleIndex = prefs.getInt("scale", SCALE_KEEP_ASPECT).coerceIn(0, SCALE_LABELS.size - 1)
+        resDropdown.setText(RES_LABELS[resIndex], false)
+        fpsDropdown.setText("${FPS_VALUES[fpsIndex]} fps", false)
+        pacingDropdown.setText(PACING_LABELS[pacingIndex], false)
+        scaleDropdown.setText(SCALE_LABELS[scaleIndex], false)
+        updatePacingHelper()
+        updateScaleHelper()
+        val savedBitrate = prefs.getInt("bitrate", 10).coerceIn(1, 150)
+        bitrateSlider.value = savedBitrate.toFloat()
+        updateBitrateLabel(savedBitrate)
         bitrateUserSet = prefs.getBoolean("bitrate_user", false)
-        audioCheck.isChecked = prefs.getBoolean("audio", true)
+        if (!bitrateUserSet) updateDefaultBitrate()
+        audioSwitch.isChecked = prefs.getBoolean("audio", true)
     }
 
     private fun savePrefs() {
         prefs.edit()
-            .putString("host", hostEdit.text.toString().trim())
-            .putString("port", portEdit.text.toString().trim())
-            .putInt("res", resSpinner.selectedItemPosition)
-            .putInt("fps", fpsSpinner.selectedItemPosition)
-            .putInt("pacing_v2", pacingSpinner.selectedItemPosition)
-            .putInt("scale", scaleSpinner.selectedItemPosition)
-            .putInt("bitrate", bitrateBar.progress.coerceAtLeast(1))
+            .putString("host", hostEdit.text?.toString()?.trim().orEmpty())
+            .putString("port", portEdit.text?.toString()?.trim().orEmpty())
+            .putInt("res", resIndex)
+            .putInt("fps", fpsIndex)
+            .putInt("pacing_v2", pacingIndex)
+            .putInt("scale", scaleIndex)
+            .putInt("bitrate", bitrateSlider.value.toInt().coerceIn(1, 150))
             .putBoolean("bitrate_user", bitrateUserSet)
-            .putBoolean("audio", audioCheck.isChecked)
+            .putBoolean("audio", audioSwitch.isChecked)
             .apply()
     }
 
+    private fun parsePort(): Int? {
+        val text = portEdit.text?.toString()?.trim().orEmpty()
+        if (text.isEmpty()) return 4791
+        val port = text.toIntOrNull() ?: return null
+        return if (port in 1..65535) port else null
+    }
+
     private fun connect() {
-        val host = hostEdit.text.toString().trim()
+        val host = hostEdit.text?.toString()?.trim().orEmpty()
         if (host.isEmpty()) {
-            statusText.text = "Enter a server host"
+            hostLayout.error = "Enter a server address"
+            hostEdit.requestFocus()
+            showStatus("Enter a server host", error = true)
             return
         }
+        hostLayout.error = null
+        val port = parsePort()
+        if (port == null) {
+            portLayout.error = "Use 1–65535"
+            portEdit.requestFocus()
+            showStatus("Enter a valid port (1–65535)", error = true)
+            return
+        }
+        portLayout.error = null
         if (!surfaceReady) {
-            statusText.text = "Display surface is not ready yet — try again"
+            showStatus("Display surface is not ready yet — try again", error = true)
             return
         }
-        val port = portEdit.text.toString().trim().toIntOrNull() ?: 4791
-        val res = RES_SIZES.getOrElse(resSpinner.selectedItemPosition) { intArrayOf(1280, 720) }
-        val fps = FPS_VALUES.getOrElse(fpsSpinner.selectedItemPosition) { 60 }
-        val pacing = PACING_VALUES.getOrElse(pacingSpinner.selectedItemPosition) { "balanced" }
-        val bitrate = bitrateBar.progress.coerceAtLeast(1) * 1000
+        val res = RES_SIZES.getOrElse(resIndex) { intArrayOf(1280, 720) }
+        val fps = FPS_VALUES.getOrElse(fpsIndex) { 60 }
+        val pacing = PACING_VALUES.getOrElse(pacingIndex) { "balanced" }
+        val bitrate = bitrateSlider.value.toInt().coerceAtLeast(1) * 1000
         val settings = JSONObject()
             .put("width", res[0])
             .put("height", res[1])
@@ -396,30 +408,46 @@ class MainActivity : Activity(), NativeCallback {
             .put("bitrateKbps", bitrate)
             .put("framePacing", pacing)
             .put("codecPref", 3) // H.264
-            .put("audio", audioCheck.isChecked)
+            .put("audio", audioSwitch.isChecked)
             .toString()
-        val app = appSpinner.selectedItem?.toString() ?: "Desktop"
+        val app = appDropdown.text?.toString()?.takeIf { it.isNotBlank() } ?: "Desktop"
         savePrefs()
-        statusText.text = "Connecting to $host:$port…"
+        val message = "Connecting to $host:$port"
+        lastStatus = "connecting"
+        lastMessage = message
+        showStatus(message)
         if (handle != 0L) NativeClient.nativeSetSurface(handle, surfaceView.holder.surface)
         NativeClient.nativeConnect(handle, host, port, settings, if (app == "Desktop") "" else app)
-        lastStatus = "connecting"
         updateModeUi()
+        updateStatusUi()
     }
 
     private fun refreshApps() {
-        val host = hostEdit.text.toString().trim()
+        val host = hostEdit.text?.toString()?.trim().orEmpty()
         if (host.isEmpty()) {
-            statusText.text = "Enter a server host first"
+            hostLayout.error = "Enter a server address"
+            hostEdit.requestFocus()
+            showStatus("Enter a server host first", error = true)
             return
         }
-        val port = portEdit.text.toString().trim().toIntOrNull() ?: 4791
-        if (handle == 0L) return
+        hostLayout.error = null
+        val port = parsePort()
+        if (port == null) {
+            portLayout.error = "Use 1–65535"
+            portEdit.requestFocus()
+            showStatus("Enter a valid port (1–65535)", error = true)
+            return
+        }
+        portLayout.error = null
+        if (handle == 0L || refreshingApps) return
+        refreshingApps = true
         refreshAppsButton.isEnabled = false
-        statusText.text = "Contacting server for apps…"
+        appLayout.helperText = "Contacting server…"
         Thread {
             val raw = NativeClient.nativeListApps(handle, host, port)
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                refreshingApps = false
                 refreshAppsButton.isEnabled = true
                 try {
                     val obj = JSONObject(raw)
@@ -427,18 +455,19 @@ class MainActivity : Activity(), NativeCallback {
                         val arr = obj.optJSONArray("apps")
                         val items = mutableListOf("Desktop")
                         if (arr != null) for (i in 0 until arr.length()) items.add(arr.getString(i))
+                        val current = appDropdown.text?.toString() ?: "Desktop"
                         appItems = items
-                        val current = appSpinner.selectedItem?.toString() ?: "Desktop"
-                        val spinner = spinner(items)
-                        appSpinner.adapter = spinner.adapter
-                        val idx = items.indexOf(current)
-                        if (idx >= 0) appSpinner.setSelection(idx)
-                        statusText.text = "Loaded ${items.size - 1} app(s)"
+                        updateAppAdapter(current)
+                        appLayout.helperText = if (items.size > 1) {
+                            "Loaded ${items.size - 1} app(s)."
+                        } else {
+                            "No additional apps advertised by the server."
+                        }
                     } else {
-                        statusText.text = "Apps: ${obj.optString("error", "unavailable")}"
+                        appLayout.helperText = "Could not load apps: ${obj.optString("error", "unavailable")}"
                     }
                 } catch (e: Exception) {
-                    statusText.text = "Apps: $raw"
+                    appLayout.helperText = "Could not load apps: $raw"
                 }
             }
         }.start()
@@ -447,7 +476,12 @@ class MainActivity : Activity(), NativeCallback {
     private fun endSession() {
         if (handle != 0L) NativeClient.nativeStop(handle)
         lastStatus = "idle"
+        lastMessage = "Disconnected"
+        streamWidth = 0
+        streamHeight = 0
+        showStatus("Disconnected")
         updateModeUi()
+        updateStatusUi()
     }
 
     override fun selectAvcDecoder(): String? = CodecProbe.selectAvcDecoder()
@@ -461,26 +495,52 @@ class MainActivity : Activity(), NativeCallback {
                 latch.countDown()
                 return@runOnUiThread
             }
-            val edit = EditText(this)
-            edit.inputType = InputType.TYPE_CLASS_NUMBER
-            edit.hint = "6-digit PIN"
-            val dialog = AlertDialog.Builder(this)
+            val dialogView = layoutInflater.inflate(R.layout.dialog_pairing, null)
+            val pinLayout = dialogView.findViewById<TextInputLayout>(R.id.pinLayout)
+            val pinEdit = dialogView.findViewById<TextInputEditText>(R.id.pinEdit)
+            val dialog = MaterialAlertDialogBuilder(this)
                 .setTitle("Pair with server")
-                .setMessage("Enter the PIN printed by arsa-server")
-                .setView(edit)
-                .setPositiveButton("Pair") { _, _ ->
-                    value.set(edit.text.toString().trim())
-                    latch.countDown()
-                }
-                .setNegativeButton("Cancel") { _, _ ->
-                    latch.countDown()
-                }
-                .setOnCancelListener { latch.countDown() }
+                .setMessage("Enter the PIN printed by arsa-server.")
+                .setView(dialogView)
+                .setPositiveButton("Pair", null)
+                .setNegativeButton("Cancel") { _, _ -> latch.countDown() }
+                .setOnDismissListener { latch.countDown() }
                 .create()
+            dialog.setOnShowListener {
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                    val pin = pinEdit.text?.toString()?.trim().orEmpty()
+                    if (pin.isEmpty()) {
+                        pinLayout.error = "Enter the PIN shown on the server"
+                    } else {
+                        pinLayout.error = null
+                        value.set(pin)
+                        dialog.dismiss()
+                    }
+                }
+            }
             dialog.show()
+            pinEdit.requestFocus()
         }
         latch.await(5, TimeUnit.MINUTES)
         return value.get()
+    }
+
+    private fun showStatus(message: String, error: Boolean = false) {
+        if (!::statusText.isInitialized) return
+        statusText.text = message
+        statusText.setTextColor(if (error) errorStatusColor else normalStatusColor)
+    }
+
+    private fun clearValidationStatus(message: String) {
+        if (lastStatus == "idle" && statusText.text?.toString() == message) {
+            showStatus("Ready to connect")
+        }
+    }
+
+    private fun updateStatusUi() {
+        if (!::statusProgress.isInitialized) return
+        val busy = lastStatus == "connecting" || lastStatus == "pairing"
+        statusProgress.visibility = if (busy) View.VISIBLE else View.GONE
     }
 
     private fun updateFromState(raw: String) {
@@ -488,14 +548,21 @@ class MainActivity : Activity(), NativeCallback {
             val o = JSONObject(raw)
             val status = o.optString("status", "idle")
             val message = o.optString("message", "")
-            statusText.text = message.ifEmpty { status }
-            if (status != lastStatus) {
-                val wasActive = lastStatus == "connected" || lastStatus == "connecting" || lastStatus == "pairing"
+            if (status != lastStatus || message != lastMessage) {
                 lastStatus = status
-                updateModeUi()
-                if ((status == "ended" || status == "error") && wasActive) {
-                    statusText.text = message.ifEmpty { if (status == "ended") "Session ended" else "Connection failed" }
+                lastMessage = message
+                val text = when {
+                    message.isNotEmpty() -> message
+                    status == "idle" -> "Ready to connect"
+                    status == "connecting" -> "Connecting…"
+                    status == "pairing" -> "Enter the PIN shown on the server"
+                    status == "ended" -> "Session ended"
+                    status == "error" -> "Connection failed"
+                    else -> status.replaceFirstChar { it.uppercase() }
                 }
+                showStatus(text, error = status == "error")
+                updateModeUi()
+                updateStatusUi()
             }
             if (status == "connected") {
                 val w = o.optInt("width")
@@ -530,10 +597,64 @@ class MainActivity : Activity(), NativeCallback {
             streamHeight = 0
         }
         applyVideoLayout()
-        if (connected) {
-            hideKeyboard()
-            applyImmersive()
+        applySystemUi()
+        if (connected) hideKeyboard()
+    }
+
+    private fun applySystemUi() {
+        if (!::rootView.isInitialized) return
+        val streamActive = lastStatus == "connected" || lastStatus == "connecting" || lastStatus == "pairing"
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.isAppearanceLightStatusBars = false
+        controller.isAppearanceLightNavigationBars = false
+        if (streamActive) {
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
         }
+    }
+
+    private fun setupInsets() {
+        ViewCompat.setOnApplyWindowInsetsListener(rootView) { _, insets ->
+            val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            val lp = metricsView.layoutParams as? FrameLayout.LayoutParams
+            if (lp != null) {
+                val left = dp(12) + cutout.left
+                val top = dp(12) + cutout.top
+                if (lp.leftMargin != left || lp.topMargin != top) {
+                    lp.leftMargin = left
+                    lp.topMargin = top
+                    metricsView.layoutParams = lp
+                }
+            }
+            insets
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(setupScroll) { view, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
+            )
+            if (view.paddingLeft != bars.left || view.paddingTop != bars.top ||
+                view.paddingRight != bars.right || view.paddingBottom != bars.bottom
+            ) {
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            }
+            insets
+        }
+        setupScroll.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            val avail = setupScroll.width - setupScroll.paddingLeft - setupScroll.paddingRight
+            if (avail <= 0) return@addOnLayoutChangeListener
+            val target = minOf(avail, dp(640))
+            val lp = setupContent.layoutParams as? FrameLayout.LayoutParams ?: return@addOnLayoutChangeListener
+            if (lp.width != target) {
+                lp.width = target
+                lp.gravity = Gravity.CENTER_HORIZONTAL
+                setupContent.layoutParams = lp
+            }
+        }
+        ViewCompat.requestApplyInsets(rootView)
     }
 
     private fun applyVideoLayout() {
@@ -541,11 +662,10 @@ class MainActivity : Activity(), NativeCallback {
         val params = surfaceView.layoutParams as? FrameLayout.LayoutParams ?: return
         var targetWidth = FrameLayout.LayoutParams.MATCH_PARENT
         var targetHeight = FrameLayout.LayoutParams.MATCH_PARENT
-        val mode = if (::scaleSpinner.isInitialized) scaleSpinner.selectedItemPosition else SCALE_KEEP_ASPECT
         val rw = rootView.width
         val rh = rootView.height
         if (lastStatus == "connected" && streamWidth > 0 && streamHeight > 0 && rw > 0 && rh > 0) {
-            when (mode) {
+            when (scaleIndex) {
                 SCALE_KEEP_ASPECT -> {
                     val scale = minOf(rw.toDouble() / streamWidth, rh.toDouble() / streamHeight)
                     targetWidth = Math.round(streamWidth * scale).toInt().coerceIn(1, rw)
@@ -569,7 +689,7 @@ class MainActivity : Activity(), NativeCallback {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applyVideoLayout()
-        if (lastStatus == "connected") applyImmersive()
+        applySystemUi()
     }
 
     private fun hideKeyboard() {
@@ -580,21 +700,9 @@ class MainActivity : Activity(), NativeCallback {
         }
     }
 
-    private fun applyImmersive() {
-        @Suppress("DEPRECATION")
-        window.decorView.systemUiVisibility = (
-            View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                or View.SYSTEM_UI_FLAG_FULLSCREEN
-                or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-            )
-    }
-
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) applyImmersive()
+        if (hasFocus) applySystemUi()
     }
 
     override fun onPause() {
@@ -623,14 +731,11 @@ class MainActivity : Activity(), NativeCallback {
         super.onDestroy()
     }
 
+    @SuppressLint("GestureBackNavigation")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.keyCode == KeyEvent.KEYCODE_BACK) {
-            if (lastStatus == "connected") {
-                if (event.action == KeyEvent.ACTION_UP) endSession()
-                return true
-            }
-            return super.dispatchKeyEvent(event)
-        }
+        // Back is handled by OnBackPressedCallback (also for predictive back);
+        // never forward it to the remote session.
+        if (event.keyCode == KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(event)
         if (handle != 0L && lastStatus == "connected") {
             val down = event.action == KeyEvent.ACTION_DOWN
             val source = event.source
