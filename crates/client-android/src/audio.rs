@@ -11,7 +11,7 @@ use ndk::audio::{
     AudioStream, AudioStreamBuilder,
 };
 use rdma_display_client_core::platform::{AudioFormat, AudioSink};
-use rdma_display_client_core::tcp::AudioReceiver;
+use rdma_display_client_core::tcp::{AudioReceiver, PauseState};
 
 pub(crate) struct AaudioSink {
     stream: Option<AudioStream>,
@@ -78,8 +78,13 @@ impl AudioSink for AaudioSink {
     }
 }
 
-pub fn audio_loop(receiver: AudioReceiver, stop: Arc<AtomicBool>, muted: Arc<AtomicBool>) {
-    if let Err(e) = audio_inner(receiver, stop, muted) {
+pub fn audio_loop(
+    receiver: AudioReceiver,
+    stop: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>,
+    pause: Arc<PauseState>,
+) {
+    if let Err(e) = audio_inner(receiver, stop, muted, pause) {
         log::error!("audio loop ended: {e:#}");
     }
 }
@@ -88,13 +93,30 @@ fn audio_inner(
     receiver: AudioReceiver,
     stop: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
+    pause: Arc<PauseState>,
 ) -> Result<()> {
     let mut sink = AaudioSink::new(muted);
-    sink.start(AudioFormat::default())?;
+    let mut started = false;
     let silence = vec![0u8; 480 * 8]; // 10 ms stereo f32
     loop {
         if stop.load(Ordering::SeqCst) {
             break;
+        }
+        if pause.is_paused() {
+            if started {
+                sink.stop();
+                started = false;
+            }
+            while receiver.recv_timeout(Duration::ZERO).is_some() {}
+            if !pause.wait_unpaused(&stop) {
+                break;
+            }
+            while receiver.recv_timeout(Duration::ZERO).is_some() {}
+            continue;
+        }
+        if !started {
+            sink.start(AudioFormat::default())?;
+            started = true;
         }
         let Some(chunk) = receiver.recv_timeout(Duration::from_millis(100)) else {
             if receiver.recv_timeout(Duration::ZERO).is_none() {
@@ -102,6 +124,12 @@ fn audio_inner(
             }
             continue;
         };
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if pause.is_paused() {
+            continue;
+        }
         sink.write(&chunk.pcm)?;
     }
     sink.stop();

@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use rdma_display_proto::{Conn, InputEvent, Message};
 
-use super::queues::{AudioChunk, AudioQueue, ControlSender, FramePacket, SessionStats, VideoQueue};
+use super::queues::{
+    AudioChunk, AudioQueue, ControlSender, FramePacket, PauseState, SessionStats, VideoQueue,
+};
 use super::ControlEvent;
 
 pub(super) struct SharedSeal(pub(super) Arc<Mutex<rdma_display_auth::Seal>>);
@@ -146,6 +148,7 @@ pub(super) fn video_loop(
     stats: Arc<SessionStats>,
     closed: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    pause: Arc<PauseState>,
     event_tx: mpsc::Sender<ControlEvent>,
     audio_queue: Option<Arc<AudioQueue>>,
 ) {
@@ -194,13 +197,23 @@ pub(super) fn video_loop(
             len
         };
         payload.truncate(plain_len);
-        stats.add_frame(plain_len);
-        let frame = FramePacket {
+        let mut frame = FramePacket {
             seq,
             data: payload,
             received_at: Instant::now(),
             credit: Some(credit.clone()),
         };
+        if pause.is_paused() {
+            // Hold the credit instead of returning it: the server's flow
+            // window fills and its capture/encode loop stalls while paused.
+            if let Some(frame_credit) = frame.take_credit() {
+                pause.park_credit_if_paused(frame_credit);
+            }
+            stats.add_dropped(1);
+            drop(frame);
+            continue;
+        }
+        stats.add_frame(plain_len);
         queue.push(frame, &stats);
     }
 }
@@ -231,12 +244,16 @@ pub(super) fn audio_loop(
     queue: Arc<AudioQueue>,
     closed: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    pause: Arc<PauseState>,
 ) {
     loop {
         if closed.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst) {
             return;
         }
-        match audio_session(addr, secret, encrypt, &queue, &closed, &stop) {
+        if !pause.wait_unpaused(&stop) {
+            return;
+        }
+        match audio_session(addr, secret, encrypt, &queue, &closed, &stop, &pause) {
             Ok(()) => {}
             Err(e) => {
                 if !closed.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
@@ -258,6 +275,7 @@ fn audio_session(
     queue: &Arc<AudioQueue>,
     closed: &Arc<AtomicBool>,
     stop: &Arc<AtomicBool>,
+    pause: &Arc<PauseState>,
 ) -> Result<()> {
     use rdma_display_audio_wire as wire;
     let mut s = open_tagged(addr, wire::TAG_AUDIO, &secret)?;
@@ -272,6 +290,9 @@ fn audio_session(
     };
     loop {
         if closed.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if !pause.wait_unpaused(stop) {
             return Ok(());
         }
         let (seq, host_us, payload) = if let Some(o) = open.as_mut() {
@@ -326,6 +347,9 @@ fn audio_session(
         let _ = seq;
         if closed.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst) {
             return Ok(());
+        }
+        if pause.is_paused() {
+            continue;
         }
         queue.push(AudioChunk { host_unix_us: host_us, pcm: payload });
     }

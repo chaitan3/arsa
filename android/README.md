@@ -28,6 +28,16 @@ edge-to-edge, and keeps the connected stream view immersive with no on-stream
 controls; the viewport and letterbox bars are black, and the setup screen
 covers the last video frame with an opaque black background when a stream ends.
 
+Stream lifecycle: Home, Recents, app switching, and transient activity pauses
+pause the stream without disconnecting. The client stops decoding/audio and
+applies full server backpressure by withholding frame credits, so the server
+stops capture/encode after the in-flight window; returning to Arsa rebinds the
+new `SurfaceView` surface, recreates the H.264 decoder from the next IDR, and
+resumes without reconnecting. Turning the screen off, Back/predictive back,
+activity destruction, and server/connection/decoder failures end the session
+and return to the black setup screen. Connection attempts are cancelled when
+backgrounded or when the screen turns off.
+
 The setup screen follows the device orientation; landscape is forced only
 while connecting/streaming. **Video scaling** is client-side only: `Stretch`
 fills the screen, `Keep aspect ratio` fits and centers the stream with black

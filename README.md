@@ -327,6 +327,9 @@ card/field/dropdown/slider layout with inline pacing and scaling descriptions,
 validation and connection progress, plus a Material pairing PIN dialog. A
 persisted Show metrics overlay switch controls the in-stream metrics panel;
 stream letterbox bars and the post-session setup background are black.
+Home/Recents/app switching pauses the stream using full server backpressure
+and resumes without reconnecting; screen off, Back/predictive back, activity
+destruction, and server/connection failures end the session.
 Stream settings mirror Moonlight Android:
 resolution, FPS (30/60/90/120), bitrate (1–150 Mbit/s, default from the
 Moonlight resolution/FPS table), frame pacing (Lowest latency, Balanced —
@@ -339,7 +342,8 @@ and End-to-end summary as the native and web clients.
 V1 limitations: H.264 only (no H.265/AV1/raw/lossless/PyroWave), single-touch
 absolute pointer (no multi-touch, clipboard, or IME text), no HDR, no
 multi-channel audio, and no RDMA (TCP only). The stream view has no overlaid
-control buttons; press Back to leave the stream.
+control buttons; press Back to end the stream, or leave via Home/Recents to
+pause it and resume on return.
 
 ### Client
 

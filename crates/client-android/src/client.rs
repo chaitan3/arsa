@@ -20,7 +20,7 @@ use rdma_display_codec::Codec;
 
 use crate::input::InputState;
 use crate::jni_support::prompt_pin;
-use crate::media::DecodeMetrics;
+use crate::media::{DecodeMetrics, SurfaceStore};
 use crate::metrics::AndroidMetrics;
 use crate::state::UiState;
 use crate::{audio, media};
@@ -42,9 +42,10 @@ struct Inner {
     meta: Arc<Mutex<(u32, u32)>>,
     decode: Arc<DecodeMetrics>,
     metrics: Arc<AndroidMetrics>,
-    surface: Mutex<Option<GlobalRef>>,
+    surface: Arc<SurfaceStore>,
     input: Mutex<Option<Arc<InputState>>>,
     session: Mutex<Option<ActiveSession>>,
+    paused: AtomicBool,
     muted: Arc<AtomicBool>,
     generation: AtomicU64,
 }
@@ -70,6 +71,7 @@ impl Inner {
         self.meta.lock().unwrap().1 = tcp.meta.height;
     }
     fn stop_session(&self) {
+        self.paused.store(false, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
         let active = self.session.lock().unwrap().take();
         if let Some(active) = active {
@@ -84,6 +86,12 @@ impl Inner {
         }
         *self.input.lock().unwrap() = None;
     }
+    fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+        if let Some(active) = self.session.lock().unwrap().as_ref() {
+            active.tcp.set_paused(paused);
+        }
+    }
     fn stats_snapshot(&self) -> rdma_display_client_core::tcp::StatsSnapshot {
         self.session
             .lock()
@@ -91,6 +99,52 @@ impl Inner {
             .as_ref()
             .map(|s| s.stats.snapshot())
             .unwrap_or_default()
+    }
+}
+
+/// Tear down the active session on a terminal server/connection/decoder
+/// failure, preserving the terminal status/message in the UI state. Safe to
+/// call from any session thread: joins happen on a separate cleanup thread.
+fn terminate_session(inner: Arc<Inner>, gen: u64, status: &str, message: String) {
+    if inner
+        .generation
+        .compare_exchange(gen, gen.wrapping_add(1), Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let expected = gen.wrapping_add(1);
+    let active = {
+        let mut ui = inner.ui.lock().unwrap();
+        if inner.generation.load(Ordering::SeqCst) != expected {
+            return;
+        }
+        if matches!(ui.status.as_str(), "connected" | "connecting" | "pairing") {
+            ui.status = status.into();
+            ui.message = message;
+        }
+        inner.session.lock().unwrap().take()
+    };
+    inner.paused.store(false, Ordering::SeqCst);
+    if let Some(active) = active {
+        active.stop.store(true, Ordering::SeqCst);
+        active.tcp.stop();
+        active.input.release_all();
+        active.input.set_sender(None);
+        {
+            let mut input = inner.input.lock().unwrap();
+            if input.as_ref().is_some_and(|i| Arc::ptr_eq(i, &active.input)) {
+                *input = None;
+            }
+        }
+        let _ = thread::Builder::new()
+            .name("arsa-cleanup".into())
+            .spawn(move || {
+                for t in active.threads {
+                    let _ = t.join();
+                }
+                drop(active.tcp);
+            });
     }
 }
 
@@ -108,6 +162,7 @@ fn make_prompt(inner: Arc<Inner>) -> impl FnOnce() -> Result<String> {
 
 fn spawn_session(inner: Arc<Inner>, host: String, port: u16, settings: StreamSettings, app: String) {
     inner.stop_session();
+    inner.paused.store(false, Ordering::SeqCst);
     let gen = inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
     {
         let mut ui = inner.ui.lock().unwrap();
@@ -154,14 +209,15 @@ fn spawn_session(inner: Arc<Inner>, host: String, port: u16, settings: StreamSet
                     tcp.stop();
                     return Ok(());
                 }
-                let surface = inner
-                    .surface
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .ok_or_else(|| anyhow!("SurfaceView not ready"))?;
+                if inner.surface.get().is_none() {
+                    anyhow::bail!("SurfaceView not ready");
+                }
                 inner.set_connected(&tcp);
                 let stop = Arc::new(AtomicBool::new(false));
+                let pause = tcp.pause_state();
+                let paused = inner.paused.load(Ordering::SeqCst);
+                pause.set_paused(paused);
+                let surface_store = inner.surface.clone();
                 let input_state = Arc::new(InputState::new(inner.meta.clone()));
                 input_state.set_sender(Some(tcp.input_sender()));
                 *inner.input.lock().unwrap() = Some(input_state.clone());
@@ -195,13 +251,14 @@ fn spawn_session(inner: Arc<Inner>, host: String, port: u16, settings: StreamSet
                     let stats2 = stats.clone();
                     let inner3 = inner.clone();
                     let metrics_state = inner.metrics.clone();
+                    let pause_decode = pause.clone();
                     threads.push(
                         thread::Builder::new()
                             .name("arsa-decode".into())
                             .spawn(move || {
                                 let result = media::decode_loop(
                                     vm,
-                                    surface,
+                                    surface_store,
                                     video,
                                     stats2,
                                     decode,
@@ -210,20 +267,17 @@ fn spawn_session(inner: Arc<Inner>, host: String, port: u16, settings: StreamSet
                                     width,
                                     height,
                                     stop,
+                                    pause_decode,
                                     decoder_probe,
                                 );
                                 if let Err(e) = &result {
                                     log::error!("decode loop ended: {e:#}");
-                                }
-                                if inner3.generation.load(Ordering::SeqCst) == gen {
-                                    let mut ui = inner3.ui.lock().unwrap();
-                                    if ui.status == "connected" {
-                                        ui.status = "ended".into();
-                                        ui.message = match result {
-                                            Ok(()) => "video decoder stopped".into(),
-                                            Err(e) => format!("video decoder stopped: {e:#}"),
-                                        };
-                                    }
+                                    terminate_session(
+                                        inner3,
+                                        gen,
+                                        "ended",
+                                        format!("video decoder stopped: {e:#}"),
+                                    );
                                 }
                             })
                             .context("spawn decoder")?,
@@ -234,10 +288,13 @@ fn spawn_session(inner: Arc<Inner>, host: String, port: u16, settings: StreamSet
                     if let Some(audio_rx) = tcp.take_audio_receiver() {
                         let stop = stop.clone();
                         let muted = inner.muted.clone();
+                        let pause_audio = pause.clone();
                         threads.push(
                             thread::Builder::new()
                                 .name("arsa-audio".into())
-                                .spawn(move || audio::audio_loop(audio_rx, stop, muted))
+                                .spawn(move || {
+                                    audio::audio_loop(audio_rx, stop, muted, pause_audio)
+                                })
                                 .context("spawn audio")?,
                         );
                     }
@@ -287,17 +344,22 @@ fn spawn_session(inner: Arc<Inner>, host: String, port: u16, settings: StreamSet
                                             inner4.metrics.on_pong(c0, c2);
                                         }
                                         ControlEvent::Ended { code, reason } => {
-                                            stop.store(true, Ordering::SeqCst);
-                                            if inner4.generation.load(Ordering::SeqCst) == gen {
-                                                let mut ui = inner4.ui.lock().unwrap();
-                                                ui.status = "ended".into();
-                                                ui.message = reason;
-                                                log::info!(
-                                                    "[session] ended (code {:?}): {}",
-                                                    code,
-                                                    ui.message
-                                                );
-                                            }
+                                            let message = if reason.is_empty() {
+                                                "Session ended".to_string()
+                                            } else {
+                                                reason
+                                            };
+                                            log::info!(
+                                                "[session] ended (code {:?}): {}",
+                                                code,
+                                                message
+                                            );
+                                            terminate_session(
+                                                inner4.clone(),
+                                                gen,
+                                                "ended",
+                                                message,
+                                            );
                                             break;
                                         }
                                     }
@@ -314,10 +376,15 @@ fn spawn_session(inner: Arc<Inner>, host: String, port: u16, settings: StreamSet
                     threads,
                     stats,
                 };
+                let mut slot = inner.session.lock().unwrap();
                 if inner.generation.load(Ordering::SeqCst) == gen {
-                    *inner.session.lock().unwrap() = Some(active);
+                    if inner.paused.load(Ordering::SeqCst) {
+                        active.tcp.set_paused(true);
+                    }
+                    *slot = Some(active);
                 } else {
-                    // A stop raced the connect: clean it up.
+                    drop(slot);
+                    // A stop or failure raced the connect: clean it up.
                     active.stop.store(true, Ordering::SeqCst);
                     active.tcp.stop();
                     active.input.release_all();
@@ -356,9 +423,10 @@ impl NativeClient {
             meta: Arc::new(Mutex::new((0, 0))),
             decode: Arc::new(DecodeMetrics::default()),
             metrics: Arc::new(AndroidMetrics::new()),
-            surface: Mutex::new(None),
+            surface: Arc::new(SurfaceStore::new()),
             input: Mutex::new(None),
             session: Mutex::new(None),
+            paused: AtomicBool::new(false),
             muted: Arc::new(AtomicBool::new(false)),
             generation: AtomicU64::new(0),
         });
@@ -366,10 +434,13 @@ impl NativeClient {
     }
 
     pub(crate) fn set_surface(&self, surface: Option<GlobalRef>) {
-        if surface.is_none() {
-            self.inner.stop_session();
-        }
-        *self.inner.surface.lock().unwrap() = surface;
+        // Surface loss (backgrounding) only pauses/rebinds the decoder; the
+        // session itself is killed explicitly by nativeStop/nativeDestroy.
+        self.inner.surface.set(surface);
+    }
+
+    pub(crate) fn set_paused(&self, paused: bool) {
+        self.inner.set_paused(paused);
     }
 
     pub(crate) fn connect(&self, host: String, port: i32, settings_json: &str, app: String) {

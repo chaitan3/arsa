@@ -1,7 +1,10 @@
 package dev.arsa.client
 
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
@@ -9,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
@@ -117,6 +121,11 @@ class MainActivity : AppCompatActivity(), NativeCallback {
     private var scaleIndex = SCALE_KEEP_ASPECT
     private var showMetrics = true
     private var refreshingApps = false
+    private var activityResumed = false
+    private var pausedByLifecycle = false
+    private var screenOff = false
+    private var screenOffReceiver: BroadcastReceiver? = null
+    private var pairingDialog: AlertDialog? = null
     private var normalStatusColor = 0
     private var errorStatusColor = 0
     private var appItems = mutableListOf("Desktop")
@@ -148,6 +157,7 @@ class MainActivity : AppCompatActivity(), NativeCallback {
         handle = NativeClient.nativeCreate(storage.absolutePath, model, this)
         buildUi()
         restorePrefs()
+        registerScreenOffReceiver()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (lastStatus == "connected") {
@@ -203,6 +213,7 @@ class MainActivity : AppCompatActivity(), NativeCallback {
             override fun surfaceCreated(holder: SurfaceHolder) {
                 surfaceReady = true
                 if (handle != 0L) NativeClient.nativeSetSurface(handle, holder.surface)
+                maybeResumeStream()
             }
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
             override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -493,6 +504,9 @@ class MainActivity : AppCompatActivity(), NativeCallback {
     }
 
     private fun endSession() {
+        pairingDialog?.dismiss()
+        pairingDialog = null
+        pausedByLifecycle = false
         if (handle != 0L) NativeClient.nativeStop(handle)
         lastStatus = "idle"
         lastMessage = "Disconnected"
@@ -525,8 +539,12 @@ class MainActivity : AppCompatActivity(), NativeCallback {
                 .setView(dialogView)
                 .setPositiveButton("Pair", null)
                 .setNegativeButton("Cancel") { _, _ -> latch.countDown() }
-                .setOnDismissListener { latch.countDown() }
                 .create()
+            pairingDialog = dialog
+            dialog.setOnDismissListener {
+                if (pairingDialog === dialog) pairingDialog = null
+                latch.countDown()
+            }
             dialog.setOnShowListener {
                 dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                     val pin = pinEdit.text?.toString()?.trim().orEmpty()
@@ -598,6 +616,7 @@ class MainActivity : AppCompatActivity(), NativeCallback {
             if (status != lastStatus || message != lastMessage) {
                 lastStatus = status
                 lastMessage = message
+                if (status != "connected") pausedByLifecycle = false
                 val text = when {
                     message.isNotEmpty() -> message
                     status == "idle" -> "Ready to connect"
@@ -753,22 +772,91 @@ class MainActivity : AppCompatActivity(), NativeCallback {
         if (hasFocus) applySystemUi()
     }
 
+    private fun registerScreenOffReceiver() {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        screenOff = true
+                        if (lastStatus == "connected" ||
+                            lastStatus == "connecting" ||
+                            lastStatus == "pairing"
+                        ) {
+                            endSession()
+                        }
+                    }
+                    Intent.ACTION_SCREEN_ON -> screenOff = false
+                }
+            }
+        }
+        screenOffReceiver = receiver
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+    }
+
+    private fun maybeResumeStream() {
+        if (!activityResumed || !pausedByLifecycle) return
+        if (lastStatus != "connected" || !surfaceReady || handle == 0L) return
+        pausedByLifecycle = false
+        NativeClient.nativeSetPaused(handle, false)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        activityResumed = true
+        screenOff = false
+        applySystemUi()
+        maybeResumeStream()
+    }
+
     override fun onPause() {
         super.onPause()
+        activityResumed = false
         if (handle != 0L) NativeClient.nativeReleaseInput(handle)
+        if (lastStatus == "connected" && handle != 0L) {
+            // Transient overlays and app switches pause rendering/audio and
+            // apply full server backpressure; the session stays alive.
+            pausedByLifecycle = true
+            NativeClient.nativeSetPaused(handle, true)
+        }
     }
 
     override fun onStop() {
         super.onStop()
-        if (!isChangingConfigurations && lastStatus == "connected" && handle != 0L) {
-            // Streaming is foreground-oriented; release the server session when
-            // the Activity goes away instead of keeping the capture running.
+        if (isChangingConfigurations || handle == 0L) return
+        val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val interactive = powerManager?.isInteractive ?: true
+        if (screenOff || !interactive) {
+            // Turning the screen off kills the session.
+            if (lastStatus == "connected" ||
+                lastStatus == "connecting" ||
+                lastStatus == "pairing"
+            ) {
+                endSession()
+            }
+        } else if (lastStatus == "connected") {
+            // Home/Recents/app switch: onPause already paused the stream; keep
+            // the session paused so returning resumes without reconnecting.
+            if (!pausedByLifecycle) {
+                pausedByLifecycle = true
+                NativeClient.nativeSetPaused(handle, true)
+            }
+        } else if (lastStatus == "connecting" || lastStatus == "pairing") {
+            // Connection attempts are not pausable; cancel when backgrounded.
             endSession()
         }
     }
 
     override fun onDestroy() {
         handler.removeCallbacks(poll)
+        screenOffReceiver?.let { runCatching { unregisterReceiver(it) } }
+        screenOffReceiver = null
+        pairingDialog?.dismiss()
+        pairingDialog = null
+        pausedByLifecycle = false
         if (handle != 0L) {
             NativeClient.nativeReleaseInput(handle)
             NativeClient.nativeStop(handle)

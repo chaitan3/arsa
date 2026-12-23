@@ -21,6 +21,7 @@ object NativeClient {
     external fun nativeListApps(handle: Long, host: String, port: Int): String
     external fun nativeConnect(handle: Long, host: String, port: Int, settingsJson: String, app: String)
     external fun nativeStop(handle: Long)
+    external fun nativeSetPaused(handle: Long, paused: Boolean)
     external fun nativeGetState(handle: Long): String
     external fun nativeKey(handle: Long, scanCode: Int, keyCode: Int, down: Boolean)
     external fun nativeTouch(handle: Long, action: Int, x: Float, y: Float, viewW: Int, viewH: Int)

@@ -153,6 +153,18 @@ pub extern "system" fn Java_dev_arsa_client_NativeClient_nativeStop(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_dev_arsa_client_NativeClient_nativeSetPaused(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    paused: jboolean,
+) {
+    if let Some(client) = client(handle) {
+        client.set_paused(paused != 0);
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_dev_arsa_client_NativeClient_nativeGetState(
     env: JNIEnv,
     _class: JClass,

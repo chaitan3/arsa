@@ -916,6 +916,16 @@ The Android client is a native Rust client with a thin Kotlin shell:
   connected stream view stays full-screen immersive with black letterbox bars,
   an optional rounded metrics overlay, and no on-stream controls; returning to
   setup covers the last decoded frame with an opaque black background.
+  Backgrounding (Home/Recents/app switch/transient pause) pauses the session:
+  the decoder and AAudio output stop, the surface is released without killing
+  the TCP session, and the shared client-core `PauseState` parks incoming frame
+  credits so the server's flow-control window fills and its capture/encode
+  loop stalls; on resume the surface is rebound, the decoder is recreated from
+  the next IDR (all-intra frames carry SPS/PPS), metrics baselines reset, and
+  parked credits are returned. Screen off (`ACTION_SCREEN_OFF` plus an
+  interactive check in `onStop`), Back/predictive back, activity destruction,
+  and server/connection/decoder failures kill the session and tear down its
+  workers.
 - H.264 all-intra is the only codec for v1; the client requests codec id 3 and
   rejects any other server choice. Raw/lossless/PyroWave are not requested.
   The server picks an H.264 level from the negotiated resolution/FPS and the

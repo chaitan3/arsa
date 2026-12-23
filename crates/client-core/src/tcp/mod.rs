@@ -9,7 +9,7 @@ mod queues;
 mod workers;
 
 pub use queues::{
-    AudioChunk, AudioReceiver, ControlSender, FrameCredit, FramePacket, InputSender,
+    AudioChunk, AudioReceiver, ControlSender, FrameCredit, FramePacket, InputSender, PauseState,
     SessionStats, StatsSnapshot, VideoReceiver,
 };
 use queues::{AudioQueue, VideoQueue};
@@ -85,6 +85,7 @@ pub struct TcpSession {
     control_socket: TcpStream,
     closed: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    pause: Arc<PauseState>,
     _joins: Vec<JoinHandle<()>>,
 }
 
@@ -110,6 +111,12 @@ impl TcpSession {
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
+    pub fn set_paused(&self, paused: bool) {
+        self.pause.set_paused(paused);
+    }
+    pub fn pause_state(&self) -> Arc<PauseState> {
+        self.pause.clone()
+    }
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         self.closed.store(true, Ordering::SeqCst);
@@ -117,6 +124,7 @@ impl TcpSession {
         if let Some(q) = &self.audio_queue {
             q.close();
         }
+        self.pause.wake();
         let _ = self.control_socket.shutdown(std::net::Shutdown::Both);
     }
 }
@@ -246,6 +254,7 @@ where
     let stats = Arc::new(SessionStats::default());
     let closed = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
+    let pause = PauseState::new();
     let (control_tx, control_rx) = mpsc::channel::<Message>();
     let control = ControlSender { tx: control_tx };
     let (event_tx, event_rx) = mpsc::channel::<ControlEvent>();
@@ -374,6 +383,7 @@ where
         let queue = video_queue.clone();
         let event_tx = event_tx.clone();
         let audio_queue2 = audio_queue.clone();
+        let pause = pause.clone();
         let slot_limit = slot_len;
         joins.push(
             thread::Builder::new()
@@ -389,6 +399,7 @@ where
                         stats,
                         closed,
                         stop,
+                        pause,
                         event_tx,
                         audio_queue2,
                     );
@@ -403,11 +414,12 @@ where
         let encrypt = encrypt;
         let closed = closed.clone();
         let stop = stop.clone();
+        let pause = pause.clone();
         joins.push(
             thread::Builder::new()
                 .name("client-audio".into())
                 .spawn(move || {
-                    audio_loop(addr, secret, encrypt, queue, closed, stop);
+                    audio_loop(addr, secret, encrypt, queue, closed, stop, pause);
                 })
                 .context("spawn audio thread")?,
         );
@@ -434,6 +446,7 @@ where
         control_socket,
         closed,
         stop,
+        pause,
         _joins: joins,
     })
 }

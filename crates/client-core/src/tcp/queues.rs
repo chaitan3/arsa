@@ -102,6 +102,81 @@ impl FrameCredit {
     }
 }
 
+/// Shared pause gate for a session. While paused, video frames read from the
+/// socket are discarded with their credits parked (so the server's flow-control
+/// window fills and capture/encoding stops); audio readers stop reading. On
+/// resume the parked credits are returned so the server sends fresh frames.
+pub struct PauseState {
+    paused: Mutex<bool>,
+    cv: Condvar,
+    held_credits: Mutex<Vec<FrameCredit>>,
+}
+
+impl PauseState {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            paused: Mutex::new(false),
+            cv: Condvar::new(),
+            held_credits: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn is_paused(&self) -> bool {
+        *self.paused.lock().unwrap()
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        let credits = {
+            let mut current = self.paused.lock().unwrap();
+            if *current == paused {
+                return;
+            }
+            *current = paused;
+            let credits = if paused {
+                Vec::new()
+            } else {
+                std::mem::take(&mut *self.held_credits.lock().unwrap())
+            };
+            self.cv.notify_all();
+            credits
+        };
+        // Dropping FrameCredit returns it to the server's control channel.
+        drop(credits);
+    }
+
+    pub(crate) fn park_credit_if_paused(&self, credit: FrameCredit) -> bool {
+        let current = self.paused.lock().unwrap();
+        if !*current {
+            drop(current);
+            return false;
+        }
+        self.held_credits.lock().unwrap().push(credit);
+        true
+    }
+
+    /// Block until unpaused or stopped; returns false when `stop` is set.
+    pub fn wait_unpaused(&self, stop: &AtomicBool) -> bool {
+        let mut paused = self.paused.lock().unwrap();
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return false;
+            }
+            if !*paused {
+                return true;
+            }
+            let (guard, _) = self
+                .cv
+                .wait_timeout(paused, Duration::from_millis(50))
+                .unwrap();
+            paused = guard;
+        }
+    }
+
+    pub(crate) fn wake(&self) {
+        self.cv.notify_all();
+    }
+}
+
 impl Drop for FrameCredit {
     fn drop(&mut self) {
         if let Some(credit) = self.credit.take() {
@@ -374,5 +449,22 @@ mod tests {
         assert!(rx.try_recv().is_err(), "drop after take_credit must not credit");
         drop(credit);
         assert!(rx.try_recv().is_ok(), "FrameCredit drop returns the credit");
+    }
+
+    #[test]
+    fn pause_parks_credits_until_resume() {
+        let (tx, rx) = mpsc::channel();
+        let control = ControlSender { tx };
+        let pause = PauseState::new();
+        pause.set_paused(true);
+        assert!(pause.is_paused());
+        let credit = FrameCredit {
+            credit: Some(control.clone()),
+        };
+        assert!(pause.park_credit_if_paused(credit));
+        assert!(rx.try_recv().is_err(), "parked credit must not be returned");
+        pause.set_paused(false);
+        assert!(!pause.is_paused());
+        assert!(rx.try_recv().is_ok(), "resume returns parked credits");
     }
 }

@@ -8,8 +8,8 @@
 
 use std::ffi::{c_void, CString};
 use std::os::raw::c_char;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -19,7 +19,7 @@ use ndk::media::media_codec::MediaFormat;
 use ndk::native_window::NativeWindow;
 use ndk_sys as ffi;
 use rdma_display_client_core::platform::{VideoConfig, VideoDecoder};
-use rdma_display_client_core::tcp::{SessionStats, VideoReceiver};
+use rdma_display_client_core::tcp::{PauseState, SessionStats, VideoReceiver};
 use rdma_display_codec::Codec;
 
 use crate::metrics::AndroidMetrics;
@@ -396,9 +396,55 @@ impl VideoDecoder for AndroidVideoDecoder {
     }
 }
 
+pub(crate) struct SurfaceStore {
+    surface: Mutex<Option<GlobalRef>>,
+    generation: AtomicU64,
+    cv: Condvar,
+}
+
+impl SurfaceStore {
+    pub(crate) fn new() -> Self {
+        Self {
+            surface: Mutex::new(None),
+            generation: AtomicU64::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn set(&self, surface: Option<GlobalRef>) {
+        let mut guard = self.surface.lock().unwrap();
+        *guard = surface;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+
+    pub(crate) fn get(&self) -> Option<GlobalRef> {
+        self.surface.lock().unwrap().clone()
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    fn wait_for_surface(&self, stop: &AtomicBool) -> Option<(GlobalRef, u64)> {
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return None;
+            }
+            let guard = self.surface.lock().unwrap();
+            if let Some(surface) = guard.as_ref() {
+                let generation = self.generation.load(Ordering::SeqCst);
+                return Some((surface.clone(), generation));
+            }
+            let (guard, _) = self.cv.wait_timeout(guard, Duration::from_millis(50)).unwrap();
+            drop(guard);
+        }
+    }
+}
+
 pub fn decode_loop(
     vm: JavaVM,
-    surface: GlobalRef,
+    surface_store: Arc<SurfaceStore>,
     receiver: VideoReceiver,
     session_stats: Arc<SessionStats>,
     metrics: Arc<DecodeMetrics>,
@@ -406,12 +452,13 @@ pub fn decode_loop(
     slot_len: usize,
     width: u32,
     height: u32,
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<AtomicBool>,
+    pause: Arc<PauseState>,
     decoder_probe: Option<(String, bool)>,
 ) -> Result<()> {
     decode_inner(
         vm,
-        surface,
+        surface_store,
         receiver,
         session_stats,
         metrics,
@@ -420,13 +467,14 @@ pub fn decode_loop(
         width,
         height,
         stop,
+        pause,
         decoder_probe,
     )
 }
 
 fn decode_inner(
     vm: JavaVM,
-    surface: GlobalRef,
+    surface_store: Arc<SurfaceStore>,
     receiver: VideoReceiver,
     session_stats: Arc<SessionStats>,
     metrics: Arc<DecodeMetrics>,
@@ -434,28 +482,13 @@ fn decode_inner(
     slot_len: usize,
     width: u32,
     height: u32,
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<AtomicBool>,
+    pause: Arc<PauseState>,
     decoder_probe: Option<(String, bool)>,
 ) -> Result<()> {
     let env = vm.attach_current_thread().context("attach decoder thread")?;
-    let window = unsafe {
-        NativeWindow::from_surface(env.get_raw(), surface.as_obj().as_raw())
-            .context("ANativeWindow_fromSurface")?
-    };
-    let mut decoder = AndroidVideoDecoder::new(
-        window,
-        slot_len,
-        width,
-        height,
-        metrics_state.clone(),
-        decoder_probe,
-    );
-    decoder.configure(&VideoConfig {
-        codec: Codec::H264,
-        width,
-        height,
-        chroma: 0,
-    })?;
+    let mut decoder: Option<AndroidVideoDecoder> = None;
+    let mut decoder_generation = 0u64;
     let mut last_stats = Instant::now();
     let mut last_pts_us: u64 = 0;
     let mut outputs_since_stats: u64 = 0;
@@ -464,15 +497,80 @@ fn decode_inner(
         if stop.load(Ordering::SeqCst) {
             break;
         }
+        if pause.is_paused() {
+            if let Some(mut active) = decoder.take() {
+                let _ = active.flush();
+            }
+            while receiver
+                .recv_latest_timeout(Duration::ZERO, &session_stats)
+                .is_some()
+            {}
+            log::info!("[media] stream paused");
+            if !pause.wait_unpaused(&stop) {
+                break;
+            }
+            // Discard stale queued frames and reset timing baselines so the
+            // paused interval is not reported as decode/presentation latency.
+            while receiver
+                .recv_latest_timeout(Duration::ZERO, &session_stats)
+                .is_some()
+            {}
+            metrics.reset();
+            metrics_state.reset();
+            last_stats = Instant::now();
+            outputs_since_stats = 0;
+            last_pts_us = 0;
+            log::info!("[media] stream resumed");
+            continue;
+        }
+        if decoder.is_some() && surface_store.generation() != decoder_generation {
+            if let Some(mut active) = decoder.take() {
+                let _ = active.flush();
+            }
+            log::debug!("[media] surface changed; rebuilding decoder");
+        }
+        if decoder.is_none() {
+            let Some((surface, generation)) = surface_store.wait_for_surface(&stop) else {
+                break;
+            };
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            if pause.is_paused() {
+                continue;
+            }
+            let window = unsafe {
+                NativeWindow::from_surface(env.get_raw(), surface.as_obj().as_raw())
+                    .context("ANativeWindow_fromSurface")?
+            };
+            let mut new_decoder = AndroidVideoDecoder::new(
+                window,
+                slot_len,
+                width,
+                height,
+                metrics_state.clone(),
+                decoder_probe.clone(),
+            );
+            new_decoder.configure(&VideoConfig {
+                codec: Codec::H264,
+                width,
+                height,
+                chroma: 0,
+            })?;
+            decoder = Some(new_decoder);
+            decoder_generation = generation;
+        }
         // Drain any decoded output first so the codec can reuse buffers.
-        if let Some(c) = decoder.codec_ref() {
-            drain_output(
-                c,
-                &metrics_state,
-                decoder.presentation_feedback(),
-                &metrics,
-                &mut outputs_since_stats,
-            )?;
+        if let Some(active) = decoder.as_ref() {
+            if let Some(c) = active.codec_ref() {
+                drain_output(
+                    c,
+                    &metrics_state,
+                    active.presentation_feedback(),
+                    &metrics,
+                    &mut outputs_since_stats,
+                )?;
+            }
         }
         // Poll output frequently while waiting for input; MediaCodec output
         // buffers can become ready between frame arrivals, and Moonlight's
@@ -488,6 +586,10 @@ fn decode_inner(
             }
             continue;
         };
+        if pause.is_paused() || surface_store.generation() != decoder_generation {
+            drop(frame);
+            continue;
+        }
         let received_mono_us = monotonic_us()
             .saturating_sub(frame.received_at.elapsed().as_micros() as u64);
         let seq = frame.seq;
@@ -502,7 +604,10 @@ fn decode_inner(
         let pts_us = monotonic_us().max(last_pts_us.saturating_add(1));
         last_pts_us = pts_us;
         metrics_state.on_frame_input(seq, pts_us as i64, received_mono_us);
-        decoder.decode(&data, pts_us)?;
+        decoder
+            .as_mut()
+            .expect("decoder configured")
+            .decode(&data, pts_us)?;
         // Return the credit once MediaCodec accepts/consumes the input (or
         // drops it). Holding it until the frame-rendered callback would make
         // the hardware decoder's 3-frame pipeline part of the server window
@@ -510,14 +615,16 @@ fn decode_inner(
         // client-core are credited on drop instead.
         drop(frame);
         drop(credit);
-        if let Some(c) = decoder.codec_ref() {
-            drain_output(
-                c,
-                &metrics_state,
-                decoder.presentation_feedback(),
-                &metrics,
-                &mut outputs_since_stats,
-            )?;
+        if let Some(active) = decoder.as_ref() {
+            if let Some(c) = active.codec_ref() {
+                drain_output(
+                    c,
+                    &metrics_state,
+                    active.presentation_feedback(),
+                    &metrics,
+                    &mut outputs_since_stats,
+                )?;
+            }
         }
         if last_stats.elapsed() >= Duration::from_secs(1) {
             let dt = last_stats.elapsed().as_secs_f64().max(0.001);
@@ -527,7 +634,9 @@ fn decode_inner(
             last_stats = Instant::now();
         }
     }
-    let _ = decoder.flush();
+    if let Some(mut active) = decoder.take() {
+        let _ = active.flush();
+    }
     Ok(())
 }
 
