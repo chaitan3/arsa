@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{bail, Context, Result};
 use rdma_display_capture::{CaptureEvent, DmabufScanout, FrameFormat, FrameMaterializer};
 use rdma_display_proto::MatTimes;
-use rdma_display_vkcore::{ash::vk, HostBuffer, Image, VkCore};
+use rdma_display_vkcore::{ash::vk, HostBuffer, Image, ReusableSubmit, VkCore};
 
 
 fn fourcc_to_vk(fourcc: u32) -> Option<vk::Format> {
@@ -222,6 +222,7 @@ pub type SharedStaging = Arc<Mutex<Option<Arc<VkStaging>>>>;
 /// async `issue_frame`/`finish_frame` pair so the copy overlaps the previous
 /// frame; TCP uses the synchronous `copy_frame`.
 pub struct VkMaterializer {
+    submit: Option<ReusableSubmit>,
     gpu: Arc<Gpu>,
     staging: SharedStaging,
     image: Option<Arc<CachedImage>>,
@@ -238,6 +239,7 @@ unsafe impl Send for VkMaterializer {}
 impl VkMaterializer {
     pub fn new(gpu: Arc<Gpu>, staging: SharedStaging) -> Self {
         Self {
+            submit: None,
             gpu,
             staging,
             image: None,
@@ -280,9 +282,45 @@ impl VkMaterializer {
         }
     }
 
-    fn copy_image(&self, img: &CachedImage, dst: vk::Buffer) -> Result<()> {
-        let core = &self.gpu.core;
-        core.one_shot(|cb| self.record_copy(cb, img, dst))
+    fn copy_image(&mut self, img: &CachedImage, dst: vk::Buffer) -> Result<()> {
+        let core = self.gpu.core.clone();
+        if self.submit.is_none() {
+            self.submit = Some(ReusableSubmit::new(
+                &core.device,
+                core.queue,
+                core.queue_family,
+            )?);
+        }
+        let fmt = self.fmt.as_ref().expect("scanout format");
+        let region = vk::BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: fmt.stride / 4,
+            buffer_image_height: 0,
+            image_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_extent: vk::Extent3D {
+                width: fmt.width,
+                height: fmt.height,
+                depth: 1,
+            },
+            ..Default::default()
+        };
+        let dev = &core.device;
+        let image = img.image();
+        self.submit.as_mut().unwrap().run(|cb| unsafe {
+            dev.cmd_copy_image_to_buffer(
+                cb,
+                image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                dst,
+                &[region],
+            );
+            Ok(())
+        })
     }
 
     fn destroy_staging(&mut self) {
@@ -340,7 +378,7 @@ impl FrameMaterializer for VkMaterializer {
         if !self.dirty {
             return Ok((false, MatTimes::ZERO));
         }
-        let Some(img) = self.image.as_ref() else {
+        let Some(img) = self.image.clone() else {
             return Ok((false, MatTimes::ZERO));
         };
         img.ensure_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
@@ -349,7 +387,7 @@ impl FrameMaterializer for VkMaterializer {
         let staging = self.staging.lock().unwrap().clone();
         if let Some(staging) = staging.as_ref() {
             if let Some(dst) = staging.buffer_matching(out.as_ptr() as *mut u8) {
-                self.copy_image(img, dst)?;
+                self.copy_image(&img, dst)?;
                 self.dirty = false;
                 return Ok((true, MatTimes::ZERO));
             }
@@ -357,8 +395,9 @@ impl FrameMaterializer for VkMaterializer {
         if self.scratch.is_none() {
             self.scratch = Some(self.gpu.core.host_buffer(self.frame_bytes as u64)?);
         }
+        let dst = self.scratch.as_ref().unwrap().buffer;
+        self.copy_image(&img, dst)?;
         let buf = self.scratch.as_ref().unwrap();
-        self.copy_image(img, buf.buffer)?;
         let n = self.frame_bytes.min(out.len());
         out[..n].copy_from_slice(&buf.as_slice()[..n]);
         self.dirty = false;

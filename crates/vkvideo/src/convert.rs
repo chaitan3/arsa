@@ -10,9 +10,7 @@ use std::io::Cursor;
 
 use anyhow::{ensure, Context, Result};
 use ash::vk;
-use rdma_display_vkcore::VkCore;
-
-use crate::device::ReusableSubmit;
+use rdma_display_vkcore::{ReusableSubmit, VkCore};
 
 const CONVERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bgra_to_nv12.spv"));
 

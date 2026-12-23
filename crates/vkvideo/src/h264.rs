@@ -7,8 +7,8 @@ use anyhow::{bail, ensure, Context, Result};
 use ash::vk;
 use ash::vk::native::*;
 
-use crate::device::{align_up, Buffer, ImageResource, ReusableSubmit, VideoContext, VideoQueue};
-use rdma_display_vkcore::VkCore;
+use crate::device::{align_up, Buffer, ImageResource, VideoContext, VideoQueue};
+use rdma_display_vkcore::{ReusableSubmit, VkCore};
 use crate::frame::EncodedFrame;
 use crate::surface::PlaneViews;
 use crate::nal::nal_units;
@@ -1072,6 +1072,7 @@ pub struct H264Decoder {
     readback: Buffer,
     min_size_align: u64,
     frame_index: u64,
+    submit: ReusableSubmit,
     // Keep the context last: it must outlive the resources above.
     context: Arc<VideoContext>,
 }
@@ -1125,6 +1126,7 @@ impl H264Decoder {
         );
 
         let queue = *context.decode_queue()?;
+        let submit = ReusableSubmit::new(&context.device, queue.queue, queue.family)?;
         let image_families = context.nv12_queue_families(queue.family);
         let extent = vk::Extent2D {
             width: config.width,
@@ -1188,6 +1190,7 @@ impl H264Decoder {
             readback,
             min_size_align: caps.min_size_align.max(1),
             frame_index: 0,
+            submit,
             context,
         })
     }
@@ -1246,7 +1249,6 @@ impl H264Decoder {
         let readback = self.readback.buffer;
         let session = self.session.handle();
         let session_params = self.session.params();
-        let queue = self.queue;
         let width = self.config.width;
         let height = self.config.height;
 
@@ -1328,7 +1330,7 @@ impl H264Decoder {
         };
 
         let context = self.context.clone();
-        context.one_shot(&queue, |cb| unsafe {
+        self.submit.run(|cb| unsafe {
             let dev = &context.device;
             let (src_stage, src_access) = decode_image_source(old_layout);
             image_barrier(

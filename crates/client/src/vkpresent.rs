@@ -16,7 +16,7 @@ use rdma_display_rdma::ClientSlotMemory;
 use rdma_display_vkvideo::{Av1Config, Av1Decoder, H264Config, H264Decoder, H265Config, H265Decoder, VideoContext};
 use rdma_display_vkcore::ash::khr::{surface, swapchain};
 use rdma_display_vkcore::ash::vk;
-use rdma_display_vkcore::{HostBuffer, Image, ImportedHostBuffer, VkCore};
+use rdma_display_vkcore::{HostBuffer, Image, ImportedHostBuffer, ReusableSubmit, VkCore};
 
 use crate::lossy::LossyDecoder;
 use crate::vklossless::VulkanLossless;
@@ -51,6 +51,7 @@ enum VideoDecoder {
 }
 
 struct VideoTarget {
+    copy_submit: ReusableSubmit,
     core: Arc<VkCore>,
     decoder: VideoDecoder,
     /// Single-plane sample targets. Sampling the decoder's multi-planar/DPB
@@ -69,6 +70,7 @@ struct VideoTarget {
 
 impl VideoTarget {
     fn new(core: Arc<VkCore>, codec: Codec, w: u32, h: u32) -> Result<Self> {
+        let copy_submit = ReusableSubmit::new(&core.device, core.queue, core.queue_family)?;
         let ctx = VideoContext::from_core(core.clone())
             .context("Vulkan Video shared decode device")?;
         let fps = 60;
@@ -109,6 +111,7 @@ impl VideoTarget {
             images.push(image);
         }
         Ok(Self {
+            copy_submit,
             core,
             decoder,
             images: [images.remove(0), images.remove(0)],
@@ -163,7 +166,7 @@ impl VideoTarget {
             (self.images[1].image, vk::ImageAspectFlags::PLANE_1, vk::ImageAspectFlags::COLOR, self.width / 2, self.height / 2),
         ];
         let old = self.layouts;
-        core.one_shot_result(|cb| unsafe {
+        self.copy_submit.run(|cb| unsafe {
             // Multi-planar aspect masks must name one plane per barrier.
             // NVIDIA tolerates both planes in one barrier; Intel ANV does not
             // reliably transition the chroma plane, which leaves the copy

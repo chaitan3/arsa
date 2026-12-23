@@ -7,8 +7,8 @@ use anyhow::{bail, ensure, Context, Result};
 use ash::vk;
 use ash::vk::native::*;
 
-use crate::device::{align_up, Buffer, ImageResource, ReusableSubmit, VideoContext, VideoQueue};
-use rdma_display_vkcore::VkCore;
+use crate::device::{align_up, Buffer, ImageResource, VideoContext, VideoQueue};
+use rdma_display_vkcore::{ReusableSubmit, VkCore};
 use crate::frame::EncodedFrame;
 use crate::surface::PlaneViews;
 use crate::nal::h265_nal_units;
@@ -1141,6 +1141,7 @@ pub struct H265Decoder {
     readback: Buffer,
     min_size_align: u64,
     frame_index: u64,
+    submit: ReusableSubmit,
     // Keep the context last: it must outlive the resources above.
     context: Arc<VideoContext>,
 }
@@ -1191,6 +1192,7 @@ impl H265Decoder {
         );
 
         let queue = *context.decode_queue()?;
+        let submit = ReusableSubmit::new(&context.device, queue.queue, queue.family)?;
         let image_families = context.nv12_queue_families(queue.family);
         let coded_width = align_up(config.width as u64, config.ctb_size as u64) as u32;
         let coded_height = align_up(config.height as u64, config.ctb_size as u64) as u32;
@@ -1260,6 +1262,7 @@ impl H265Decoder {
             readback,
             min_size_align: caps.min_size_align.max(1),
             frame_index: 0,
+            submit,
             context,
         })
     }
@@ -1300,7 +1303,6 @@ impl H265Decoder {
         let readback = self.readback.buffer;
         let session = self.session.handle();
         let session_params = self.session.params();
-        let queue = self.queue;
         let width = self.config.width;
         let height = self.config.height;
         let coded_width = align_up(width as u64, self.config.ctb_size as u64) as u32;
@@ -1384,7 +1386,7 @@ impl H265Decoder {
         };
 
         let context = self.context.clone();
-        context.one_shot(&queue, |cb| unsafe {
+        self.submit.run(|cb| unsafe {
             let dev = &context.device;
             let (src_stage, src_access) = decode_image_source(old_layout);
             image_barrier(

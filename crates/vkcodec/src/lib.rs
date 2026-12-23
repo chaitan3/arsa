@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
 use rdma_display_codec::{Geometry, HEADER_LEN, INDEX_WORDS};
-use rdma_display_vkcore::{ash::vk, HostBuffer, VkCore};
+use rdma_display_vkcore::{ash::vk, HostBuffer, ReusableSubmit, VkCore};
 
 const SSBO_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/enc_ssbo.spv"));
 const IMAGE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/enc_image.spv"));
@@ -24,6 +24,7 @@ const HEADER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/enc_header.s
 
 /// A Vulkan lossless encoder for one geometry.
 pub struct Encoder {
+    submit: ReusableSubmit,
     core: Arc<VkCore>,
     geom: Geometry,
     first: bool,
@@ -72,6 +73,7 @@ impl Encoder {
         );
         let frame_bytes = geom.frame_bytes() as u64;
         let pbase_words = ((HEADER_LEN + geom.tile_count() * INDEX_WORDS * 4) / 4) as u32;
+        let submit = ReusableSubmit::new(&core.device, core.queue, core.queue_family)?;
 
         let (cur, cur_mem) = device_buffer(&core, frame_bytes)?;
         let (reference, ref_mem) = device_buffer(&core, frame_bytes)?;
@@ -184,6 +186,7 @@ impl Encoder {
         };
 
         Ok(Self {
+            submit,
             core,
             geom,
             first: true,
@@ -382,7 +385,7 @@ impl Encoder {
         Ok(())
     }
 
-    fn dispatch(&self, full: bool, image: bool) -> Result<usize> {
+    fn dispatch(&mut self, full: bool, image: bool) -> Result<usize> {
         let geom = self.geom;
         let (pipe, layout, set) = if image {
             (self.image_pipe, self.image_layout, self.image_set)
@@ -411,8 +414,9 @@ impl Encoder {
         let header_layout = self.header_layout;
         let header_set = self.header_set;
         let tiles = geom.tile_count() as u32;
-        self.core.one_shot(|cb| unsafe {
-            let dev = &self.core.device;
+        let core = self.core.clone();
+        self.submit.run(|cb| unsafe {
+            let dev = &core.device;
             dev.cmd_fill_buffer(cb, counter, 0, 8, 0);
             dev.cmd_pipeline_barrier(
                 cb,
@@ -492,6 +496,7 @@ impl Encoder {
                 &[],
                 &[],
             );
+            Ok(())
         })?;
 
         let c = self.counter.as_slice();
