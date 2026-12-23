@@ -1282,7 +1282,6 @@ impl H265Decoder {
         let src_size = self.src.size;
         let (bitstream_len, slice_offsets) = {
             let dst = self.src.as_mut_slice();
-            dst.fill(0);
             write_vcl_bitstream(packet, dst)?
         };
         ensure!(
@@ -1294,6 +1293,11 @@ impl H265Decoder {
             src_range <= src_size,
             "aligned H.265 packet range {src_range} exceeds decoder input buffer {src_size}"
         );
+        // Clear only the alignment tail inside the submitted decode range,
+        // not the entire mapped source buffer every frame.
+        if (bitstream_len as u64) < src_range {
+            self.src.as_mut_slice()[bitstream_len..src_range as usize].fill(0);
+        }
 
         let slot = (self.frame_index % 2) as usize;
         let old_layout = self.output_layout[slot];

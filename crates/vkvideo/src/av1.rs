@@ -1023,7 +1023,12 @@ impl Av1Decoder {
             "invalid AV1 tile table"
         );
 
-        self.src.as_mut_slice().fill(0);
+        // Clear only the alignment tail of the submitted tile range instead
+        // of the whole mapped source buffer.
+        let tile_len = parsed.tile_data.len();
+        if (tile_len as u64) < src_range {
+            self.src.as_mut_slice()[tile_len..src_range as usize].fill(0);
+        }
         self.src.write(&parsed.tile_data)?;
 
         let slot = (self.frame_index % 2) as usize;

@@ -1210,7 +1210,6 @@ impl H264Decoder {
         let src_size = self.src.size;
         let (bitstream_len, slice_offsets) = {
             let dst = self.src.as_mut_slice();
-            dst.fill(0);
             write_vcl_bitstream(packet, dst)?
         };
         ensure!(
@@ -1222,6 +1221,12 @@ impl H264Decoder {
             src_range <= src_size,
             "aligned H.264 packet range {src_range} exceeds decoder input buffer {src_size}"
         );
+        // Only the alignment tail is in the buffer range and not written by
+        // the VCL copy; clearing the whole (potentially ~20 MB) mapped buffer
+        // every frame was pure CPU/memory-bandwidth waste.
+        if (bitstream_len as u64) < src_range {
+            self.src.as_mut_slice()[bitstream_len..src_range as usize].fill(0);
+        }
 
         if let Some(pps) = nal_units(packet)
             .into_iter()
