@@ -6,12 +6,13 @@
     android:layout_height="match_parent"
     android:background="@android:color/black">
 
+    <!-- Keep SurfaceView background unset: the opaque root/window background
+         provides black letterbox bars without covering the video surface. -->
     <SurfaceView
         android:id="@+id/videoSurface"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:layout_gravity="center"
-        android:background="@android:color/black" />
+        android:layout_gravity="center" />
 
     <ScrollView
         android:id="@+id/setupScroll"
