@@ -905,7 +905,10 @@ The Android client is a native Rust client with a thin Kotlin shell:
   Material card column with outlined text fields, exposed dropdowns, bitrate
   slider, audio switch, inline descriptions, validation errors, connection
   progress status, edge-to-edge system-bar/IME inset handling, and a Material
-  pairing PIN dialog. It provides server host/port, pairing PIN dialog,
+  pairing PIN dialog. The Connection card leads with Connect (disabled until a
+  server address is entered, focused on launch when a saved server is
+  available, port defaulting to 4791), followed by the App card and then the
+  Stream card. It provides server host/port, pairing PIN dialog,
   resolution/FPS/bitrate/frame-pacing/video scaling settings (stretch to fill,
   keep aspect ratio fit, or native 1:1 centered), desktop/app selection via
   `--apps` (`--list-apps` handshake), touch/mouse/keyboard/gamepad forwarding,

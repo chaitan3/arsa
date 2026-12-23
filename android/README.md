@@ -19,9 +19,12 @@ network/auth/protocol/media/input logic is Rust in `crates/client-core` and
 Components for Android): Material cards, outlined text fields, exposed
 dropdowns, slider/switch controls, inline pacing/scaling descriptions, field
 validation, a connection progress indicator, and a Material pairing PIN
-dialog. The card column is centered and width-capped on tablets/TV, handles
-system-bar/cutout/IME insets edge-to-edge, and keeps the connected stream view
-immersive with only the metrics overlay and no on-stream controls.
+dialog. The Connection card leads with Connect (disabled until a server
+address is entered, and focused on launch when a saved server is available),
+with port defaulting to 4791; App comes before Stream. The card column is
+centered and width-capped on tablets/TV, handles system-bar/cutout/IME insets
+edge-to-edge, and keeps the connected stream view immersive with only the
+metrics overlay and no on-stream controls.
 
 The setup screen follows the device orientation; landscape is forced only
 while connecting/streaming. **Video scaling** is client-side only: `Stretch`

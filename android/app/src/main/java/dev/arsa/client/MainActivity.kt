@@ -155,6 +155,8 @@ class MainActivity : AppCompatActivity(), NativeCallback {
                 }
             }
         })
+        updateConnectState()
+        focusConnectIfReady()
         applySystemUi()
         updateStatusUi()
         handler.post(poll)
@@ -253,6 +255,7 @@ class MainActivity : AppCompatActivity(), NativeCallback {
                 if (hostLayout.error != null) hostLayout.error = null
                 clearValidationStatus("Enter a server host")
                 clearValidationStatus("Enter a server host first")
+                updateConnectState()
             }
         })
         portEdit.addTextChangedListener(object : TextWatcher {
@@ -335,7 +338,8 @@ class MainActivity : AppCompatActivity(), NativeCallback {
 
     private fun restorePrefs() {
         hostEdit.setText(prefs.getString("host", ""))
-        portEdit.setText(prefs.getString("port", "4791"))
+        val savedPort = prefs.getString("port", "4791")?.trim().orEmpty()
+        portEdit.setText(savedPort.ifEmpty { "4791" })
         resIndex = prefs.getInt("res", 3).coerceIn(0, RES_LABELS.size - 1)
         fpsIndex = prefs.getInt("fps", 1).coerceIn(0, FPS_VALUES.size - 1)
         pacingIndex = prefs.getInt("pacing_v2", 1).coerceIn(0, PACING_LABELS.size - 1)
@@ -357,7 +361,7 @@ class MainActivity : AppCompatActivity(), NativeCallback {
     private fun savePrefs() {
         prefs.edit()
             .putString("host", hostEdit.text?.toString()?.trim().orEmpty())
-            .putString("port", portEdit.text?.toString()?.trim().orEmpty())
+            .putString("port", portEdit.text?.toString()?.trim().orEmpty().ifEmpty { "4791" })
             .putInt("res", resIndex)
             .putInt("fps", fpsIndex)
             .putInt("pacing_v2", pacingIndex)
@@ -482,6 +486,8 @@ class MainActivity : AppCompatActivity(), NativeCallback {
         showStatus("Disconnected")
         updateModeUi()
         updateStatusUi()
+        updateConnectState()
+        focusConnectIfReady()
     }
 
     override fun selectAvcDecoder(): String? = CodecProbe.selectAvcDecoder()
@@ -537,6 +543,27 @@ class MainActivity : AppCompatActivity(), NativeCallback {
         }
     }
 
+    private fun updateConnectState() {
+        if (!::connectButton.isInitialized || !::hostEdit.isInitialized) return
+        val hasHost = !hostEdit.text?.toString().isNullOrBlank()
+        if (connectButton.isEnabled != hasHost) connectButton.isEnabled = hasHost
+        if (lastStatus != "idle") return
+        val current = statusText.text?.toString().orEmpty()
+        val prompt = "Enter a server address to connect"
+        if (!hasHost) {
+            if (current != prompt) showStatus(prompt)
+        } else if (current == prompt) {
+            showStatus("Ready to connect")
+        }
+    }
+
+    private fun focusConnectIfReady() {
+        if (!connectButton.isEnabled || lastStatus != "idle") return
+        connectButton.post {
+            if (connectButton.isEnabled && lastStatus == "idle") connectButton.requestFocus()
+        }
+    }
+
     private fun updateStatusUi() {
         if (!::statusProgress.isInitialized) return
         val busy = lastStatus == "connecting" || lastStatus == "pairing"
@@ -563,6 +590,7 @@ class MainActivity : AppCompatActivity(), NativeCallback {
                 showStatus(text, error = status == "error")
                 updateModeUi()
                 updateStatusUi()
+                updateConnectState()
             }
             if (status == "connected") {
                 val w = o.optInt("width")
